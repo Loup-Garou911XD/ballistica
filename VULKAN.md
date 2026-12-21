@@ -13,7 +13,9 @@ Milestone 2 (real shaders) is in progress. Done so far: the object
 program, with lights and shadows, colorize, add color and vignette, for
 every object shading type (reflections still need cube maps), and
 every simple shading type: colorize and masks, text shadows, flatness,
-text glow, glow, uv2 fade and layered masks.
+text glow, glow, uv2 fade and layered masks. Sprites (including the
+light and shadow blobs in the light buffers) and smoke draw too; their
+High-quality overlay variants don't fade against scene depth yet.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -150,7 +152,7 @@ shows all of it.
 
 ### Shader programs
 
-- Five programs so far, in `shaders/`:
+- Seven programs so far, in `shaders/`:
   - `simple`: color times texture.
   - `object`: GL's `ProgramObjectGL` minus reflections.
   - `colorize`: GL's simple program with colorize and an optional mask.
@@ -158,6 +160,9 @@ shows all of it.
     glow and uv2 fade, picked by mode flags (uniform branches). It's
     the only program that reads uv2; layouts without one feed it uv.
   - `layered`: GL's layered-mask program.
+  - `sprite`: GL's sprite program; expands each vertex from the
+    sprite's center to its corner, camera-aligned when asked.
+  - `smoke`: GL's smoke program without its overlay mode.
   `colorize` and `layered` share `simple.vert`.
 - The colorize program always applies a mask; colorized types without
   one get an opaque red 1x1 mask, which leaves the color untouched.
@@ -247,9 +252,11 @@ Seen on GL too while testing, so not treated as renderer bugs:
 ## Next milestones
 
 2. Port the real shaders. Done: object lighting and shadows (with
-   colorize and add) and every simple shading type. Remaining, roughly
-   in order of visual impact: reflections (cube-map upload); sprites;
-   shield and smoke; camera-buffer blur and post-process.
+   colorize and add), every simple shading type, sprites and smoke.
+   Next, High quality: a camera buffer whose depth can be sampled,
+   which overlay sprites, smoke overlay and shield intersections need;
+   then the blur passes and post-process (depth of field, distortion).
+   Then reflections (cube-map upload, normals, per-frame uniforms).
    Also consider moving the backend-independent transform and scissor
    command handling (now duplicated in `RendererGL` and `RendererVK`)
    into `Renderer`.

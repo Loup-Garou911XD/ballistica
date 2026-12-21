@@ -72,7 +72,15 @@ class RendererVK : public Renderer {
   /// Where vertex data for a draw comes from. Each of our mesh types
   /// stores its vertices in one of these arrangements.
   /// Our shader programs.
-  enum class Program : uint8_t { kSimple, kObject, kColorize, kFx, kLayered };
+  enum class Program : uint8_t {
+    kSimple,
+    kObject,
+    kColorize,
+    kFx,
+    kLayered,
+    kSprite,
+    kSmoke
+  };
 
   enum class VertexLayout : uint8_t {
     kObjectFull,
@@ -183,10 +191,16 @@ class RendererVK : public Renderer {
       float layer2[4];
       float params[4];
     };
+    struct Sprite {
+      float cam_orient[16];
+      /// Camera-aligned.
+      float params[4];
+    };
     union Extra {
       Object object;
       Fx fx;
       Layered layered;
+      Sprite sprite;
     };
 
     float mvp[16];
@@ -291,9 +305,10 @@ class RendererVK : public Renderer {
   void ScissorPush_(const Rect& r);
   void ScissorPop_();
   void ReadShading_(RenderCommandBuffer* buffer);
-  /// Fill in a material for the fx and layered programs' shading types.
-  void ReadFxArgs_(ShadingType shading, const float* floats,
-                   const TextureAsset* const* textures, Material* m);
+  /// Fill in a material for the shading types of the programs besides
+  /// simple, object and colorize.
+  void ReadExtraArgs_(ShadingType shading, const int* ints, const float* floats,
+                      const TextureAsset* const* textures, Material* m);
 
  public:
   // Lower level helpers; public so our nested types can use them.
@@ -391,6 +406,10 @@ class RendererVK : public Renderer {
   VkShaderModule fx_vert_{};
   VkShaderModule fx_frag_{};
   VkShaderModule layered_frag_{};
+  VkShaderModule sprite_vert_{};
+  VkShaderModule sprite_frag_{};
+  VkShaderModule smoke_vert_{};
+  VkShaderModule smoke_frag_{};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;

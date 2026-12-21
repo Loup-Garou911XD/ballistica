@@ -687,6 +687,10 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, fx_vert_, nullptr);
   vkDestroyShaderModule(device_, fx_frag_, nullptr);
   vkDestroyShaderModule(device_, layered_frag_, nullptr);
+  vkDestroyShaderModule(device_, sprite_vert_, nullptr);
+  vkDestroyShaderModule(device_, sprite_frag_, nullptr);
+  vkDestroyShaderModule(device_, smoke_vert_, nullptr);
+  vkDestroyShaderModule(device_, smoke_frag_, nullptr);
   vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
   for (auto& f : frames_) {
@@ -1002,6 +1006,10 @@ void RendererVK::CreatePipelineObjects_() {
   fx_frag_ = make_module(kVkShaderFxFrag, sizeof(kVkShaderFxFrag));
   layered_frag_ =
       make_module(kVkShaderLayeredFrag, sizeof(kVkShaderLayeredFrag));
+  sprite_vert_ = make_module(kVkShaderSpriteVert, sizeof(kVkShaderSpriteVert));
+  sprite_frag_ = make_module(kVkShaderSpriteFrag, sizeof(kVkShaderSpriteFrag));
+  smoke_vert_ = make_module(kVkShaderSmokeVert, sizeof(kVkShaderSmokeVert));
+  smoke_frag_ = make_module(kVkShaderSmokeFrag, sizeof(kVkShaderSmokeFrag));
 }
 
 auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
@@ -1856,7 +1864,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   }
 
   std::vector<VkVertexInputBindingDescription> bindings;
-  VkVertexInputAttributeDescription attrs[3]{};
+  VkVertexInputAttributeDescription attrs[5]{};
   attrs[0].location = 0;
   attrs[0].format = VK_FORMAT_R32G32B32_SFLOAT;
   attrs[1].location = 1;
@@ -1900,10 +1908,23 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vinput.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
   vinput.pVertexBindingDescriptions = bindings.data();
-  // The fx program also takes uv2 at location 2. Layouts without one
-  // feed it uv (GL would feed a constant; nothing draws that way).
   uint32_t attr_count = 2;
-  if (program == Program::kFx) {
+  // Extra attributes from location 2 on, for the programs that read
+  // them. Unread attributes are harmless.
+  auto add_attr = [&](uint32_t offset, VkFormat format) {
+    attrs[attr_count] = {attr_count, 0, format, offset};
+    attr_count++;
+  };
+  if (layout == VertexLayout::kSprite) {
+    add_attr(offsetof(VertexSprite, size), VK_FORMAT_R32_SFLOAT);
+    add_attr(offsetof(VertexSprite, color), VK_FORMAT_R32G32B32A32_SFLOAT);
+  } else if (layout == VertexLayout::kSmokeFull) {
+    add_attr(offsetof(VertexSmokeFull, erode), VK_FORMAT_R8_UNORM);
+    add_attr(offsetof(VertexSmokeFull, diffuse), VK_FORMAT_R8_UNORM);
+    add_attr(offsetof(VertexSmokeFull, color), VK_FORMAT_R8G8B8A8_UNORM);
+  } else if (program == Program::kFx) {
+    // The fx program also takes uv2. Layouts without one feed it uv
+    // (GL would feed a constant; nothing draws that way).
     attrs[2] = attrs[1];
     attrs[2].location = 2;
     if (layout == VertexLayout::kDualTextureFull) {
@@ -1988,6 +2009,14 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       break;
     case Program::kLayered:
       frag = layered_frag_;
+      break;
+    case Program::kSprite:
+      vert = sprite_vert_;
+      frag = sprite_frag_;
+      break;
+    case Program::kSmoke:
+      vert = smoke_vert_;
+      frag = smoke_frag_;
       break;
   }
   stages[0].module = vert;
@@ -2091,6 +2120,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     case Program::kLayered:
       set_count = kMaskSlot + 1;
       break;
+    case Program::kSprite:
+    case Program::kSmoke:
+      break;
   }
   for (uint32_t i = 0; i < set_count; i++) {
     if (sets[i] != bound_sets_[i]) {
@@ -2119,6 +2151,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     memcpy(push.extra.object.light_shadow,
            material_.world_space ? ls.m : (gs->GetModelWorldMatrix() * ls).m,
            sizeof(push.extra.object.light_shadow));
+  } else if (program == Program::kSprite) {
+    memcpy(push.extra.sprite.cam_orient, gs->GetCamOrientMatrix().m,
+           sizeof(push.extra.sprite.cam_orient));
   }
   vkCmdPushConstants(cmd_, pipeline_layout_,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2303,8 +2338,10 @@ auto RendererVK::LightShadowSet_(LightShadowType type) -> VkDescriptorSet {
   }
 }
 
-void RendererVK::ReadFxArgs_(ShadingType shading, const float* floats,
-                             const TextureAsset* const* textures, Material* m) {
+void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
+                                const float* floats,
+                                const TextureAsset* const* textures,
+                                Material* m) {
   // Float layouts are as RendererGL reads them: rgba color first.
   bool premult = m->blend == BlendMode::kPremult;
   auto& fx = m->extra.fx;
@@ -2355,6 +2392,15 @@ void RendererVK::ReadFxArgs_(ShadingType shading, const float* floats,
       fx.misc[3] = premult;
       fx.mode[3] = 1.0f;
       break;
+    case ShadingType::kSprite:
+      // ints: overlay, camera-aligned. Overlay sprites (High quality
+      // and up) also fade against scene depth; not yet.
+      m->program = Program::kSprite;
+      m->extra.sprite.params[0] = ints[1] != 0;
+      return;
+    case ShadingType::kSmoke:
+      m->program = Program::kSmoke;
+      return;
     case ShadingType::kSimpleTextureModulatedTransparentLayeredMask: {
       m->program = Program::kLayered;
       auto& l = m->extra.layered;
@@ -2474,7 +2520,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       }
     }
   } else {
-    ReadFxArgs_(shading, floats, textures, &m);
+    ReadExtraArgs_(shading, ints, floats, textures, &m);
   }
   bool cull_changed = m.double_sided != material_.double_sided;
   material_ = m;
