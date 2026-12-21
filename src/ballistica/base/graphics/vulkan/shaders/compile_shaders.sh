@@ -26,7 +26,7 @@ trap 'rm -rf "$TMP"' EXIT
     name=$(echo "$src" | tr '.' '_')
     # simple.vert -> kVkShaderSimpleVert
     cname=kVkShader$(echo "$src" | sed -E 's/(^|[._])([a-z])/\U\2/g')
-    glslc -O --target-env=vulkan1.3 -mfmt=num -o "$TMP/$name.inc" "$src"
+    glslc -O --target-env=vulkan1.1 -mfmt=num -o "$TMP/$name.inc" "$src"
     echo ""
     echo "inline constexpr uint32_t ${cname}[] = {"
     # Comma-separated, six words a line, for cpplint.

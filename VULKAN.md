@@ -25,6 +25,15 @@ frame's submit, specialization constants in place of run-time feature
 switches, and attachment load and store ops that skip needless memory
 traffic. See "Performance" below for numbers.
 
+Milestone 4 (platforms) is done as far as this Linux machine can take
+it. The renderer runs on Vulkan 1.1 and 1.2 devices that offer the 1.3
+features as extensions (most current Android drivers, MoltenVK), opts
+into portability implementations (MoltenVK) and turns on their subset
+extension, and the Windows Visual Studio build has an opt-in switch.
+Tested here: the extension path on both GPUs and on lavapipe
+(software). Not built or run here: Windows, macOS, Android; see
+"Platforms" below for what each still needs.
+
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
 errors:
@@ -42,7 +51,9 @@ errors:
 Build: CMake option `BALLISTICA_VULKAN` (`AUTO` by default, also `ON`
 or `OFF`). `AUTO` builds the backend when `find_package(Vulkan)`
 succeeds; `ON` makes a missing SDK a configure error. Skipped for
-`PORTABLE` builds. When enabled it defines `BA_ENABLE_VULKAN=1`.
+`PORTABLE` builds. When enabled it defines `BA_ENABLE_VULKAN=1`. The
+Windows Visual Studio build takes `/p:BallisticaVulkan=true` instead
+(see "Platforms").
 
 Run-time environment variables:
 
@@ -51,6 +62,7 @@ Run-time environment variables:
 | `BA_RENDERER=vulkan` | Use the Vulkan renderer (otherwise GL). |
 | `BA_VULKAN_VALIDATION=0/1` | Validation layer; defaults on in debug builds when installed. |
 | `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice. |
+| `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
 | `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
 
@@ -95,11 +107,18 @@ shows all of it.
 
 ### Vulkan feature baseline
 
-- Vulkan 1.3 is required, with dynamic rendering (no `VkRenderPass` or
-  `VkFramebuffer` objects), synchronization2 barriers, and core
-  extended dynamic state for cull mode, front face, depth test, depth
-  write, depth compare, viewport and scissor. This keeps the pipeline
-  count small and matches how the GL renderer flips state.
+- Vulkan 1.1 or newer, with dynamic rendering (no `VkRenderPass` or
+  `VkFramebuffer` objects), synchronization2 barriers, and extended
+  dynamic state for cull mode, front face, depth test, depth write,
+  depth compare, viewport and scissor. This keeps the pipeline count
+  small and matches how the GL renderer flips state. On 1.3 devices
+  these are core; on 1.1 and 1.2 devices they come from
+  `VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2` and
+  `VK_EXT_extended_dynamic_state` (plus `VK_KHR_depth_stencil_resolve`
+  and `VK_KHR_create_renderpass2` on 1.1). The renderer calls these
+  through function pointers loaded for whichever the device uses,
+  since the loader's core symbols aren't valid on older devices.
+  Shaders are compiled for Vulkan 1.1 (SPIR-V 1.3) for the same reason.
 - Discrete GPUs are preferred. Anisotropic filtering and BC, ETC2 and
   ASTC texture compression are enabled when available, and the
   supported set is reported to the graphics server so the asset
@@ -407,6 +426,72 @@ The capture support (`Renderer::ReadBackFrame` and its call in
 `Automation::RunPendingCaptures`) is part of the backend and does go in
 the PR.
 
+## Platforms
+
+The renderer only needs a `VkSurfaceKHR` and the instance extensions
+for it, which the app adapter hands over (`RendererVK::SurfaceProvider`).
+SDL provides both on Linux, Windows and macOS.
+
+### Windows
+
+The Visual Studio projects already list the Vulkan sources, which
+compile to nothing without `BA_ENABLE_VULKAN`.
+`ballisticakit-windows/Directory.Build.targets` adds the define, the
+Vulkan SDK include path and `vulkan-1.lib` when building with
+`/p:BallisticaVulkan=true` (it stops with an error if `VULKAN_SDK` isn't
+set). It is a `.targets` file rather than part of
+`Directory.Build.props` because the projects set include directories
+without inheriting, so the additions have to come after them. Off by
+default, so ordinary Windows builds don't change.
+
+Not built here: there is no MSVC or Windows SDK on the development
+machine. Things checked by reading instead: `NOMINMAX` is defined for
+Windows builds, the code has no POSIX-only calls, and SDL3's Windows
+build has Vulkan support and loads `vulkan-1.dll` itself. GPU drivers
+on Windows ship the loader, so users need nothing extra.
+
+### macOS (MoltenVK)
+
+The CMake build covers macOS: with the LunarG SDK installed,
+`find_package(Vulkan)` finds its loader, and MoltenVK is the driver.
+The renderer enables `VK_KHR_portability_enumeration` (with the
+matching instance flag) when the loader offers it, since MoltenVK is
+hidden from apps that don't, and turns on `VK_KHR_portability_subset`
+on devices that have it, as the spec requires. Nothing we draw uses
+what the subset leaves out (triangle fans, image view swizzles, point
+polygons, events). MoltenVK reports 1.2 or 1.3 depending on its
+version; both paths work.
+
+Still to do: a packaged app has to carry the loader,
+`libMoltenVK.dylib` and its ICD JSON in the bundle (or link MoltenVK
+directly). The Xcode builds use `app_adapter_apple.cc` rather than
+SDL and aren't in this repository, so they'd need their own
+`SurfaceProvider` (`VK_EXT_metal_surface` on a `CAMetalLayer`).
+
+### Android
+
+This repository has the Android platform code but no Android app
+adapter, so there is nothing to build here. The renderer side is
+ready: 1.1 and 1.2 devices work through the extension path (Android
+drivers often report 1.1 with these extensions), ETC2 and ASTC are
+picked up when the device has them, and the swapchain falls back to
+inherited alpha where opaque isn't offered. An adapter needs a
+`SurfaceProvider` built on `VK_KHR_android_surface` and
+`vkCreateAndroidSurfaceKHR` with the activity's `ANativeWindow`, and
+should drop the surface and swapchain when the window goes away
+(pause) and make new ones on resume.
+
+Open item, not testable here: rotation. The swapchain takes the
+surface's current transform, which is right on desktop (always
+identity) but on a rotated phone tells the compositor the image is
+already rotated. Either rotate the projection for 90 and 270 degree
+transforms and use the surface extent as-is (the fast path Android
+recommends), or ask for the identity transform and treat
+`VK_SUBOPTIMAL_KHR` from present as harmless in that case; today
+suboptimal recreates the swapchain, which would then happen every
+frame. Which extent to use depends on how the device reports it, so
+this wants a device to test on.
+
 ## Known issues not specific to Vulkan
 
 Seen on GL too while testing, so not treated as renderer bugs:
@@ -433,6 +518,7 @@ Seen on GL too while testing, so not treated as renderer bugs:
    buffers, batched uploads, specialization constants, attachment
    load and store ops. Vulkan leads GL by half or more on NVIDIA and is
    level with it on Intel.
-4. Platforms: Windows, Android, and MoltenVK on Apple.
+4. Platforms: done here (see "Platforms"). Left: building and running
+   on Windows and macOS, an Android app adapter and pre-rotation.
 5. Optional ray tracing (`VK_KHR_ray_query` and acceleration
    structures) once parity is reached.

@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,89 @@
 #include "external/vulkan_memory_allocator/vk_mem_alloc.h"
 
 namespace ballistica::base {
+
+// Entry points that are core in Vulkan 1.3 but extensions before it.
+// Calling the loader's exported core symbols on a 1.1 or 1.2 device
+// isn't allowed, so everything goes through these, loaded once the
+// device exists (RendererVK::LoadEntryPoints_). One renderer exists at
+// a time.
+namespace {
+struct VkEntryPoints {
+  PFN_vkCmdBeginRendering cmd_begin_rendering{};
+  PFN_vkCmdEndRendering cmd_end_rendering{};
+  PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2{};
+  PFN_vkCmdWriteTimestamp2 cmd_write_timestamp2{};
+  PFN_vkQueueSubmit2 queue_submit2{};
+  PFN_vkCmdSetCullMode cmd_set_cull_mode{};
+  PFN_vkCmdSetFrontFace cmd_set_front_face{};
+  PFN_vkCmdSetDepthTestEnable cmd_set_depth_test_enable{};
+  PFN_vkCmdSetDepthWriteEnable cmd_set_depth_write_enable{};
+  PFN_vkCmdSetDepthCompareOp cmd_set_depth_compare_op{};
+};
+VkEntryPoints g_vk;
+
+auto HasExtension(const std::vector<VkExtensionProperties>& exts,
+                  const char* name) -> bool {
+  for (auto& e : exts) {
+    if (strcmp(e.extensionName, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+auto DeviceExtensions(VkPhysicalDevice device)
+    -> std::vector<VkExtensionProperties> {
+  uint32_t count{};
+  vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
+  std::vector<VkExtensionProperties> exts(count);
+  vkEnumerateDeviceExtensionProperties(device, nullptr, &count, exts.data());
+  return exts;
+}
+
+/// Device extensions that stand in for 1.3 core features on older
+/// devices; dynamic rendering needs the last two before 1.2.
+const char* const kPre13Extensions[] = {
+    VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+    VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+    VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
+    VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
+    VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME};
+
+/// Whether a device has the features we need, either way. Fills in
+/// whether it should use 1.3 core for them.
+auto DeviceHasFeatures(VkPhysicalDevice device, uint32_t api_version,
+                       bool allow_core13, bool* core13) -> bool {
+  *core13 = allow_core13 && api_version >= VK_API_VERSION_1_3;
+  if (*core13) {
+    VkPhysicalDeviceVulkan13Features f13{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &f13;
+    vkGetPhysicalDeviceFeatures2(device, &f2);
+    return f13.dynamicRendering && f13.synchronization2;
+  }
+  auto exts = DeviceExtensions(device);
+  int needed = api_version >= VK_API_VERSION_1_2 ? 3 : 5;
+  for (int i = 0; i < needed; i++) {
+    if (!HasExtension(exts, kPre13Extensions[i])) {
+      return false;
+    }
+  }
+  VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+  VkPhysicalDeviceSynchronization2FeaturesKHR s2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+  VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+  dr.pNext = &s2;
+  s2.pNext = &eds;
+  VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  f2.pNext = &dr;
+  vkGetPhysicalDeviceFeatures2(device, &f2);
+  return dr.dynamicRendering && s2.synchronization2 && eds.extendedDynamicState;
+}
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -172,7 +256,7 @@ static void ImageBarrier(VkCommandBuffer cmd, VkImage image,
   VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
   dep.imageMemoryBarrierCount = 1;
   dep.pImageMemoryBarriers = &b;
-  vkCmdPipelineBarrier2(cmd, &dep);
+  g_vk.cmd_pipeline_barrier2(cmd, &dep);
 }
 
 /// The Vulkan format for a compressed texture format, or UNDEFINED.
@@ -852,31 +936,57 @@ void RendererVK::CreateInstance_(const SurfaceProvider& provider) {
     }
   }
 
+  // A 1.0 loader (very old Android) lacks vkEnumerateInstanceVersion;
+  // we need 1.1 for features2 and friends.
+  uint32_t instance_version = VK_API_VERSION_1_0;
+  auto enumerate_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+      vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
+  if (enumerate_version) {
+    enumerate_version(&instance_version);
+  }
+  if (instance_version < VK_API_VERSION_1_1) {
+    FatalError("The Vulkan renderer needs Vulkan 1.1 or newer.");
+  }
+
   std::vector<const char*> extensions;
   for (auto& e : provider.instance_extensions) {
     extensions.push_back(e.c_str());
   }
-  {
-    uint32_t count{};
-    vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-    std::vector<VkExtensionProperties> props(count);
-    vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data());
-    for (auto& p : props) {
-      if (strcmp(p.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
-        debug_utils_enabled_ = true;
+  auto add_extension = [&extensions](const char* name) {
+    for (auto* e : extensions) {
+      if (strcmp(e, name) == 0) {
+        return;
       }
     }
-  }
+    extensions.push_back(name);
+  };
+  uint32_t count{};
+  vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+  std::vector<VkExtensionProperties> props(count);
+  vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data());
+  debug_utils_enabled_ = HasExtension(props, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
   if (debug_utils_enabled_) {
-    extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    add_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+  }
+  // MoltenVK only shows up to apps that say they can handle a
+  // portability (not fully conformant) implementation.
+  bool portability =
+      HasExtension(props, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+  if (portability) {
+    add_extension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
   }
 
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "BallisticaKit";
   app.pEngineName = "Ballistica";
+  // The newest version we use; devices may be older (1.1 loaders and
+  // up accept this).
   app.apiVersion = VK_API_VERSION_1_3;
 
   VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  if (portability) {
+    info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+  }
   info.pApplicationInfo = &app;
   info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
   info.ppEnabledExtensionNames = extensions.data();
@@ -886,7 +996,7 @@ void RendererVK::CreateInstance_(const SurfaceProvider& provider) {
   }
   VkResult r = vkCreateInstance(&info, nullptr, &instance_);
   if (r != VK_SUCCESS) {
-    FatalError(std::string("Unable to create a Vulkan 1.3 instance: ")
+    FatalError(std::string("Unable to create a Vulkan instance: ")
                + VkResultName(r) + ".");
   }
 
@@ -918,12 +1028,20 @@ void RendererVK::PickPhysicalDevice_() {
   if (auto env = g_core->platform->GetEnv("BA_VULKAN_DEVICE")) {
     forced = static_cast<int>(strtol(env->c_str(), nullptr, 10));
   }
+  // BA_VULKAN_CORE13=0 uses the extensions even on 1.3 devices, to test
+  // the path 1.1 and 1.2 devices take.
+  bool allow_core13 = true;
+  if (auto env = g_core->platform->GetEnv("BA_VULKAN_CORE13")) {
+    allow_core13 = (*env != "0");
+  }
 
   int best_score = -1;
   for (uint32_t i = 0; i < count; i++) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(devices[i], &props);
-    if (props.apiVersion < VK_API_VERSION_1_3) {
+    if (props.apiVersion < VK_API_VERSION_1_1
+        || !HasExtension(DeviceExtensions(devices[i]),
+                         VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
       continue;
     }
     // Need a queue that does graphics and presents to our surface.
@@ -944,12 +1062,9 @@ void RendererVK::PickPhysicalDevice_() {
     if (family < 0) {
       continue;
     }
-    VkPhysicalDeviceVulkan13Features f13{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    f2.pNext = &f13;
-    vkGetPhysicalDeviceFeatures2(devices[i], &f2);
-    if (!f13.dynamicRendering || !f13.synchronization2) {
+    bool core13{};
+    if (!DeviceHasFeatures(devices[i], props.apiVersion, allow_core13,
+                           &core13)) {
       continue;
     }
     // Our push constants and texture sets. Every desktop GPU has these;
@@ -971,12 +1086,14 @@ void RendererVK::PickPhysicalDevice_() {
       best_score = score;
       physical_device_ = devices[i];
       queue_family_ = static_cast<uint32_t>(family);
+      core13_ = core13;
     }
   }
   if (physical_device_ == VK_NULL_HANDLE) {
     FatalError(
-        "No Vulkan 1.3 device found that supports dynamic rendering and can "
-        "present to the window.");
+        "No Vulkan device found that supports dynamic rendering and "
+        "synchronization2 (Vulkan 1.3 or extensions) and can present to the "
+        "window.");
   }
   vkGetPhysicalDeviceProperties(physical_device_, &device_props_);
   g_core->logging->Log(
@@ -985,7 +1102,7 @@ void RendererVK::PickPhysicalDevice_() {
           + " (Vulkan "
           + std::to_string(VK_API_VERSION_MAJOR(device_props_.apiVersion)) + "."
           + std::to_string(VK_API_VERSION_MINOR(device_props_.apiVersion))
-          + ").");
+          + (core13_ ? "" : ", with 1.3 features as extensions") + ").");
 }
 
 void RendererVK::CreateDevice_() {
@@ -1003,10 +1120,40 @@ void RendererVK::CreateDevice_() {
   enabled.textureCompressionETC2 = supported.textureCompressionETC2;
   enabled.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
 
+  std::vector<const char*> extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
   VkPhysicalDeviceVulkan13Features f13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   f13.dynamicRendering = VK_TRUE;
   f13.synchronization2 = VK_TRUE;
+  VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+  VkPhysicalDeviceSynchronization2FeaturesKHR s2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+  VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+  void* features = &f13;
+  uint32_t api = device_props_.apiVersion;
+  if (!core13_) {
+    dr.dynamicRendering = VK_TRUE;
+    s2.synchronization2 = VK_TRUE;
+    eds.extendedDynamicState = VK_TRUE;
+    dr.pNext = &s2;
+    s2.pNext = &eds;
+    features = &dr;
+    int count = api >= VK_API_VERSION_1_2 ? 3 : 5;
+    extensions.insert(extensions.end(), kPre13Extensions,
+                      kPre13Extensions + count);
+  }
+  // A portability implementation must have its subset extension turned
+  // on. Nothing we draw needs what it leaves out (triangle fans, image
+  // view swizzles, and so on).
+  auto device_exts = DeviceExtensions(physical_device_);
+  portability_subset_ = HasExtension(device_exts, "VK_KHR_portability_subset");
+  if (portability_subset_) {
+    extensions.push_back("VK_KHR_portability_subset");
+  }
+  device_api_version_ = VK_MAKE_API_VERSION(
+      0, 1, std::min(VK_API_VERSION_MINOR(api), core13_ ? 3u : 2u), 0);
 
   float priority = 1.0f;
   VkDeviceQueueCreateInfo qinfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1014,16 +1161,16 @@ void RendererVK::CreateDevice_() {
   qinfo.queueCount = 1;
   qinfo.pQueuePriorities = &priority;
 
-  const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
   VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-  info.pNext = &f13;
+  info.pNext = features;
   info.queueCreateInfoCount = 1;
   info.pQueueCreateInfos = &qinfo;
-  info.enabledExtensionCount = 1;
-  info.ppEnabledExtensionNames = extensions;
+  info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+  info.ppEnabledExtensionNames = extensions.data();
   info.pEnabledFeatures = &enabled;
   BA_VK_CHECK(vkCreateDevice(physical_device_, &info, nullptr, &device_));
   vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+  LoadEntryPoints_();
 
   // Pick a depth format.
   for (VkFormat f : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
@@ -1043,12 +1190,39 @@ void RendererVK::CreateDevice_() {
   }
 }
 
+void RendererVK::LoadEntryPoints_() {
+  auto load = [this](auto* fn, const char* core, const char* ext) {
+    auto p = vkGetDeviceProcAddr(device_, core13_ ? core : ext);
+    if (p == nullptr) {
+      FatalError(std::string("Vulkan entry point missing: ")
+                 + (core13_ ? core : ext));
+    }
+    *fn = reinterpret_cast<std::remove_pointer_t<decltype(fn)>>(p);
+  };
+  load(&g_vk.cmd_begin_rendering, "vkCmdBeginRendering",
+       "vkCmdBeginRenderingKHR");
+  load(&g_vk.cmd_end_rendering, "vkCmdEndRendering", "vkCmdEndRenderingKHR");
+  load(&g_vk.cmd_pipeline_barrier2, "vkCmdPipelineBarrier2",
+       "vkCmdPipelineBarrier2KHR");
+  load(&g_vk.cmd_write_timestamp2, "vkCmdWriteTimestamp2",
+       "vkCmdWriteTimestamp2KHR");
+  load(&g_vk.queue_submit2, "vkQueueSubmit2", "vkQueueSubmit2KHR");
+  load(&g_vk.cmd_set_cull_mode, "vkCmdSetCullMode", "vkCmdSetCullModeEXT");
+  load(&g_vk.cmd_set_front_face, "vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT");
+  load(&g_vk.cmd_set_depth_test_enable, "vkCmdSetDepthTestEnable",
+       "vkCmdSetDepthTestEnableEXT");
+  load(&g_vk.cmd_set_depth_write_enable, "vkCmdSetDepthWriteEnable",
+       "vkCmdSetDepthWriteEnableEXT");
+  load(&g_vk.cmd_set_depth_compare_op, "vkCmdSetDepthCompareOp",
+       "vkCmdSetDepthCompareOpEXT");
+}
+
 void RendererVK::CreateAllocator_() {
   VmaAllocatorCreateInfo info{};
   info.physicalDevice = physical_device_;
   info.device = device_;
   info.instance = instance_;
-  info.vulkanApiVersion = VK_API_VERSION_1_3;
+  info.vulkanApiVersion = device_api_version_;
   BA_VK_CHECK(vmaCreateAllocator(&info, &allocator_));
 }
 
@@ -1709,6 +1883,8 @@ void RendererVK::CreateSwapchain_() {
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
       | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
   info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  // Desktop surfaces are never rotated. Android in a rotated orientation
+  // needs pre-rotation handled (see VULKAN.md, platforms).
   info.preTransform = caps.currentTransform;
   info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) {
@@ -1854,8 +2030,8 @@ void RendererVK::BeginFrameIfNeeded_() {
   if (timestamp_pool_ != VK_NULL_HANDLE) {
     auto first = static_cast<uint32_t>(frame_slot_ * 2);
     vkCmdResetQueryPool(frame.cmd, timestamp_pool_, first, 2);
-    vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                         timestamp_pool_, first);
+    g_vk.cmd_write_timestamp2(frame.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                              timestamp_pool_, first);
     frame.timed = true;
   }
   frame.frame_number = frame_number_;
@@ -1882,9 +2058,9 @@ void RendererVK::EndFrame_() {
                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   }
   if (frame.timed) {
-    vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-                         timestamp_pool_,
-                         static_cast<uint32_t>(frame_slot_ * 2 + 1));
+    g_vk.cmd_write_timestamp2(cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                              timestamp_pool_,
+                              static_cast<uint32_t>(frame_slot_ * 2 + 1));
   }
   BA_VK_CHECK(vkEndCommandBuffer(cmd_));
 
@@ -1916,7 +2092,7 @@ void RendererVK::EndFrame_() {
     sinfo.signalSemaphoreInfoCount = 1;
     sinfo.pSignalSemaphoreInfos = &signal;
   }
-  BA_VK_CHECK(vkQueueSubmit2(queue_, 1, &sinfo, frame.fence));
+  BA_VK_CHECK(g_vk.queue_submit2(queue_, 1, &sinfo, frame.fence));
 
   if (have_swapchain_image_) {
     VkPresentInfoKHR pinfo{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2052,7 +2228,7 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   if (depth != nullptr) {
     info.pDepthAttachment = &depth_att;
   }
-  vkCmdBeginRendering(cmd_, &info);
+  g_vk.cmd_begin_rendering(cmd_, &info);
   rendering_active_ = true;
   dynamic_state_dirty_ = true;
   viewport_rect_ = target->content_rect();
@@ -2064,7 +2240,7 @@ void RendererVK::EndRendering_() {
   if (!rendering_active_) {
     return;
   }
-  vkCmdEndRendering(cmd_);
+  g_vk.cmd_end_rendering(cmd_);
   rendering_active_ = false;
   if (current_target_ != nullptr && !current_target_->is_screen()) {
     MakeReadable_(current_target_);
@@ -2468,17 +2644,17 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     if (!material_.double_sided) {
       cull = draw_front_ ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
     }
-    vkCmdSetCullMode(cmd_, cull);
+    g_vk.cmd_set_cull_mode(cmd_, cull);
     // See the class notes on orientation: offscreen targets are drawn
     // unflipped, which mirrors what counts as clockwise.
-    vkCmdSetFrontFace(cmd_, current_target_->is_screen()
-                                ? VK_FRONT_FACE_COUNTER_CLOCKWISE
-                                : VK_FRONT_FACE_CLOCKWISE);
-    vkCmdSetDepthTestEnable(cmd_, depth_testing_);
-    vkCmdSetDepthWriteEnable(cmd_, depth_writing_);
-    vkCmdSetDepthCompareOp(cmd_, draw_at_equal_depth_
-                                     ? VK_COMPARE_OP_LESS_OR_EQUAL
-                                     : VK_COMPARE_OP_LESS);
+    g_vk.cmd_set_front_face(cmd_, current_target_->is_screen()
+                                      ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                      : VK_FRONT_FACE_CLOCKWISE);
+    g_vk.cmd_set_depth_test_enable(cmd_, depth_testing_);
+    g_vk.cmd_set_depth_write_enable(cmd_, depth_writing_);
+    g_vk.cmd_set_depth_compare_op(cmd_, draw_at_equal_depth_
+                                            ? VK_COMPARE_OP_LESS_OR_EQUAL
+                                            : VK_COMPARE_OP_LESS);
     dynamic_state_dirty_ = false;
   }
   bool object = program == Program::kObject;

@@ -328,6 +328,7 @@ class RendererVK : public Renderer {
   void CreateInstance_(const SurfaceProvider& provider);
   void PickPhysicalDevice_();
   void CreateDevice_();
+  void LoadEntryPoints_();
   void CreateAllocator_();
   void CreateFrameResources_();
   void CreatePipelineObjects_();
@@ -441,6 +442,14 @@ class RendererVK : public Renderer {
   VmaAllocator allocator_{};
   bool validation_enabled_{};
   bool debug_utils_enabled_{};
+  /// Dynamic rendering, synchronization2 and extended dynamic state
+  /// come from Vulkan 1.3 core; otherwise from their extensions (1.1
+  /// and 1.2 devices: many Android drivers, older MoltenVK).
+  bool core13_{};
+  /// The device is a portability implementation (MoltenVK).
+  bool portability_subset_{};
+  /// For VMA: the device's version, capped at what we're built for.
+  uint32_t device_api_version_{};
   bool supports_anisotropy_{};
   bool supports_bc_{};
   bool supports_etc2_{};
