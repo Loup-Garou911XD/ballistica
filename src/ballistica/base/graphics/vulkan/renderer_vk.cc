@@ -394,10 +394,10 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
     if (render_view_id_ != 0) {
       return;
     }
-    if (texture_->texture_type() != TextureType::k2D) {
-      // Cube maps (reflections) aren't used by anything we draw yet.
-      return;
-    }
+    // Cube maps have six faces (layers), in Vulkan's layer order, which
+    // is also GL's face order.
+    bool cube = texture_->texture_type() == TextureType::kCubeMap;
+    uint32_t layers = cube ? 6 : 1;
     const TextureAssetPreloadData& pd = texture_->preload_datas()[0];
     int base = pd.base_level;
     if (pd.buffers[base] == nullptr) {
@@ -410,41 +410,56 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
         static_cast<uint32_t>(std::floor(std::log2(std::max(width, height))))
         + 1;
 
-    // Gather what we're uploading: either an uncompressed base level we
-    // generate mips from, or the compressed levels we were handed.
-    std::vector<std::pair<const uint8_t*, size_t>> levels;
-    std::vector<uint8_t> expanded;
+    // Gather what we're uploading for each layer: either an uncompressed
+    // base level we generate mips from, or the compressed levels we were
+    // handed.
     VkFormat vk_format = CompressedFormatVK(format);
-    bool generate_mips{};
-    if (vk_format == VK_FORMAT_UNDEFINED) {
-      expanded = ExpandToRGBA8(format, pd.buffers[base], pd.widths[base],
-                               pd.heights[base]);
-      if (expanded.empty()) {
+    bool generate_mips = vk_format == VK_FORMAT_UNDEFINED;
+    if (!generate_mips && !renderer_->SupportsCompressed(format)) {
+      BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
+                  "RendererVK: got a compressed texture format this device"
+                  " can't sample ("
+                      + std::to_string(static_cast<int>(format)) + ").");
+      return;
+    }
+    std::vector<std::vector<std::pair<const uint8_t*, size_t>>> levels(layers);
+    std::vector<std::vector<uint8_t>> expanded(layers);
+    uint32_t mips = generate_mips ? full_chain : UINT32_MAX;
+    for (uint32_t layer = 0; layer < layers; layer++) {
+      const TextureAssetPreloadData& lpd = texture_->preload_datas()[layer];
+      int lbase = lpd.base_level;
+      if (lpd.buffers[lbase] == nullptr || lpd.formats[lbase] != format
+          || lpd.widths[lbase] != pd.widths[base]
+          || lpd.heights[lbase] != pd.heights[base]) {
         BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
-                    "RendererVK: unhandled texture format "
-                        + std::to_string(static_cast<int>(format)) + ".");
+                    "RendererVK: cube map faces don't match ("
+                        + texture_->GetName() + ").");
         return;
       }
-      levels.emplace_back(expanded.data(), expanded.size());
-      vk_format = VK_FORMAT_R8G8B8A8_UNORM;
-      generate_mips = true;
-    } else {
-      if (!renderer_->SupportsCompressed(format)) {
-        BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
-                    "RendererVK: got a compressed texture format this device"
-                    " can't sample ("
-                        + std::to_string(static_cast<int>(format)) + ").");
-        return;
-      }
-      for (int src = base;
-           src < kMaxTextureLevels && pd.buffers[src] != nullptr
-           && pd.formats[src] == format && levels.size() < full_chain;
-           src++) {
-        levels.emplace_back(pd.buffers[src], pd.sizes[src]);
+      if (generate_mips) {
+        expanded[layer] = ExpandToRGBA8(format, lpd.buffers[lbase],
+                                        lpd.widths[lbase], lpd.heights[lbase]);
+        if (expanded[layer].empty()) {
+          BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
+                      "RendererVK: unhandled texture format "
+                          + std::to_string(static_cast<int>(format)) + ".");
+          return;
+        }
+        levels[layer].emplace_back(expanded[layer].data(),
+                                   expanded[layer].size());
+      } else {
+        for (int src = lbase;
+             src < kMaxTextureLevels && lpd.buffers[src] != nullptr
+             && lpd.formats[src] == format && levels[layer].size() < full_chain;
+             src++) {
+          levels[layer].emplace_back(lpd.buffers[src], lpd.sizes[src]);
+        }
+        mips = std::min(mips, static_cast<uint32_t>(levels[layer].size()));
       }
     }
-    uint32_t mips =
-        generate_mips ? full_chain : static_cast<uint32_t>(levels.size());
+    if (generate_mips) {
+      vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    }
 
     VkImageUsageFlags usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -452,26 +467,31 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
       usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
     image_ = renderer_->CreateImage(width, height, mips, vk_format, usage,
-                                    VK_IMAGE_ASPECT_COLOR_BIT);
+                                    VK_IMAGE_ASPECT_COLOR_BIT, layers);
 
-    // Stage all levels in one buffer, each 16-byte aligned.
+    // Stage all levels of all layers in one buffer, each 16-byte aligned.
+    uint32_t upload_mips = generate_mips ? 1 : mips;
     std::vector<VkBufferImageCopy> copies;
+    std::vector<std::pair<const uint8_t*, size_t>> sources;
     VkDeviceSize total{};
-    for (size_t i = 0; i < levels.size(); i++) {
-      total = (total + 15) & ~static_cast<VkDeviceSize>(15);
-      VkBufferImageCopy c{};
-      c.bufferOffset = total;
-      c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, static_cast<uint32_t>(i),
-                            0, 1};
-      c.imageExtent = {std::max(1u, width >> i), std::max(1u, height >> i), 1};
-      copies.push_back(c);
-      total += levels[i].second;
+    for (uint32_t layer = 0; layer < layers; layer++) {
+      for (uint32_t i = 0; i < upload_mips; i++) {
+        total = (total + 15) & ~static_cast<VkDeviceSize>(15);
+        VkBufferImageCopy c{};
+        c.bufferOffset = total;
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, layer, 1};
+        c.imageExtent = {std::max(1u, width >> i), std::max(1u, height >> i),
+                         1};
+        copies.push_back(c);
+        sources.push_back(levels[layer][i]);
+        total += levels[layer][i].second;
+      }
     }
     BufferVK staging = renderer_->CreateBuffer(
         total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr);
-    for (size_t i = 0; i < levels.size(); i++) {
+    for (size_t i = 0; i < copies.size(); i++) {
       memcpy(static_cast<uint8_t*>(staging.mapped) + copies[i].bufferOffset,
-             levels[i].first, levels[i].second);
+             sources[i].first, sources[i].second);
     }
     vmaFlushAllocation(renderer_->allocator(), staging.allocation, 0,
                        VK_WHOLE_SIZE);
@@ -493,9 +513,12 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
 
     bool quality_mips =
         g_base->graphics_server->quality() >= GraphicsQuality::kMedium;
+    // Cube maps clamp at face edges, as GL's do.
     set_ = renderer_->AllocateTextureSet(
-        image_.view, renderer_->GetSampler(pd.wrap_h, pd.wrap_v, mips > 1,
-                                           quality_mips || mips > 1));
+        image_.view,
+        renderer_->GetSampler(cube ? TextureWrapping::kClamp : pd.wrap_h,
+                              cube ? TextureWrapping::kClamp : pd.wrap_v,
+                              mips > 1, quality_mips || mips > 1));
   }
 
   auto render_view_id() const -> int { return render_view_id_; }
@@ -508,17 +531,20 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
                      uint32_t mips) {
     auto barrier = [&](uint32_t level, VkImageLayout from, VkImageLayout to) {
       ImageBarrier(cmd, image_.image,
-                   {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1}, from, to);
+                   {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, image_.layers},
+                   from, to);
     };
     for (uint32_t i = 1; i < mips; i++) {
       barrier(i - 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
       VkImageBlit blit{};
-      blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1};
+      // All layers (cube faces) at once.
+      blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0,
+                             image_.layers};
       blit.srcOffsets[1] = {
           static_cast<int32_t>(std::max(1u, width >> (i - 1))),
           static_cast<int32_t>(std::max(1u, height >> (i - 1))), 1};
-      blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+      blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, image_.layers};
       blit.dstOffsets[1] = {static_cast<int32_t>(std::max(1u, width >> i)),
                             static_cast<int32_t>(std::max(1u, height >> i)), 1};
       vkCmdBlitImage(cmd, image_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -698,6 +724,7 @@ RendererVK::~RendererVK() {
   }
   DestroyImageNow(&white_image_);
   DestroyImageNow(&neutral_mask_image_);
+  DestroyImageNow(&white_cube_image_);
   DestroySwapchain_();
   for (auto pool : descriptor_pools_) {
     vkDestroyDescriptorPool(device_, pool, nullptr);
@@ -722,7 +749,10 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, shield_frag_, nullptr);
   vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
+  vkDestroyDescriptorSetLayout(device_, frame_set_layout_, nullptr);
+  vkDestroyDescriptorPool(device_, frame_pool_, nullptr);
   for (auto& f : frames_) {
+    DestroyBufferNow(&f.uniforms);
     vkDestroyFence(device_, f.fence, nullptr);
     vkDestroySemaphore(device_, f.image_available, nullptr);
   }
@@ -870,7 +900,7 @@ void RendererVK::PickPhysicalDevice_() {
     // Our push constants and texture sets. Every desktop GPU has these;
     // the spec minimums are 128 bytes and 4 sets.
     if (props.limits.maxPushConstantsSize < sizeof(PushConstants)
-        || props.limits.maxBoundDescriptorSets < kSlotCount) {
+        || props.limits.maxBoundDescriptorSets < kSlotCount + 1) {
       continue;
     }
     int score = 1;
@@ -1002,17 +1032,59 @@ void RendererVK::CreatePipelineObjects_() {
   BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
                                           &texture_set_layout_));
 
+  // Per-frame uniforms: one buffer per frame in flight, with a block
+  // written each time the values change, picked by dynamic offset.
+  VkDescriptorSetLayoutBinding ubinding{};
+  ubinding.binding = 0;
+  ubinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+  ubinding.descriptorCount = 1;
+  ubinding.stageFlags =
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  linfo.pBindings = &ubinding;
+  BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
+                                          &frame_set_layout_));
+  VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                             kFramesInFlight};
+  VkDescriptorPoolCreateInfo poolinfo{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  poolinfo.maxSets = kFramesInFlight;
+  poolinfo.poolSizeCount = 1;
+  poolinfo.pPoolSizes = &psize;
+  BA_VK_CHECK(
+      vkCreateDescriptorPool(device_, &poolinfo, nullptr, &frame_pool_));
+  VkDeviceSize align = std::max<VkDeviceSize>(
+      1, device_props_.limits.minUniformBufferOffsetAlignment);
+  uniform_stride_ = (sizeof(FrameUniforms) + align - 1) / align * align;
+  for (auto& f : frames_) {
+    f.uniforms = CreateBuffer(kFrameUniformBytes,
+                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr);
+    VkDescriptorSetAllocateInfo ainfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ainfo.descriptorPool = frame_pool_;
+    ainfo.descriptorSetCount = 1;
+    ainfo.pSetLayouts = &frame_set_layout_;
+    BA_VK_CHECK(vkAllocateDescriptorSets(device_, &ainfo, &f.uniform_set));
+    VkDescriptorBufferInfo binfo{f.uniforms.buffer, 0, sizeof(FrameUniforms)};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = f.uniform_set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    write.pBufferInfo = &binfo;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+  }
+
   VkPushConstantRange range{};
   range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   range.size = sizeof(PushConstants);
   // One single-texture set per texture slot, so any texture's own set
-  // can go in any slot.
-  VkDescriptorSetLayout set_layouts[kSlotCount];
+  // can go in any slot, then the per-frame uniforms.
+  VkDescriptorSetLayout set_layouts[kSlotCount + 1];
   std::fill(std::begin(set_layouts), std::end(set_layouts),
             texture_set_layout_);
+  set_layouts[kFrameSet] = frame_set_layout_;
   VkPipelineLayoutCreateInfo pinfo{
       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-  pinfo.setLayoutCount = kSlotCount;
+  pinfo.setLayoutCount = kSlotCount + 1;
   pinfo.pSetLayouts = set_layouts;
   pinfo.pushConstantRangeCount = 1;
   pinfo.pPushConstantRanges = &range;
@@ -1052,18 +1124,25 @@ void RendererVK::CreatePipelineObjects_() {
 }
 
 auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
-                                  const uint8_t* rgba) -> ImageVK {
+                                  const uint8_t* rgba, uint32_t layers)
+    -> ImageVK {
   ImageVK image =
       CreateImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM,
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                  VK_IMAGE_ASPECT_COLOR_BIT);
-  BufferVK staging = CreateBuffer(static_cast<VkDeviceSize>(width) * height * 4,
-                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, rgba);
+                  VK_IMAGE_ASPECT_COLOR_BIT, layers);
+  // A multi-layer copy reads the layers one after another.
+  size_t layer_bytes = static_cast<size_t>(width) * height * 4;
+  std::vector<uint8_t> pixels(layer_bytes * layers);
+  for (uint32_t i = 0; i < layers; i++) {
+    memcpy(pixels.data() + i * layer_bytes, rgba, layer_bytes);
+  }
+  BufferVK staging = CreateBuffer(
+      pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels.data());
   RunOneShot([&](VkCommandBuffer cmd) {
     Transition(cmd, &image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c{};
     c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    c.imageSubresource.layerCount = 1;
+    c.imageSubresource.layerCount = layers;
     c.imageExtent = {width, height, 1};
     vkCmdCopyBufferToImage(cmd, staging.buffer, image.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -1082,6 +1161,8 @@ void RendererVK::CreateDefaultTextures_() {
   uint8_t red[4]{255, 0, 0, 255};
   neutral_mask_image_ = CreateRGBA8Image(1, 1, red);
   neutral_mask_set_ = AllocateTextureSet(neutral_mask_image_.view, sampler);
+  white_cube_image_ = CreateRGBA8Image(1, 1, white, 6);
+  white_cube_set_ = AllocateTextureSet(white_cube_image_.view, sampler);
 }
 
 void RendererVK::ReportTextureCompressionTypes_() {
@@ -1200,11 +1281,13 @@ void RendererVK::DestroyBufferNow(BufferVK* buffer) {
 
 auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
                              VkFormat format, VkImageUsageFlags usage,
-                             VkImageAspectFlags aspect) -> ImageVK {
+                             VkImageAspectFlags aspect, uint32_t layers)
+    -> ImageVK {
   ImageVK out;
   out.width = width;
   out.height = height;
   out.mip_levels = mips;
+  out.layers = layers;
   out.format = format;
   out.aspect = aspect;
   VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1212,7 +1295,10 @@ auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
   info.format = format;
   info.extent = {width, height, 1};
   info.mipLevels = mips;
-  info.arrayLayers = 1;
+  info.arrayLayers = layers;
+  if (layers == 6) {
+    info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+  }
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
   info.usage = usage;
@@ -1221,18 +1307,19 @@ auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
   ainfo.usage = VMA_MEMORY_USAGE_AUTO;
   BA_VK_CHECK(vmaCreateImage(allocator_, &info, &ainfo, &out.image,
                              &out.allocation, nullptr));
-  out.view = CreateView(out.image, format, aspect, mips);
+  out.view = CreateView(out.image, format, aspect, mips, layers);
   return out;
 }
 
 auto RendererVK::CreateView(VkImage image, VkFormat format,
-                            VkImageAspectFlags aspect, uint32_t mips)
-    -> VkImageView {
+                            VkImageAspectFlags aspect, uint32_t mips,
+                            uint32_t layers) -> VkImageView {
   VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   vinfo.image = image;
-  vinfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  vinfo.viewType =
+      layers == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
   vinfo.format = format;
-  vinfo.subresourceRange = {aspect, 0, mips, 0, 1};
+  vinfo.subresourceRange = {aspect, 0, mips, 0, layers};
   VkImageView view{};
   BA_VK_CHECK(vkCreateImageView(device_, &vinfo, nullptr, &view));
   return view;
@@ -1262,7 +1349,8 @@ void RendererVK::Transition(VkCommandBuffer cmd, ImageVK* image,
   if (image->layout == layout) {
     return;
   }
-  ImageBarrier(cmd, image->image, {image->aspect, 0, image->mip_levels, 0, 1},
+  ImageBarrier(cmd, image->image,
+               {image->aspect, 0, image->mip_levels, 0, image->layers},
                image->layout, layout);
   image->layout = layout;
 }
@@ -1604,6 +1692,8 @@ void RendererVK::BeginFrameIfNeeded_() {
   cmd_ = frame.cmd;
   bound_pipeline_key_ = kNoPipeline;
   std::fill(std::begin(bound_sets_), std::end(bound_sets_), VK_NULL_HANDLE);
+  frame.uniform_used = 0;
+  uniforms_bound_ = false;
   bound_vertex_buffers_[0] = bound_vertex_buffers_[1] = VK_NULL_HANDLE;
   bound_index_buffer_ = VK_NULL_HANDLE;
   dynamic_state_dirty_ = true;
@@ -1970,10 +2060,10 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
     add_attr(offsetof(VertexSmokeFull, erode), VK_FORMAT_R8_UNORM);
     add_attr(offsetof(VertexSmokeFull, diffuse), VK_FORMAT_R8_UNORM);
     add_attr(offsetof(VertexSmokeFull, color), VK_FORMAT_R8G8B8A8_UNORM);
-  } else if (program == Program::kPostProcess) {
-    // Normals, for distortion. Layouts without them feed position
-    // (only the distort variant reads them). The fourth component is
-    // padding.
+  } else if (program == Program::kPostProcess || program == Program::kObject) {
+    // Normals, for distortion and reflections. Layouts without them
+    // feed position (draws with them don't read it). The fourth
+    // component is padding.
     if (layout == VertexLayout::kObjectFull) {
       add_attr(offsetof(VertexObjectFull, normal),
                VK_FORMAT_R16G16B16A16_SNORM);
@@ -2189,7 +2279,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     case Program::kSimple:
       break;
     case Program::kObject:
-      set_count = kVignetteSlot + 1;
+      set_count = kReflectionSlot + 1;
       break;
     case Program::kColorize:
       set_count = kColorizeSlot + 1;
@@ -2234,10 +2324,11 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     for (int i = 0; i < 3; i++) {
       push.color[i] *= tint().v[i];
     }
-    const Matrix44f& ls = gs->light_shadow_projection_matrix();
-    memcpy(push.extra.object.light_shadow,
-           material_.world_space ? ls.m : (gs->GetModelWorldMatrix() * ls).m,
-           sizeof(push.extra.object.light_shadow));
+    memcpy(push.extra.object.model_world,
+           material_.world_space ? kMatrix44fIdentity.m
+                                 : gs->GetModelWorldMatrix().m,
+           sizeof(push.extra.object.model_world));
+    BindFrameUniforms_();
   } else if (program == Program::kSprite) {
     memcpy(push.extra.sprite.cam_orient, gs->GetCamOrientMatrix().m,
            sizeof(push.extra.sprite.cam_orient));
@@ -2407,10 +2498,9 @@ static_assert(std::size(kShadingInfo)
 // Shading types drawn with the object or colorize program, and where
 // they keep the arguments those programs use, as indices into the ints
 // and floats read for them (-1 for none): light/shadow type, world
-// space, premultiplied add, add color, colorize colors; then whether
-// there's a colorize mask. A colorize mask, when there
+// space, premultiplied add, add color, colorize colors, reflection
+// color; then whether there's a colorize mask. A colorize mask, when there
 // is one, is always texture 1, and a mask (colorize program) texture 2.
-// The reflection color and cube map are read but unused for now.
 struct ProgramArgs {
   RendererVK::Program program;
   int8_t light_shadow_int;
@@ -2419,47 +2509,49 @@ struct ProgramArgs {
   /// Object: add color. Colorize: mask add multiplier.
   int8_t add_float;
   int8_t colorize_float;
+  /// Object: reflection color. The cube map is the last texture.
+  int8_t reflect_float;
   bool mask;
 };
 constexpr auto GetProgramArgs(ShadingType t) -> std::optional<ProgramArgs> {
   using P = RendererVK::Program;
   switch (t) {
     case ShadingType::kSimpleTextureModulatedColorized:
-      return {{P::kColorize, -1, -1, -1, -1, 3, false}};
+      return {{P::kColorize, -1, -1, -1, -1, 3, -1, false}};
     case ShadingType::kSimpleTextureModulatedColorizedMasked:
-      return {{P::kColorize, -1, -1, -1, 13, 4, true}};
+      return {{P::kColorize, -1, -1, -1, 13, 4, -1, true}};
     case ShadingType::kSimpleTextureModulatedTransparentColorized:
-      return {{P::kColorize, -1, -1, -1, -1, 4, false}};
+      return {{P::kColorize, -1, -1, -1, -1, 4, -1, false}};
     case ShadingType::kSimpleTextureModulatedTransparentColorizedMasked:
-      return {{P::kColorize, -1, -1, -1, 13, 4, true}};
+      return {{P::kColorize, -1, -1, -1, 13, 4, -1, true}};
     case ShadingType::kObject:
-      return {{P::kObject, -1, -1, -1, -1, -1, false}};
+      return {{P::kObject, -1, -1, -1, -1, -1, -1, false}};
     case ShadingType::kObjectTransparent:
-      return {{P::kObject, -1, -1, 1, -1, -1, false}};
+      return {{P::kObject, -1, -1, 1, -1, -1, -1, false}};
     case ShadingType::kObjectLightShadow:
-      return {{P::kObject, 0, 1, -1, -1, -1, false}};
+      return {{P::kObject, 0, 1, -1, -1, -1, -1, false}};
     case ShadingType::kObjectLightShadowFacingRatio:
-      return {{P::kObject, 0, -1, -1, -1, -1, false}};
+      return {{P::kObject, 0, -1, -1, -1, -1, -1, false}};
     case ShadingType::kObjectLightShadowTransparent:
     case ShadingType::kObjectLightShadowFacingRatioTransparent:
-      return {{P::kObject, 2, -1, 1, -1, -1, false}};
+      return {{P::kObject, 2, -1, 1, -1, -1, -1, false}};
     case ShadingType::kObjectReflect:
-      return {{P::kObject, -1, 0, -1, -1, -1, false}};
+      return {{P::kObject, -1, 0, -1, -1, -1, 3, false}};
     case ShadingType::kObjectReflectTransparent:
-      return {{P::kObject, -1, -1, 1, -1, -1, false}};
+      return {{P::kObject, -1, -1, 1, -1, -1, 4, false}};
     case ShadingType::kObjectReflectAddTransparent:
-      return {{P::kObject, -1, -1, 1, 4, -1, false}};
+      return {{P::kObject, -1, -1, 1, 4, -1, 7, false}};
     case ShadingType::kObjectReflectLightShadow:
     case ShadingType::kObjectReflectLightShadowDoubleSided:
-      return {{P::kObject, 0, 1, -1, -1, -1, false}};
+      return {{P::kObject, 0, 1, -1, -1, -1, 3, false}};
     case ShadingType::kObjectReflectLightShadowTransparent:
-      return {{P::kObject, 2, -1, 1, -1, -1, false}};
+      return {{P::kObject, 2, -1, 1, -1, -1, 4, false}};
     case ShadingType::kObjectReflectLightShadowColorized:
-      return {{P::kObject, 0, -1, -1, -1, 6, false}};
+      return {{P::kObject, 0, -1, -1, -1, 6, 3, false}};
     case ShadingType::kObjectReflectLightShadowAdd:
-      return {{P::kObject, 0, -1, -1, 3, -1, false}};
+      return {{P::kObject, 0, -1, -1, 3, -1, 6, false}};
     case ShadingType::kObjectReflectLightShadowAddColorized:
-      return {{P::kObject, 0, -1, -1, 3, 9, false}};
+      return {{P::kObject, 0, -1, -1, 3, 9, 6, false}};
     default:
       return std::nullopt;
   }
@@ -2583,6 +2675,49 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       return;
   }
   fx.misc[1] = premult;
+}
+
+auto RendererVK::CubeTextureSet_(const TextureAsset* t) -> VkDescriptorSet {
+  if (t == nullptr || t->texture_type() != TextureType::kCubeMap) {
+    return white_cube_set_;
+  }
+  auto* data = static_cast<TextureDataVK*>(t->renderer_data());
+  assert(data == dynamic_cast<TextureDataVK*>(t->renderer_data()));
+  return data->set() != VK_NULL_HANDLE ? data->set() : white_cube_set_;
+}
+
+void RendererVK::BindFrameUniforms_() {
+  auto* gs = g_base->graphics_server;
+  FrameUniforms u{};
+  memcpy(u.light_shadow_projection, gs->light_shadow_projection_matrix().m,
+         sizeof(u.light_shadow_projection));
+  const Vector3f& p = gs->cam_pos();
+  u.cam_pos[0] = p.x;
+  u.cam_pos[1] = p.y;
+  u.cam_pos[2] = p.z;
+  u.cam_pos[3] = 1.0f;
+  if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {
+    return;
+  }
+  FrameResources& frame = frames_[frame_slot_];
+  if (frame.uniform_used + uniform_stride_ > kFrameUniformBytes) {
+    // Hundreds of passes in a frame; keep the last values rather than
+    // overwrite ones earlier draws still use.
+    BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
+                "RendererVK: out of per-frame uniform space.");
+    return;
+  }
+  memcpy(static_cast<uint8_t*>(frame.uniforms.mapped) + frame.uniform_used, &u,
+         sizeof(u));
+  vmaFlushAllocation(allocator_, frame.uniforms.allocation, frame.uniform_used,
+                     sizeof(u));
+  auto offset = static_cast<uint32_t>(frame.uniform_used);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipeline_layout_, kFrameSet, 1, &frame.uniform_set, 1,
+                          &offset);
+  frame.uniform_used += uniform_stride_;
+  bound_uniforms_ = u;
+  uniforms_bound_ = true;
 }
 
 auto RendererVK::CameraDepthSet_() -> VkDescriptorSet {
@@ -2737,6 +2872,16 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       o.params[0] = args->add_premult_int >= 0 && ints[args->add_premult_int];
       o.params[1] = m.sets[kLightShadowSlot] != VK_NULL_HANDLE;
       o.params[2] = m.blend != BlendMode::kNone;
+      // Reflections take on the tint and ambient color now, as GL's
+      // SetReflectionMult does; zero means none.
+      m.sets[kReflectionSlot] = white_cube_set_;
+      if (args->reflect_float >= 0) {
+        for (int i = 0; i < 3; i++) {
+          o.reflect[i] = floats[args->reflect_float + i] * tint().v[i]
+                         * ambient_color().v[i];
+        }
+        m.sets[kReflectionSlot] = CubeTextureSet_(textures[info.textures - 1]);
+      }
     } else {
       // Colorize. GL's masked programs fade the mask's additive terms and
       // scale a straight mask by hand only under premultiplied blending.

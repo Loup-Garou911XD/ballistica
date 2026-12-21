@@ -113,6 +113,8 @@ class RendererVK : public Renderer {
     uint32_t width{};
     uint32_t height{};
     uint32_t mip_levels{1};
+    /// 6 for cube maps.
+    uint32_t layers{1};
   };
 
  protected:
@@ -173,13 +175,15 @@ class RendererVK : public Renderer {
   struct PushConstants {
     /// Object and colorize programs (colorize ignores light_shadow).
     struct Object {
-      /// Model space to light/shadow buffer.
-      float light_shadow[16];
+      /// Model space to world space; identity for world-space meshes.
+      float model_world[16];
       /// Object: add color. Colorize: mask add multiplier.
       float add[4];
       float colorize[3][4];
       /// Per-program flags; see the shaders.
       float params[4];
+      /// Reflection color (zero for none), with tint and ambient color.
+      float reflect[4];
     };
     struct Fx {
       float shadow_params[4];
@@ -247,7 +251,17 @@ class RendererVK : public Renderer {
     kVignetteSlot,
     kBlurMoreSlot = kVignetteSlot,
     kSlightBlurSlot,
+    kReflectionSlot = kSlightBlurSlot,
     kSlotCount
+  };
+  /// The descriptor set after the texture slots: per-frame uniforms.
+  static constexpr uint32_t kFrameSet = kSlotCount;
+
+  /// Values that change per pass rather than per draw, in a uniform
+  /// buffer (see shaders/object.vert).
+  struct FrameUniforms {
+    float light_shadow_projection[16];
+    float cam_pos[4];
   };
 
   /// What the current shading type asks for, as far as our programs
@@ -275,6 +289,10 @@ class RendererVK : public Renderer {
     VkFence fence{};
     VkSemaphore image_available{};
     uint64_t frame_number{};
+    /// FrameUniforms blocks written this frame, one per change.
+    BufferVK uniforms;
+    VkDescriptorSet uniform_set{};
+    VkDeviceSize uniform_used{};
   };
 
   /// Something the GPU may still be using, to destroy once the frame
@@ -343,6 +361,10 @@ class RendererVK : public Renderer {
   void ReadPostProcessArgs_(ShadingType shading, float distort, Material* m);
   /// The camera buffer's depth, or null if there's no camera buffer.
   auto CameraDepthSet_() -> VkDescriptorSet;
+  /// A cube map's set, or a white cube if it has none.
+  auto CubeTextureSet_(const TextureAsset* t) -> VkDescriptorSet;
+  /// Make sure the per-frame uniforms bound match the graphics server's.
+  void BindFrameUniforms_();
   /// Leave an offscreen target's images where samplers can read them.
   void MakeReadable_(RenderTargetVK* target);
 
@@ -361,11 +383,12 @@ class RendererVK : public Renderer {
                      VkBufferUsageFlags usage);
   void DestroyBufferDeferred(BufferVK* buffer);
   void DestroyBufferNow(BufferVK* buffer);
+  /// Six layers make a cube map.
   auto CreateImage(uint32_t width, uint32_t height, uint32_t mips,
                    VkFormat format, VkImageUsageFlags usage,
-                   VkImageAspectFlags aspect) -> ImageVK;
+                   VkImageAspectFlags aspect, uint32_t layers = 1) -> ImageVK;
   auto CreateView(VkImage image, VkFormat format, VkImageAspectFlags aspect,
-                  uint32_t mips) -> VkImageView;
+                  uint32_t mips, uint32_t layers = 1) -> VkImageView;
   void DestroyImageDeferred(ImageVK* image);
   void DestroyImageNow(ImageVK* image);
   /// Record a layout change for an image into a command buffer.
@@ -376,8 +399,9 @@ class RendererVK : public Renderer {
       -> VkDescriptorSet;
   void FreeTextureSetDeferred(VkDescriptorSet set);
   /// Make a sampled RGBA8 image from pixels (rows bottom-up, as GL).
-  auto CreateRGBA8Image(uint32_t width, uint32_t height, const uint8_t* rgba)
-      -> ImageVK;
+  /// Every layer gets the same pixels.
+  auto CreateRGBA8Image(uint32_t width, uint32_t height, const uint8_t* rgba,
+                        uint32_t layers = 1) -> ImageVK;
   auto GetSampler(TextureWrapping wrap_u, TextureWrapping wrap_v, bool mipmaps,
                   bool linear) -> VkSampler;
   /// Whether this device can sample a compressed texture format.
@@ -417,6 +441,9 @@ class RendererVK : public Renderer {
 
   // Frames.
   static constexpr int kFramesInFlight = 2;
+  /// Room for a few hundred FrameUniforms changes a frame; they change
+  /// per pass, not per draw.
+  static constexpr VkDeviceSize kFrameUniformBytes = 64 * 1024;
   FrameResources frames_[kFramesInFlight]{};
   int frame_slot_{};
   uint64_t frame_number_{1};
@@ -431,6 +458,13 @@ class RendererVK : public Renderer {
 
   // Pipelines.
   VkDescriptorSetLayout texture_set_layout_{};
+  VkDescriptorSetLayout frame_set_layout_{};
+  VkDescriptorPool frame_pool_{};
+  /// Spacing of FrameUniforms blocks (the device's offset alignment).
+  VkDeviceSize uniform_stride_{};
+  /// What's bound at kFrameSet in this frame's command buffer.
+  FrameUniforms bound_uniforms_{};
+  bool uniforms_bound_{};
   std::vector<VkDescriptorPool> descriptor_pools_;
   std::unordered_map<VkDescriptorSet, VkDescriptorPool> set_pools_;
   VkPipelineLayout pipeline_layout_{};
@@ -459,6 +493,9 @@ class RendererVK : public Renderer {
   /// Opaque red: a mask that changes nothing.
   ImageVK neutral_mask_image_;
   VkDescriptorSet neutral_mask_set_{};
+  /// For objects without reflections.
+  ImageVK white_cube_image_;
+  VkDescriptorSet white_cube_set_{};
 
   // Current drawing state.
   /// The target we're drawing into right now.

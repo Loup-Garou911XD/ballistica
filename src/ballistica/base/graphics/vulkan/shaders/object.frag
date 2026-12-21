@@ -6,23 +6,27 @@
 layout(push_constant) uniform PushConstants {
   mat4 mvp;
   vec4 color;
-  mat4 light_shadow;
+  mat4 model_world;
   vec4 add;
   vec4 colorize[3];
   // x: 1 if color and texture are premultiplied (transparent draws).
   // y: 1 to apply the light/shadow buffer.
   // z: 1 for transparent draws.
   vec4 params;
+  // Reflection color (zero for none).
+  vec4 reflect;
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D color_tex;
 layout(set = 1, binding = 0) uniform sampler2D light_shadow_tex;
 layout(set = 2, binding = 0) uniform sampler2D colorize_tex;
 layout(set = 3, binding = 0) uniform sampler2D vignette_tex;
+layout(set = 4, binding = 0) uniform samplerCube reflection_tex;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_screen;
 layout(location = 2) in vec4 v_light_shadow_uv;
+layout(location = 3) in vec3 v_reflect;
 
 layout(location = 0) out vec4 out_color;
 
@@ -50,6 +54,8 @@ void main() {
     }
   }
 
+  c += vec4(pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
+            0.0);
   c += vec4(pc.add.rgb * add_k, 0.0);
   c -= vec4(textureProj(vignette_tex, v_screen).rgb * add_k, 0.0);
   out_color = c;

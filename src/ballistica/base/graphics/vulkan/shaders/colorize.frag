@@ -7,12 +7,12 @@
 
 #version 450
 
-// Keep in step with RendererVK::PushConstants (light_shadow is the
+// Keep in step with RendererVK::PushConstants (model_world is the
 // object program's and unused here).
 layout(push_constant) uniform PushConstants {
   mat4 mvp;
   vec4 color;
-  mat4 light_shadow;
+  mat4 model_world;
   // Multiplies the mask's additive (green and blue) terms.
   vec4 mask_add_mult;
   vec4 colorize[3];
