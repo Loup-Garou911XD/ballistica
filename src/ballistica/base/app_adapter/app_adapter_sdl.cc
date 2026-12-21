@@ -28,6 +28,11 @@
 #include "ballistica/base/graphics/gl/renderer_gl.h"
 #include "ballistica/base/graphics/graphics.h"
 #include "ballistica/base/graphics/graphics_server.h"
+#if BA_ENABLE_VULKAN
+#include <SDL3/SDL_vulkan.h>
+
+#include "ballistica/base/graphics/vulkan/renderer_vk.h"
+#endif
 #include "ballistica/base/input/device/joystick_input.h"
 #include "ballistica/base/input/input.h"
 #include "ballistica/base/logic/logic.h"
@@ -377,7 +382,14 @@ void AppAdapterSDL::ApplyGraphicsSettings(
     vsync_ = vsync;
     vsync_actually_enabled_ = false;
   }
-  if (vsync != vsync_) {
+  if (use_vulkan_) {
+#if BA_ENABLE_VULKAN
+    // No GL swap interval here; it's the swapchain's present mode.
+    vsync_actually_enabled_ =
+        static_cast<RendererVK*>(graphics_server->renderer())->SetVSync(vsync);
+#endif
+    vsync_ = vsync;
+  } else if (vsync != vsync_) {
     switch (vsync) {
       case VSync::kUnset:
       case VSync::kNever: {
@@ -461,6 +473,10 @@ void AppAdapterSDL::SwapBuffers_() {
     return;
   }
 #endif
+  if (use_vulkan_) {
+    // The Vulkan renderer presents at the end of each frame itself.
+    return;
+  }
   SDL_GL_SwapWindow(sdl_window_);
 }
 
@@ -1360,9 +1376,16 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
     // is exactly what fails in session 0).
     offscreen = OffscreenGLWindows::Requested();
 #endif
+#if BA_ENABLE_VULKAN
+    if (auto renderer_env = g_core->platform->GetEnv("BA_RENDERER")) {
+      use_vulkan_ = (*renderer_env == "vulkan") && !offscreen;
+    }
+#endif
     SDL_WindowFlags flags =
         SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE;
-    if (!offscreen) {
+    if (use_vulkan_) {
+      flags |= SDL_WINDOW_VULKAN;
+    } else if (!offscreen) {
       flags |= SDL_WINDOW_OPENGL;
     }
     if (settings->fullscreen) {
@@ -1429,7 +1452,9 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
                  + " by " + std::to_string(height) + " (video driver "
                  + SDLVideoDriverName_() + "): " + SDL_GetError());
     }
-    if (offscreen) {
+    if (use_vulkan_) {
+      // The renderer makes its own instance and surface below.
+    } else if (offscreen) {
 #if BA_HAVE_OFFSCREEN_GL_WINDOWS
       int pixels_x{}, pixels_y{};
       SDL_GetWindowSizeInPixels(sdl_window_, &pixels_x, &pixels_y);
@@ -1470,7 +1495,38 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
     // Now assign a GL renderer to the graphics-server to do its work.
     assert(!gs->renderer());
     if (!gs->renderer()) {
+#if BA_ENABLE_VULKAN
+      if (use_vulkan_) {
+        RendererVK::SurfaceProvider provider;
+        Uint32 ext_count{};
+        const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+        if (exts == nullptr) {
+          FatalError(std::string("SDL has no Vulkan support here: ")
+                     + SDL_GetError());
+        }
+        for (Uint32 i = 0; i < ext_count; i++) {
+          provider.instance_extensions.emplace_back(exts[i]);
+        }
+        SDL_Window* window = sdl_window_;
+        provider.create_surface = [window](VkInstance instance) {
+          VkSurfaceKHR surface{};
+          if (!SDL_Vulkan_CreateSurface(window, instance, nullptr,
+                                        &surface)) {
+            g_core->logging->Log(
+                LogName::kBaGraphics, LogLevel::kError,
+                std::string("SDL_Vulkan_CreateSurface failed: ")
+                    + SDL_GetError());
+            return VkSurfaceKHR{};
+          }
+          return surface;
+        };
+        gs->set_renderer(new RendererVK(std::move(provider)));
+      } else {
+        gs->set_renderer(new RendererGL());
+      }
+#else
       gs->set_renderer(new RendererGL());
+#endif
     }
   }
 

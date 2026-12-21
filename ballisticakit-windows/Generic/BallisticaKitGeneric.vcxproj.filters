@@ -712,6 +712,18 @@
     <ClInclude Include="..\..\src\ballistica\base\graphics\texture\ktx2.h">
       <Filter>ballistica\base\graphics\texture</Filter>
     </ClInclude>
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.cc">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClCompile>
+    <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.h">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\shaders_spv.h">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClInclude>
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\vma_impl.cc">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClCompile>
     <ClInclude Include="..\..\src\ballistica\base\input\device\feedback_event.h">
       <Filter>ballistica\base\input\device</Filter>
     </ClInclude>
@@ -2456,6 +2468,7 @@
     <Filter Include="ballistica\base\graphics\support" />
     <Filter Include="ballistica\base\graphics\text" />
     <Filter Include="ballistica\base\graphics\texture" />
+    <Filter Include="ballistica\base\graphics\vulkan" />
     <Filter Include="ballistica\base\input" />
     <Filter Include="ballistica\base\input\device" />
     <Filter Include="ballistica\base\input\support" />

@@ -1,0 +1,360 @@
+// Released under the MIT License. See LICENSE for details.
+
+#ifndef BALLISTICA_BASE_GRAPHICS_VULKAN_RENDERER_VK_H_
+#define BALLISTICA_BASE_GRAPHICS_VULKAN_RENDERER_VK_H_
+
+#if BA_ENABLE_VULKAN
+
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "ballistica/base/graphics/renderer/renderer.h"
+#include "ballistica/shared/foundation/object.h"
+#include "ballistica/shared/math/rect.h"
+
+// Forward-declared so the header doesn't pull in the allocator.
+typedef struct VmaAllocator_T* VmaAllocator;
+typedef struct VmaAllocation_T* VmaAllocation;
+
+namespace ballistica::base {
+
+/// Renderer backed by Vulkan 1.3.
+///
+/// Work in progress. Uses dynamic rendering (no render-pass or
+/// framebuffer objects) and dynamic state for depth, culling and
+/// viewports, so the only thing pipelines are keyed on is vertex
+/// layout, blending, topology and attachment formats.
+///
+/// Image orientation: swapchain images are drawn top-down (negative
+/// viewport height, as is usual in Vulkan), while offscreen targets are
+/// drawn bottom-up like GL framebuffers so that the texture coordinates
+/// the engine computes for sampling them keep working unchanged.
+class RendererVK : public Renderer {
+ public:
+  class TextureDataVK;
+  class MeshAssetDataVK;
+  class MeshDataVK;
+  class RenderTargetVK;
+  struct RenderViewDataVK;
+
+  /// How the window system hands us a surface.
+  struct SurfaceProvider {
+    /// Instance extensions the window system needs.
+    std::vector<std::string> instance_extensions;
+    /// Make a surface for the window, or return VK_NULL_HANDLE on
+    /// failure.
+    std::function<VkSurfaceKHR(VkInstance)> create_surface;
+  };
+
+  explicit RendererVK(SurfaceProvider surface_provider);
+  ~RendererVK() override;
+
+  /// Pick the swapchain present mode for a vsync setting; takes effect
+  /// on the next frame. Returns whether vsync is on.
+  auto SetVSync(VSync vsync) -> bool;
+
+  void Load() override;
+  void Unload() override;
+  auto ReadBackFrame(std::vector<uint8_t>* rgba, int* width, int* height,
+                     bool* content_only) -> bool override;
+  auto GetAutoGraphicsQuality() -> GraphicsQuality override;
+  auto GetAutoTextureQuality() -> TextureQuality override;
+  auto GetMSAASampleCounts() -> std::vector<int> override;
+
+  /// Where vertex data for a draw comes from. Each of our mesh types
+  /// stores its vertices in one of these arrangements.
+  enum class VertexLayout : uint8_t {
+    kObjectFull,
+    kSimpleFull,
+    kDualTextureFull,
+    kSimpleSplit,
+    kObjectSplit,
+    kSmokeFull,
+    kSprite,
+  };
+
+  /// A GPU buffer with its allocation. All of ours stay mapped.
+  struct BufferVK {
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    void* mapped{};
+  };
+
+  /// A GPU image with its allocation and the layout we last left it in.
+  struct ImageVK {
+    VkImage image{};
+    VmaAllocation allocation{};
+    VkImageView view{};
+    VkFormat format{VK_FORMAT_UNDEFINED};
+    VkImageAspectFlags aspect{};
+    VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+    uint32_t width{};
+    uint32_t height{};
+    uint32_t mip_levels{1};
+  };
+
+ protected:
+  void DrawDebug() override;
+  void CheckForErrors() override;
+  void UpdateVignetteTex_(bool force) override;
+  void GenerateCameraBufferBlurPasses() override;
+  void UpdateMeshes(
+      const std::vector<Object::Ref<MeshDataClientHandle>>& meshes,
+      const std::vector<int8_t>& index_sizes,
+      const std::vector<uint32_t>& index_draw_counts,
+      const std::vector<Object::Ref<MeshBufferBase>>& buffers) override;
+  void SetDepthWriting(bool enable) override;
+  void SetDepthTesting(bool enable) override;
+  void SetDrawAtEqualDepth(bool enable) override;
+  void InvalidateFramebuffer(bool color, bool depth,
+                             bool target_read_framebuffer) override;
+  auto NewScreenRenderTarget() -> RenderTarget* override;
+  auto NewFramebufferRenderTarget(int width, int height, bool linear_interp,
+                                  bool depth, bool texture, bool depth_texture,
+                                  bool high_quality, bool msaa, bool alpha)
+      -> Object::Ref<RenderTarget> override;
+  void PushGroupMarker(const char* label) override;
+  void PopGroupMarker() override;
+  void BlitBuffer(RenderTarget* src, RenderTarget* dst, bool depth,
+                  bool linear_interpolation, bool force_shader_blit,
+                  bool invalidate_source) override;
+  auto IsMSAAEnabled() const -> bool override;
+  void UpdateMSAAEnabled_() override;
+  void VREyeRenderBegin() override;
+  void RenderFrameDefEnd() override;
+  void CardboardDisableScissor() override;
+  void CardboardEnableScissor() override;
+#if BA_VR_BUILD
+  void VRSyncRenderStates() override;
+#endif
+
+  auto NewRenderViewData() -> Object::Ref<RenderViewRendererData> override;
+  void LoadCurrentViewData() override;
+  auto NewMeshAssetData(const MeshAsset& mesh)
+      -> Object::Ref<MeshAssetRendererData> override;
+  auto NewTextureData(const TextureAsset& texture)
+      -> Object::Ref<TextureAssetRendererData> override;
+  auto NewMeshData(MeshDataType t, MeshDrawType draw_type)
+      -> MeshRendererData* override;
+  void DeleteMeshData(MeshRendererData* data, MeshDataType t) override;
+  void ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
+                                  const RenderPass& pass,
+                                  RenderTarget* render_target) override;
+  void SetDepthRange(float min, float max) override;
+  void FlipCullFace() override;
+
+ private:
+  enum class BlendMode : uint8_t { kNone, kAlpha, kPremult };
+
+  /// What our shaders take as push constants (see shaders/simple.vert).
+  struct PushConstants {
+    float mvp[16];
+    float color[4];
+  };
+
+  /// What the current shading type asks for, as far as our one
+  /// pipeline family can deliver it.
+  struct Material {
+    BlendMode blend{BlendMode::kNone};
+    bool double_sided{};
+    /// Draws with this material are dropped (shading types that need
+    /// shaders we don't have yet).
+    bool skip{};
+    float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    VkDescriptorSet texture_set{};
+  };
+
+  struct FrameResources {
+    VkCommandBuffer cmd{};
+    VkFence fence{};
+    VkSemaphore image_available{};
+    uint64_t frame_number{};
+  };
+
+  /// Something the GPU may still be using, to destroy once the frame
+  /// that last used it is done. Whichever handles are set get destroyed.
+  struct DeferredDelete {
+    uint64_t frame_number{};
+    VkBuffer buffer{};
+    VkImage image{};
+    VkImageView view{};
+    VmaAllocation allocation{};
+    VkDescriptorPool pool{};
+    VkDescriptorSet set{};
+  };
+
+  // Setup and teardown.
+  void CreateInstance_(const SurfaceProvider& provider);
+  void PickPhysicalDevice_();
+  void CreateDevice_();
+  void CreateAllocator_();
+  void CreateFrameResources_();
+  void CreatePipelineObjects_();
+  void CreateDefaultTextures_();
+  void CreateSwapchain_();
+  /// Everything hanging off the swapchain except the handle itself,
+  /// which a new swapchain wants to be handed.
+  void DestroySwapchainImages_();
+  void DestroySwapchain_();
+  void ReportTextureCompressionTypes_();
+
+  // Frames.
+  void BeginFrameIfNeeded_();
+  void EndFrame_();
+  void RunDeferredDeletes_(bool all);
+  void Destroy_(const DeferredDelete& d);
+
+  // Rendering scopes.
+  void BeginRendering_(RenderTargetVK* target, bool clear_color,
+                       const float* clear_rgba, bool clear_depth);
+  void EndRendering_();
+  /// Make sure we're drawing into this target; returns false if we
+  /// can't (no swapchain image to draw to this frame, say).
+  auto EnsureRenderingTo_(RenderTargetVK* target) -> bool;
+  void ApplyViewport_();
+  void ApplyScissor_();
+
+  // Drawing.
+  void DrawMesh_(VertexLayout layout, const BufferVK* vb0, const BufferVK* vb1,
+                 const BufferVK* ib, VkIndexType index_type,
+                 uint32_t element_count, bool lines);
+  auto GetPipeline_(uint64_t key, VertexLayout layout, BlendMode blend,
+                    bool lines, VkFormat color_format, VkFormat depth_format)
+      -> VkPipeline;
+  auto TextureSet_(const TextureAsset* t) -> VkDescriptorSet;
+  auto RenderTargetSet_(RenderTarget* t) -> VkDescriptorSet;
+  void ScissorPush_(const Rect& r);
+  void ScissorPop_();
+  void ReadShading_(RenderCommandBuffer* buffer);
+
+ public:
+  // Lower level helpers; public so our nested types can use them.
+  auto device() const -> VkDevice { return device_; }
+  auto allocator() const -> VmaAllocator { return allocator_; }
+  auto stats_counts() -> Stats* { return stats(); }
+  /// A mapped buffer, filled from `data` if given. `readback` makes it
+  /// one the CPU reads from rather than writes to.
+  auto CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                    const void* data, bool readback = false) -> BufferVK;
+  /// Swap `buffer` for one holding `data` (none if `size` is 0), freeing
+  /// the old one once the GPU is done with it.
+  void ReplaceBuffer(BufferVK* buffer, const void* data, VkDeviceSize size,
+                     VkBufferUsageFlags usage);
+  void DestroyBufferDeferred(BufferVK* buffer);
+  void DestroyBufferNow(BufferVK* buffer);
+  auto CreateImage(uint32_t width, uint32_t height, uint32_t mips,
+                   VkFormat format, VkImageUsageFlags usage,
+                   VkImageAspectFlags aspect) -> ImageVK;
+  auto CreateView(VkImage image, VkFormat format, VkImageAspectFlags aspect,
+                  uint32_t mips) -> VkImageView;
+  void DestroyImageDeferred(ImageVK* image);
+  void DestroyImageNow(ImageVK* image);
+  /// Record a layout change for an image into a command buffer.
+  void Transition(VkCommandBuffer cmd, ImageVK* image, VkImageLayout layout);
+  /// Run some commands on the GPU right away and wait for them.
+  void RunOneShot(const std::function<void(VkCommandBuffer)>& fn);
+  auto AllocateTextureSet(VkImageView view, VkSampler sampler)
+      -> VkDescriptorSet;
+  void FreeTextureSetDeferred(VkDescriptorSet set);
+  auto GetSampler(TextureWrapping wrap_u, TextureWrapping wrap_v, bool mipmaps,
+                  bool linear) -> VkSampler;
+  /// Whether this device can sample a compressed texture format.
+  auto SupportsCompressed(TextureFormat format) const -> bool;
+
+ private:
+  VkInstance instance_{};
+  VkDebugUtilsMessengerEXT debug_messenger_{};
+  VkSurfaceKHR surface_{};
+  VkPhysicalDevice physical_device_{};
+  VkPhysicalDeviceProperties device_props_{};
+  VkDevice device_{};
+  VkQueue queue_{};
+  uint32_t queue_family_{};
+  VmaAllocator allocator_{};
+  bool validation_enabled_{};
+  bool debug_utils_enabled_{};
+  bool supports_anisotropy_{};
+  bool supports_bc_{};
+  bool supports_etc2_{};
+  bool supports_astc_{};
+  float max_anisotropy_{1.0f};
+
+  // Swapchain.
+  VkSwapchainKHR swapchain_{};
+  VkExtent2D swapchain_extent_{};
+  /// The window size (in pixels) the swapchain was last built for. The
+  /// OS picks the actual extent, which can briefly disagree.
+  uint32_t swapchain_built_for_w_{};
+  uint32_t swapchain_built_for_h_{};
+  std::vector<ImageVK> swapchain_images_;
+  std::vector<VkSemaphore> render_finished_;
+  ImageVK depth_image_;
+  VkFormat depth_format_{VK_FORMAT_UNDEFINED};
+  VSync vsync_{VSync::kAlways};
+  bool swapchain_dirty_{true};
+
+  // Frames.
+  static constexpr int kFramesInFlight = 2;
+  FrameResources frames_[kFramesInFlight]{};
+  int frame_slot_{};
+  uint64_t frame_number_{1};
+  uint64_t completed_frame_number_{};
+  bool have_swapchain_image_{};
+  uint32_t swapchain_image_index_{};
+  VkCommandPool command_pool_{};
+  /// This frame's command buffer; null between frames.
+  VkCommandBuffer cmd_{};
+  /// In frame order, so the finished ones are always at the front.
+  std::deque<DeferredDelete> deferred_deletes_;
+
+  // Pipelines.
+  VkDescriptorSetLayout texture_set_layout_{};
+  std::vector<VkDescriptorPool> descriptor_pools_;
+  std::unordered_map<VkDescriptorSet, VkDescriptorPool> set_pools_;
+  VkPipelineLayout pipeline_layout_{};
+  VkShaderModule simple_vert_{};
+  VkShaderModule simple_frag_{};
+  std::unordered_map<uint64_t, VkPipeline> pipelines_;
+  std::unordered_map<uint32_t, VkSampler> samplers_;
+  ImageVK white_image_;
+  VkDescriptorSet white_set_{};
+
+  // Current drawing state.
+  /// The target we're drawing into right now.
+  RenderTargetVK* current_target_{};
+  /// The target the commands being processed want to draw into.
+  RenderTargetVK* draw_target_{};
+  bool rendering_active_{};
+  // What's bound in this frame's command buffer, to skip rebinding.
+  static constexpr uint64_t kNoPipeline = UINT64_MAX;
+  uint64_t bound_pipeline_key_{kNoPipeline};
+  VkDescriptorSet bound_set_{};
+  VkBuffer bound_vertex_buffers_[2]{};
+  VkBuffer bound_index_buffer_{};
+  bool dynamic_state_dirty_{true};
+  bool depth_writing_{true};
+  bool depth_testing_{};
+  bool draw_at_equal_depth_{};
+  bool draw_front_{true};
+  float depth_range_min_{0.0f};
+  float depth_range_max_{1.0f};
+  Rect viewport_rect_{};
+  std::vector<Rect> scissor_rects_;
+  Material material_;
+  bool data_loaded_{};
+
+  std::unique_ptr<MeshDataVK> screen_mesh_;
+};
+
+}  // namespace ballistica::base
+
+#endif  // BA_ENABLE_VULKAN
+
+#endif  // BALLISTICA_BASE_GRAPHICS_VULKAN_RENDERER_VK_H_

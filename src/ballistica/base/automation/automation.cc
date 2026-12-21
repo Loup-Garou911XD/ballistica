@@ -153,20 +153,14 @@ void Automation::SetWindowSize(int width, int height, const std::string& tag) {
   });
 }
 
-void Automation::RunPendingCaptures() {
-  // Runs in the graphics context at the tail of a frame draw. Grab the
-  // queue quickly under lock, then do the work outside it.
-  std::vector<PendingCapture_> captures;
-  {
-    auto lock = std::scoped_lock(pending_captures_mutex_);
-    if (pending_captures_.empty()) {
-      return;
-    }
-    pending_captures_.swap(captures);
-  }
-
 #if BA_ENABLE_OPENGL
-  assert(g_base->app_adapter->InGraphicsContext());
+// Read the frame just drawn by the GL renderer: RGBA, top row first.
+static void ReadGLFrame_(std::vector<uint8_t>* pixels_out, int* w_out,
+                         int* h_out, bool* content_only_out) {
+  std::vector<uint8_t>& pixels = *pixels_out;
+  int& w = *w_out;
+  int& h = *h_out;
+  bool& content_only = *content_only_out;
   auto* renderer =
       static_cast<RendererGL*>(g_base->graphics_server->renderer());
 
@@ -174,13 +168,10 @@ void Automation::RunPendingCaptures() {
   // reliably: the offscreen backing target when one is in use (a
   // texture-backed FBO holding the complete composited frame), else a
   // GPU blit of the window's default framebuffer into a texture. Never
-  // the default framebuffer directly — on ANGLE's Metal backend it's
+  // the default framebuffer directly: on ANGLE's Metal backend it's
   // the swapchain drawable, whose CPU readback tears. (GL_FRONT is also
   // out: GLES default framebuffers only allow GL_BACK.)
   GLuint read_fb;
-  int w;
-  int h;
-  bool content_only;
   renderer->GetScreenshotReadTarget(&read_fb, &w, &h, &content_only);
 
   // Bind the chosen framebuffer for reading; restore the prior
@@ -189,13 +180,12 @@ void Automation::RunPendingCaptures() {
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fb);
   glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
 
-  std::vector<uint8_t> pixels;
   if (w > 0 && h > 0) {
     // Force the frame's GPU work to fully complete before we read, so
     // we never observe a partially-rasterized target.
     glFinish();
 
-    // RGBA8 — 4 bytes per pixel.
+    // RGBA8, 4 bytes per pixel.
     pixels.resize(static_cast<size_t>(w) * h * 4);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 
@@ -213,6 +203,33 @@ void Automation::RunPendingCaptures() {
   }
 
   glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fb);
+}
+#endif  // BA_ENABLE_OPENGL
+
+void Automation::RunPendingCaptures() {
+  // Runs in the graphics context at the tail of a frame draw. Grab the
+  // queue quickly under lock, then do the work outside it.
+  std::vector<PendingCapture_> captures;
+  {
+    auto lock = std::scoped_lock(pending_captures_mutex_);
+    if (pending_captures_.empty()) {
+      return;
+    }
+    pending_captures_.swap(captures);
+  }
+
+#if BA_ENABLE_OPENGL
+  assert(g_base->app_adapter->InGraphicsContext());
+  // Renderers that can hand over the finished frame themselves do;
+  // otherwise it's GL and we read it here.
+  std::vector<uint8_t> pixels;
+  int w{};
+  int h{};
+  bool content_only{};
+  if (!g_base->graphics_server->renderer()->ReadBackFrame(&pixels, &w, &h,
+                                                          &content_only)) {
+    ReadGLFrame_(&pixels, &w, &h, &content_only);
+  }
 
   // Gather the pixel->virtual mapping metadata for the sidecar, as
   // top-left-origin fractions of the delivered image. Where the game

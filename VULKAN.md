@@ -1,0 +1,212 @@
+# Vulkan renderer
+
+Work-in-progress Vulkan backend for Ballistica, developed on the
+`vulkan-backend` branch. OpenGL stays the default renderer; Vulkan is
+opt-in at build time and at run time.
+
+## Status
+
+Milestone 1 is done: the Vulkan backend boots on Linux under SDL,
+presents through a swapchain, and draws the UI and gameplay with a
+single pipeline family.
+
+Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
+present), Vulkan 1.4 drivers, validation layers on, no validation
+errors:
+
+- Main menu, UI, text and 3D gameplay (stress test with bots).
+- Fullscreen toggle and window resizes (swapchain recreation).
+- Automation screenshots (PNG, JPG, sequences), window size get/set.
+
+## Using it
+
+Build: CMake option `BALLISTICA_VULKAN` (`AUTO` by default, also `ON`
+or `OFF`). `AUTO` builds the backend when `find_package(Vulkan)`
+succeeds; `ON` makes a missing SDK a configure error. Skipped for
+`PORTABLE` builds. When enabled it defines `BA_ENABLE_VULKAN=1`.
+
+Run-time environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `BA_RENDERER=vulkan` | Use the Vulkan renderer (otherwise GL). |
+| `BA_VULKAN_VALIDATION=0/1` | Validation layer; defaults on in debug builds when installed. |
+| `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice. |
+| `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
+
+Graphics log output (device choice, texture compression, validation
+messages) goes to the `ba.gfx` logger; `BA_LOG_LEVELS="ba.gfx=DEBUG"`
+shows all of it.
+
+## Layout
+
+- `src/ballistica/base/graphics/vulkan/renderer_vk.{h,cc}`: the
+  renderer (`RendererVK`, a `Renderer` subclass) with its texture,
+  mesh, render-target and render-view data classes nested inside.
+- `src/ballistica/base/graphics/vulkan/vma_impl.cc`: the one
+  translation unit that compiles VulkanMemoryAllocator.
+- `src/ballistica/base/graphics/vulkan/shaders/`: GLSL sources and
+  `compile_shaders.sh`, which runs `glslc` and regenerates
+  `../shaders_spv.h`. The SPIR-V is checked in so builds don't need
+  shaderc.
+- `src/external/vulkan_memory_allocator/vk_mem_alloc.h`: VMA 3.3.0
+  (MIT), vendored.
+- SDL glue in `app_adapter_sdl.{h,cc}`; a `Renderer::ReadBackFrame`
+  virtual in `renderer/renderer.h` that automation screenshots use.
+
+## Decisions
+
+### Renderer selection
+
+- GL stays the default. Vulkan needs both the build flag and
+  `BA_RENDERER=vulkan`, so nothing changes for anyone who doesn't ask
+  for it.
+- The SDL adapter creates the window with `SDL_WINDOW_VULKAN` instead
+  of `SDL_WINDOW_OPENGL`, skips GL context creation, and hands the
+  renderer a `SurfaceProvider` (instance extensions plus a
+  create-surface callback). The renderer owns the instance, device and
+  swapchain, so it doesn't depend on SDL directly.
+- The renderer presents at the end of each frame itself;
+  `SwapBuffers_` is a no-op for Vulkan, and vsync goes to
+  `RendererVK::SetVSync`, which picks the swapchain present mode (FIFO,
+  IMMEDIATE/MAILBOX, FIFO_RELAXED).
+
+### Vulkan feature baseline
+
+- Vulkan 1.3 is required, with dynamic rendering (no `VkRenderPass` or
+  `VkFramebuffer` objects), synchronization2 barriers, and core
+  extended dynamic state for cull mode, front face, depth test, depth
+  write, depth compare, viewport and scissor. This keeps the pipeline
+  count small and matches how the GL renderer flips state.
+- Discrete GPUs are preferred. Anisotropic filtering and BC, ETC2 and
+  ASTC texture compression are enabled when available, and the
+  supported set is reported to the graphics server so the asset
+  system picks matching variants (BC gives S3TC+BPTC, the
+  `desktop_v1` variant).
+- Memory goes through VMA. All meshes use host-visible mapped buffers
+  for now; staging to device-local memory can come later.
+
+### Frame structure
+
+- Two frames in flight, each with its own fence, command buffer and
+  image-available semaphore. Render-finished semaphores are per
+  swapchain image. Resources freed mid-frame go on a deferred-delete
+  queue: plain records of the handles to destroy, kept in frame order
+  so finished ones pop off the front (no per-delete allocations, which
+  matters since dynamic meshes re-upload every frame).
+- Within a frame, the bound pipeline, descriptor set and vertex and
+  index buffers are tracked so repeated draws skip rebinding.
+- The swapchain is rebuilt when it is out of date or the window size
+  differs from the size it was last built for. Comparing against the
+  built-for size rather than the extent the OS handed back avoids
+  rebuilding every frame while the two briefly disagree.
+- Right after a resize the frame may still be laid out for the old
+  size; blits clamp their regions to the real image bounds, so that one
+  frame comes out slightly squashed or stretched instead of writing out
+  of bounds (which caused a device-lost before the fix). The OS resizes
+  asynchronously, so this can't be avoided by syncing; the GL default
+  framebuffer clips the same way silently.
+
+### Matching GL behavior
+
+- The engine builds GL-style matrices. Clip-space depth is remapped
+  from GL's [-1, 1] to Vulkan's [0, 1] in the vertex shader
+  (`z' = 0.5z + 0.5w`), so the matrix is uploaded unchanged.
+- Orientation: the swapchain is drawn with a negative-height viewport
+  (y flipped) and counter-clockwise front faces; offscreen targets are
+  stored bottom-up like GL FBOs, with a positive viewport and
+  clockwise front faces. Scissor y is flipped only for the screen, and
+  blits flip rows when going from offscreen to the screen.
+- Offscreen color images stay in `SHADER_READ_ONLY_OPTIMAL` whenever
+  they aren't being rendered into, so any target can be sampled
+  without extra bookkeeping.
+- Blend, cull and depth rules follow the GL renderer: premultiplied
+  blending is ONE / ONE_MINUS_SRC_ALPHA, otherwise SRC_ALPHA /
+  ONE_MINUS_SRC_ALPHA; depth compare is LESS, or LEQUAL when drawing at
+  equal depth; double-sided means no culling; flip-cull-face swaps back
+  and front culling.
+- Pipelines are keyed on vertex layout, blend mode, primitive type and
+  the color and depth formats.
+
+### Milestone 1 scope cuts
+
+- Every shading type draws with one "color times texture" shader.
+  Lighting, reflections, shadows, colorize, glow and the other GL
+  shader variants come in milestone 2. Shield, smoke-overlay and
+  special VR shading are skipped; debug drawing is parsed but not
+  drawn.
+- Command-buffer parsing is table-driven: each shading type only has
+  to consume the right number of ints, floats, textures, meshes and
+  mesh-datas from the render command buffer's separate streams.
+- Uncompressed textures (RGB888, 4444, 565) are expanded to RGBA8 on
+  the CPU, with mips generated by `vkCmdBlitImage`. Cube maps aren't
+  uploaded yet and bind a white texture.
+- 8-bit mesh indices are widened to 16-bit.
+- Auto graphics quality reports Medium (no camera-buffer effects yet);
+  auto texture quality reports High.
+
+### Automation screenshots
+
+- Renderers get a `ReadBackFrame` virtual on `Renderer`, called by
+  `Automation::RunPendingCaptures` after the frame is drawn. The base
+  version returns false and Automation reads GL itself as before (the
+  GL code just moved into a helper), so GL behavior is unchanged and
+  Automation has no Vulkan-specific code.
+- A presented swapchain image can't be read back, so `RendererVK`
+  reads the backing render target instead. Automation builds always
+  have one: `GraphicsServer` forces the pixel scale a hair under 1 when
+  automation is active, for the same reason on ANGLE/Metal. It copies
+  the target to a host-visible buffer with a one-shot submit and flips
+  rows (offscreen targets are stored bottom-up).
+- Captures therefore match GL exactly in size and sidecar metadata
+  (content-only images, 1022x575 for a 1024x576 window).
+- An earlier version grabbed the swapchain image in `EndFrame_` while
+  captures were pending. It needed the renderer to poll automation, a
+  stash for the grabbed frame and a re-queue for requests that arrived
+  mid-frame (the cause of early `bad_viewport` failures). Reading the
+  backing target removed all of that.
+
+### Automation opt-in: local only, keep out of PRs
+
+Upstream removed the code that created the automation subsystem from
+`BaseFeatureSet`'s constructor in `base.cc` (it used to be gated on
+`BA_AUTOMATION_FIFO`); the subsystem is now switched on outside the
+public sources. Without it, automation builds report "Automation
+subsystem not active", which blocks screenshot testing of the Vulkan
+renderer.
+
+Decision: keep a small local opt-in in `base.cc`
+(`BA_AUTOMATION_LOCAL=1` creates `Automation`) for testing on this
+branch, but **leave it out of any pull request**. Upstream removed
+this on purpose, and it isn't part of the Vulkan work. The block is
+marked `LOCAL ONLY, keep out of PRs` in the source. Exclude
+`src/ballistica/base/base.cc` (or that block) when raising a PR.
+
+The Vulkan capture support in `automation.{h,cc}` (`HasPendingCaptures`
+and the `RendererVK` branch in `RunPendingCaptures`) is part of the
+backend and does go in the PR.
+
+## Known issues not specific to Vulkan
+
+Seen on GL too while testing, so not treated as renderer bugs:
+
+- Changing graphics quality shows a long "Downloading assets" bar as
+  the game fetches a different asset variant.
+- Shutdown sometimes ends with "Timed out waiting for shutdown".
+- Switching between GL and Vulkan runs can trigger an asset reload on
+  the next launch, since they can advertise different texture formats.
+- With the desktop session locked or the display asleep, presents
+  stall and window captures come back black, on both renderers.
+
+## Next milestones
+
+2. Port the real shaders: object lighting, reflections (cube maps),
+   shadows, colorize, glow, shield, smoke, blur and post-process.
+   Also consider moving the backend-independent transform and scissor
+   command handling (now duplicated in `RendererGL` and `RendererVK`)
+   into `Renderer`.
+3. Performance: device-local mesh buffers with staging, fewer
+   one-shot submits for texture uploads, pipeline cache.
+4. Platforms: Windows, Android, and MoltenVK on Apple.
+5. Optional ray tracing (`VK_KHR_ray_query` and acceleration
+   structures) once parity is reached.

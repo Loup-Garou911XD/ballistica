@@ -112,6 +112,15 @@ class Renderer {
   /// this hardware, ascending. Only valid once loaded.
   virtual auto GetMSAASampleCounts() -> std::vector<int> = 0;
 
+  /// Read back the frame just drawn for a screenshot: RGBA, top row
+  /// first, with `content_only` set if the image holds just the content
+  /// region. Called after the frame is submitted. Returns false to leave
+  /// reading to the caller (the GL path in Automation does its own).
+  virtual auto ReadBackFrame(std::vector<uint8_t>* rgba, int* width,
+                             int* height, bool* content_only) -> bool {
+    return false;
+  }
+
   void OnScreenSizeChange();
   auto has_camera_render_target() const -> bool {
     return view_data()->camera_render_target.exists();

@@ -154,6 +154,9 @@ class AppAdapterSDL : public AppAdapter {
   Vector2f window_size_{1.0f, 1.0f};
   SDL_Window* sdl_window_{};
   void* sdl_gl_context_{};
+  /// Drawing with the Vulkan renderer instead of GL (BA_RENDERER=vulkan
+  /// in builds that include it). Decided once, when the window is made.
+  bool use_vulkan_{};
   /// Set when rendering to an offscreen pbuffer instead of the window
   /// (Windows BA_OFFSCREEN_GL runs; see OffscreenGLWindows). Lives for the
   /// rest of the app run once created, like the window.
