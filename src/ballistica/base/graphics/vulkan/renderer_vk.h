@@ -72,7 +72,7 @@ class RendererVK : public Renderer {
   /// Where vertex data for a draw comes from. Each of our mesh types
   /// stores its vertices in one of these arrangements.
   /// Our shader programs.
-  enum class Program : uint8_t { kSimple, kObject, kColorize };
+  enum class Program : uint8_t { kSimple, kObject, kColorize, kFx, kLayered };
 
   enum class VertexLayout : uint8_t {
     kObjectFull,
@@ -160,19 +160,41 @@ class RendererVK : public Renderer {
   /// What our shaders take as push constants (see shaders/*.vert). The
   /// simple program uses only the part before light_shadow.
   struct PushConstants {
+    /// Object and colorize programs (colorize ignores light_shadow).
+    struct Object {
+      /// Model space to light/shadow buffer.
+      float light_shadow[16];
+      /// Object: add color. Colorize: mask add multiplier.
+      float add[4];
+      float colorize[3][4];
+      /// Per-program flags; see the shaders.
+      float params[4];
+    };
+    struct Fx {
+      float shadow_params[4];
+      float shadow_color[4];
+      float misc[4];
+      float glow[4];
+      float mode[4];
+    };
+    struct Layered {
+      float underlay[4];
+      float layer1[4];
+      float layer2[4];
+      float params[4];
+    };
+    union Extra {
+      Object object;
+      Fx fx;
+      Layered layered;
+    };
+
     float mvp[16];
     float color[4];
-    /// Object and colorize programs from here on.
-    /// Object: model space to light/shadow buffer.
-    float light_shadow[16];
-    /// Object: add color. Colorize: mask add multiplier.
-    float add[4];
-    float colorize[3][4];
-    /// Per-program flags; see the shaders.
-    float params[4];
+    /// Per program from here on; the simple program uses none of it.
+    Extra extra;
   };
-  static constexpr uint32_t kSimplePushSize =
-      offsetof(PushConstants, light_shadow);
+  static constexpr uint32_t kSimplePushSize = offsetof(PushConstants, extra);
 
   /// Texture slots (descriptor set numbers). Slot 1 is the object
   /// program's light/shadow buffer and the colorize program's mask.
@@ -198,11 +220,11 @@ class RendererVK : public Renderer {
     /// Per texture slot; null binds white. The vignette is filled in at
     /// draw time.
     VkDescriptorSet sets[kSlotCount]{};
-    // Object and colorize programs only.
+    /// Object program: positions are already in world space.
     bool world_space{};
-    float add[3]{};
-    float colorize[3][3]{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
-    float params[4]{};
+    /// The program's push constants past color. For the object program
+    /// the light/shadow matrix is filled in at draw time.
+    PushConstants::Extra extra{};
   };
 
   struct FrameResources {
@@ -269,6 +291,9 @@ class RendererVK : public Renderer {
   void ScissorPush_(const Rect& r);
   void ScissorPop_();
   void ReadShading_(RenderCommandBuffer* buffer);
+  /// Fill in a material for the fx and layered programs' shading types.
+  void ReadFxArgs_(ShadingType shading, const float* floats,
+                   const TextureAsset* const* textures, Material* m);
 
  public:
   // Lower level helpers; public so our nested types can use them.
@@ -363,6 +388,9 @@ class RendererVK : public Renderer {
   VkShaderModule object_vert_{};
   VkShaderModule object_frag_{};
   VkShaderModule colorize_frag_{};
+  VkShaderModule fx_vert_{};
+  VkShaderModule fx_frag_{};
+  VkShaderModule layered_frag_{};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;

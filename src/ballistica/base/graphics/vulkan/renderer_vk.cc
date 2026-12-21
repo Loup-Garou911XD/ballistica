@@ -684,6 +684,9 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, object_vert_, nullptr);
   vkDestroyShaderModule(device_, object_frag_, nullptr);
   vkDestroyShaderModule(device_, colorize_frag_, nullptr);
+  vkDestroyShaderModule(device_, fx_vert_, nullptr);
+  vkDestroyShaderModule(device_, fx_frag_, nullptr);
+  vkDestroyShaderModule(device_, layered_frag_, nullptr);
   vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
   for (auto& f : frames_) {
@@ -995,6 +998,10 @@ void RendererVK::CreatePipelineObjects_() {
   object_frag_ = make_module(kVkShaderObjectFrag, sizeof(kVkShaderObjectFrag));
   colorize_frag_ =
       make_module(kVkShaderColorizeFrag, sizeof(kVkShaderColorizeFrag));
+  fx_vert_ = make_module(kVkShaderFxVert, sizeof(kVkShaderFxVert));
+  fx_frag_ = make_module(kVkShaderFxFrag, sizeof(kVkShaderFxFrag));
+  layered_frag_ =
+      make_module(kVkShaderLayeredFrag, sizeof(kVkShaderLayeredFrag));
 }
 
 auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
@@ -1814,8 +1821,8 @@ void RendererVK::ScissorPop_() {
 // ---------------------------------------------------------------------------
 // Pipelines and drawing.
 
-// Pipeline cache key. Formats are masked to 28 bits each; plenty for
-// every format we use.
+// Pipeline cache key: layout, blend, lines, program (3 bits) and the
+// color and depth formats (24 bits each, plenty for core formats).
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
                         VkFormat depth_format) -> uint64_t {
@@ -1823,8 +1830,8 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          | (static_cast<uint64_t>(lines) << 6)
          | (static_cast<uint64_t>(program) << 7)
          // Core format values; ours are all far below 2^24.
-         | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 9)
-         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 33);
+         | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 10)
+         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 34);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -1849,7 +1856,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   }
 
   std::vector<VkVertexInputBindingDescription> bindings;
-  VkVertexInputAttributeDescription attrs[2]{};
+  VkVertexInputAttributeDescription attrs[3]{};
   attrs[0].location = 0;
   attrs[0].format = VK_FORMAT_R32G32B32_SFLOAT;
   attrs[1].location = 1;
@@ -1893,7 +1900,18 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vinput.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
   vinput.pVertexBindingDescriptions = bindings.data();
-  vinput.vertexAttributeDescriptionCount = 2;
+  // The fx program also takes uv2 at location 2. Layouts without one
+  // feed it uv (GL would feed a constant; nothing draws that way).
+  uint32_t attr_count = 2;
+  if (program == Program::kFx) {
+    attrs[2] = attrs[1];
+    attrs[2].location = 2;
+    if (layout == VertexLayout::kDualTextureFull) {
+      attrs[2].offset = offsetof(VertexDualTextureFull, uv2);
+    }
+    attr_count = 3;
+  }
+  vinput.vertexAttributeDescriptionCount = attr_count;
   vinput.pVertexAttributeDescriptions = attrs;
 
   VkPipelineInputAssemblyStateCreateInfo assembly{
@@ -1952,14 +1970,27 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   VkPipelineShaderStageCreateInfo stages[2]{};
   stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  bool object = program == Program::kObject;
-  stages[0].module = object ? object_vert_ : simple_vert_;
+  VkShaderModule vert = simple_vert_;
   VkShaderModule frag = simple_frag_;
-  if (program == Program::kObject) {
-    frag = object_frag_;
-  } else if (program == Program::kColorize) {
-    frag = colorize_frag_;
+  switch (program) {
+    case Program::kSimple:
+      break;
+    case Program::kObject:
+      vert = object_vert_;
+      frag = object_frag_;
+      break;
+    case Program::kColorize:
+      frag = colorize_frag_;
+      break;
+    case Program::kFx:
+      vert = fx_vert_;
+      frag = fx_frag_;
+      break;
+    case Program::kLayered:
+      frag = layered_frag_;
+      break;
   }
+  stages[0].module = vert;
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -2047,10 +2078,19 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     }
   }
   uint32_t set_count = 1;
-  if (program == Program::kObject) {
-    set_count = kSlotCount;
-  } else if (program == Program::kColorize) {
-    set_count = kColorizeSlot + 1;
+  switch (program) {
+    case Program::kSimple:
+      break;
+    case Program::kObject:
+      set_count = kSlotCount;
+      break;
+    case Program::kColorize:
+      set_count = kColorizeSlot + 1;
+      break;
+    case Program::kFx:
+    case Program::kLayered:
+      set_count = kMaskSlot + 1;
+      break;
   }
   for (uint32_t i = 0; i < set_count; i++) {
     if (sets[i] != bound_sets_[i]) {
@@ -2069,23 +2109,16 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   memcpy(push.mvp, gs->GetModelViewProjectionMatrix().m, sizeof(push.mvp));
   memcpy(push.color, material_.color, sizeof(push.color));
   bool full_push = program != Program::kSimple;
+  push.extra = material_.extra;
   if (object) {
     // Objects take on the view's tint (as in GL).
     for (int i = 0; i < 3; i++) {
       push.color[i] *= tint().v[i];
     }
     const Matrix44f& ls = gs->light_shadow_projection_matrix();
-    memcpy(push.light_shadow,
+    memcpy(push.extra.object.light_shadow,
            material_.world_space ? ls.m : (gs->GetModelWorldMatrix() * ls).m,
-           sizeof(push.light_shadow));
-  }
-  if (full_push) {
-    for (int i = 0; i < 3; i++) {
-      push.add[i] = material_.add[i];
-      std::copy_n(material_.colorize[i], 3, push.colorize[i]);
-      push.colorize[i][3] = 1.0f;
-    }
-    std::copy_n(material_.params, 4, push.params);
+           sizeof(push.extra.object.light_shadow));
   }
   vkCmdPushConstants(cmd_, pipeline_layout_,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2270,6 +2303,76 @@ auto RendererVK::LightShadowSet_(LightShadowType type) -> VkDescriptorSet {
   }
 }
 
+void RendererVK::ReadFxArgs_(ShadingType shading, const float* floats,
+                             const TextureAsset* const* textures, Material* m) {
+  // Float layouts are as RendererGL reads them: rgba color first.
+  bool premult = m->blend == BlendMode::kPremult;
+  auto& fx = m->extra.fx;
+  // Shadow (offset x, y, blur, opacity), then shadow color and spread
+  // and text glow; the shadow-flatness type has flatness in between.
+  auto read_shadow = [&](int at, bool flatness) {
+    fx.shadow_params[0] = floats[at];
+    fx.shadow_params[1] = floats[at + 1];
+    fx.shadow_params[2] = std::max(0.0f, floats[at + 2]);
+    fx.shadow_params[3] = floats[at + 3] * 0.4f;
+    int color_at = at + (flatness ? 5 : 4);
+    std::copy_n(floats + color_at, 4, fx.shadow_color);
+    float text_glow = floats[color_at + 4];
+    if (text_glow > 0.0f) {
+      // GL's text-glow program; it has no flatness.
+      fx.misc[2] = text_glow;
+      fx.mode[1] = 1.0f;
+    } else if (flatness) {
+      fx.misc[0] = floats[at + 4];
+    }
+    fx.mode[0] = 1.0f;
+    m->sets[kMaskSlot] = TextureSet_(textures[1]);
+  };
+  switch (shading) {
+    case ShadingType::kSimpleTextureModulatedTransFlatness:
+      m->program = Program::kFx;
+      fx.misc[0] = floats[4];
+      break;
+    case ShadingType::kSimpleTextureModulatedTransparentShadow:
+      m->program = Program::kFx;
+      read_shadow(4, false);
+      break;
+    case ShadingType::kSimpleTexModulatedTransShadowFlatness:
+      m->program = Program::kFx;
+      read_shadow(4, true);
+      break;
+    case ShadingType::kSimpleTextureModulatedTransparentGlowMaskUV2:
+      m->sets[kMaskSlot] = TextureSet_(textures[1]);
+      [[fallthrough]];
+    case ShadingType::kSimpleTextureModulatedTransparentGlow:
+      m->program = Program::kFx;
+      fx.glow[0] = floats[4];
+      fx.glow[1] = std::max(0.0f, floats[5]);
+      fx.mode[2] = 1.0f;
+      break;
+    case ShadingType::kSimpleTextureModulatedTransparentUV2Fade:
+      m->program = Program::kFx;
+      fx.misc[3] = premult;
+      fx.mode[3] = 1.0f;
+      break;
+    case ShadingType::kSimpleTextureModulatedTransparentLayeredMask: {
+      m->program = Program::kLayered;
+      auto& l = m->extra.layered;
+      std::copy_n(floats + 5, 4, l.underlay);
+      std::copy_n(floats + 9, 4, l.layer1);
+      std::copy_n(floats + 13, 4, l.layer2);
+      l.params[0] = floats[4];
+      l.params[1] = textures[0] && textures[0]->premultiplied();
+      l.params[2] = textures[1] && textures[1]->premultiplied();
+      m->sets[kMaskSlot] = TextureSet_(textures[1]);
+      return;
+    }
+    default:
+      return;
+  }
+  fx.misc[1] = premult;
+}
+
 void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
   auto shading = static_cast<ShadingType>(buffer->GetInt());
   BA_PRECONDITION(shading < ShadingType::kCount);
@@ -2332,12 +2435,18 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
   }
   if (auto args = GetProgramArgs(shading)) {
     m.program = args->program;
+    auto& o = m.extra.object;
+    // White colorize colors (and the white mask they get without a
+    // colorize texture) change nothing.
+    for (auto& c : o.colorize) {
+      std::fill(std::begin(c), std::end(c), 1.0f);
+    }
     if (args->add_float >= 0) {
-      std::copy_n(floats + args->add_float, 3, m.add);
+      std::copy_n(floats + args->add_float, 3, o.add);
     }
     if (args->colorize_float >= 0) {
       for (int i = 0; i < 3; i++) {
-        std::copy_n(floats + args->colorize_float + 3 * i, 3, m.colorize[i]);
+        std::copy_n(floats + args->colorize_float + 3 * i, 3, o.colorize[i]);
       }
       m.sets[kColorizeSlot] = TextureSet_(textures[1]);
     }
@@ -2349,21 +2458,23 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       m.world_space =
           args->world_space_int >= 0 && ints[args->world_space_int] != 0;
       // Premultiplied add terms, light/shadow on, transparent.
-      m.params[0] = args->add_premult_int >= 0 && ints[args->add_premult_int];
-      m.params[1] = m.sets[kLightShadowSlot] != VK_NULL_HANDLE;
-      m.params[2] = m.blend != BlendMode::kNone;
+      o.params[0] = args->add_premult_int >= 0 && ints[args->add_premult_int];
+      o.params[1] = m.sets[kLightShadowSlot] != VK_NULL_HANDLE;
+      o.params[2] = m.blend != BlendMode::kNone;
     } else {
       // Colorize. GL's masked programs fade the mask's additive terms and
       // scale a straight mask by hand only under premultiplied blending.
       bool premult = m.blend == BlendMode::kPremult;
       if (args->mask) {
         m.sets[kMaskSlot] = TextureSet_(textures[2]);
-        m.params[0] = premult;
-        m.params[1] = premult && textures[2] && !textures[2]->premultiplied();
+        o.params[0] = premult;
+        o.params[1] = premult && textures[2] && !textures[2]->premultiplied();
       } else {
         m.sets[kMaskSlot] = neutral_mask_set_;
       }
     }
+  } else {
+    ReadFxArgs_(shading, floats, textures, &m);
   }
   bool cull_changed = m.double_sided != material_.double_sided;
   material_ = m;

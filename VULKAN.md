@@ -11,9 +11,9 @@ presents through a swapchain, and draws the UI and gameplay.
 
 Milestone 2 (real shaders) is in progress. Done so far: the object
 program, with lights and shadows, colorize, add color and vignette, for
-every object shading type (reflections still need cube maps), and the
-colorize program for the colorized and colorized-masked simple types
-(tinted UI images such as character icons).
+every object shading type (reflections still need cube maps), and
+every simple shading type: colorize and masks, text shadows, flatness,
+text glow, glow, uv2 fade and layered masks.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -150,10 +150,15 @@ shows all of it.
 
 ### Shader programs
 
-- Three programs so far: `simple` (color times texture), `object`
-  (GL's `ProgramObjectGL` minus reflections) and `colorize` (GL's
-  simple program with colorize and an optional mask; vertex stage
-  shared with `simple`). Sources are in `shaders/`.
+- Five programs so far, in `shaders/`:
+  - `simple`: color times texture.
+  - `object`: GL's `ProgramObjectGL` minus reflections.
+  - `colorize`: GL's simple program with colorize and an optional mask.
+  - `fx`: GL's simple program with flatness, drop shadow, text glow,
+    glow and uv2 fade, picked by mode flags (uniform branches). It's
+    the only program that reads uv2; layouts without one feed it uv.
+  - `layered`: GL's layered-mask program.
+  `colorize` and `layered` share `simple.vert`.
 - The colorize program always applies a mask; colorized types without
   one get an opaque red 1x1 mask, which leaves the color untouched.
 - GL builds a separate program for each feature combination. The
@@ -167,8 +172,11 @@ shows all of it.
   mask, colorize, vignette), all with the same one-sampler layout. Every
   texture and render target already owns such a set, so any of them
   can be bound in any slot with no per-draw descriptor writes.
-- Per-draw values go in push constants: MVP, color, the light/shadow
-  matrix, add color, three colorize colors and flags, 224 bytes. That
+- Per-draw values go in push constants: MVP and color, then a part
+  each program lays out for itself (a union in
+  `RendererVK::PushConstants`). The object program's is largest: the
+  light/shadow matrix, add color, three colorize colors and flags, for
+  224 bytes in all. That
   is over the spec minimum of 128 but within the 256 every desktop GPU
   offers; devices with less are skipped at startup. Reflections will
   need the model-world matrix and camera position too, which won't fit,
@@ -239,10 +247,9 @@ Seen on GL too while testing, so not treated as renderer bugs:
 ## Next milestones
 
 2. Port the real shaders. Done: object lighting and shadows (with
-   colorize and add), colorize and masked simple shaders. Remaining,
-   roughly in order of visual impact: glow, flatness, shadow and
-   layered-mask text; reflections (cube-map upload); shield and
-   smoke; camera-buffer blur and post-process.
+   colorize and add) and every simple shading type. Remaining, roughly
+   in order of visual impact: reflections (cube-map upload); sprites;
+   shield and smoke; camera-buffer blur and post-process.
    Also consider moving the backend-independent transform and scissor
    command handling (now duplicated in `RendererGL` and `RendererVK`)
    into `Renderer`.
