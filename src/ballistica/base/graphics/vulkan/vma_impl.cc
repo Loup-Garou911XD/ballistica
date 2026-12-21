@@ -16,7 +16,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #pragma GCC diagnostic ignored "-Wnullability-completeness"
-#include "vk_mem_alloc.h"
+#include "external/vulkan_memory_allocator/vk_mem_alloc.h"
 #pragma GCC diagnostic pop
 
 #endif  // BA_ENABLE_VULKAN

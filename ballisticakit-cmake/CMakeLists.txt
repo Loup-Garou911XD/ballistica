@@ -241,8 +241,6 @@ else()
     if(Vulkan_FOUND)
       message(STATUS "Ballistica Vulkan renderer: enabled")
       target_compile_definitions(common_deps INTERFACE BA_ENABLE_VULKAN=1)
-      target_include_directories(ba_deps INTERFACE
-        "${CMAKE_CURRENT_SOURCE_DIR}/../src/external/vulkan_memory_allocator")
       target_link_libraries(ba_deps INTERFACE Vulkan::Vulkan)
     endif()
   endif()

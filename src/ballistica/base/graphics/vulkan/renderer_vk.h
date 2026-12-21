@@ -79,7 +79,10 @@ class RendererVK : public Renderer {
     kFx,
     kLayered,
     kSprite,
-    kSmoke
+    kSmoke,
+    kBlur,
+    kPostProcess,
+    kShield
   };
 
   enum class VertexLayout : uint8_t {
@@ -193,14 +196,35 @@ class RendererVK : public Renderer {
     };
     struct Sprite {
       float cam_orient[16];
-      /// Camera-aligned.
+      /// Camera-aligned, overlay.
       float params[4];
+    };
+    struct Smoke {
+      /// Overlay.
+      float params[4];
+    };
+    struct Blur {
+      /// Tap spacing in uv.
+      float pixel_size[4];
+    };
+    struct PostProcess {
+      /// Depth-of-field ranges as depth-buffer values.
+      float dof[4];
+      /// Distortion, higher quality, eyes.
+      float params[4];
+      /// The world's depth range: start, span.
+      float eye_depth[4];
+      /// For distortion; filled in at draw time.
+      float model_view[16];
     };
     union Extra {
       Object object;
       Fx fx;
       Layered layered;
       Sprite sprite;
+      Smoke smoke;
+      Blur blur;
+      PostProcess post_process;
     };
 
     float mvp[16];
@@ -210,14 +234,19 @@ class RendererVK : public Renderer {
   };
   static constexpr uint32_t kSimplePushSize = offsetof(PushConstants, extra);
 
-  /// Texture slots (descriptor set numbers). Slot 1 is the object
-  /// program's light/shadow buffer and the colorize program's mask.
+  /// Texture slots (descriptor set numbers). Programs give some of
+  /// them different meanings; the camera buffer's depth is always in
+  /// slot 1 and its blurred versions from slot 2 on.
   enum TextureSlot : uint8_t {
     kColorSlot,
     kLightShadowSlot,
     kMaskSlot = kLightShadowSlot,
+    kDepthSlot = kLightShadowSlot,
     kColorizeSlot,
+    kBlurSlot = kColorizeSlot,
     kVignetteSlot,
+    kBlurMoreSlot = kVignetteSlot,
+    kSlightBlurSlot,
     kSlotCount
   };
 
@@ -309,6 +338,13 @@ class RendererVK : public Renderer {
   /// simple, object and colorize.
   void ReadExtraArgs_(ShadingType shading, const int* ints, const float* floats,
                       const TextureAsset* const* textures, Material* m);
+  /// Fill in a material for a post-process shading type; `distort` is
+  /// its distortion amount.
+  void ReadPostProcessArgs_(ShadingType shading, float distort, Material* m);
+  /// The camera buffer's depth, or null if there's no camera buffer.
+  auto CameraDepthSet_() -> VkDescriptorSet;
+  /// Leave an offscreen target's images where samplers can read them.
+  void MakeReadable_(RenderTargetVK* target);
 
  public:
   // Lower level helpers; public so our nested types can use them.
@@ -410,6 +446,12 @@ class RendererVK : public Renderer {
   VkShaderModule sprite_frag_{};
   VkShaderModule smoke_vert_{};
   VkShaderModule smoke_frag_{};
+  VkShaderModule blur_vert_{};
+  VkShaderModule blur_frag_{};
+  VkShaderModule post_process_vert_{};
+  VkShaderModule post_process_frag_{};
+  VkShaderModule shield_vert_{};
+  VkShaderModule shield_frag_{};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;
@@ -423,6 +465,8 @@ class RendererVK : public Renderer {
   RenderTargetVK* current_target_{};
   /// The target the commands being processed want to draw into.
   RenderTargetVK* draw_target_{};
+  /// The pass whose commands are being processed.
+  const RenderPass* pass_{};
   bool rendering_active_{};
   // What's bound in this frame's command buffer, to skip rebinding.
   static constexpr uint64_t kNoPipeline = UINT64_MAX;

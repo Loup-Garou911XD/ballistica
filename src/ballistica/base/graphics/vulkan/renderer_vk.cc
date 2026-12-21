@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,7 +34,7 @@
 #include "ballistica/core/logging/logging.h"
 #include "ballistica/core/logging/logging_macros.h"
 #include "ballistica/core/platform/platform.h"
-#include "vk_mem_alloc.h"
+#include "external/vulkan_memory_allocator/vk_mem_alloc.h"
 
 namespace ballistica::base {
 
@@ -241,6 +242,12 @@ struct RendererVK::RenderViewDataVK : public RenderViewRendererData {
   /// The colors it was made for.
   Vector3f vignette_outer{-1.0f, -1.0f, -1.0f};
   Vector3f vignette_inner{-1.0f, -1.0f, -1.0f};
+  /// Progressively blurrier copies of the camera buffer (High quality
+  /// and up), and what they were made for.
+  std::vector<Object::Ref<RenderTarget>> blur_buffers;
+  float blur_for_width{};
+  float blur_for_height{};
+  int blur_for_count{};
 };
 
 class RendererVK::RenderTargetVK : public RenderTarget {
@@ -254,7 +261,7 @@ class RendererVK::RenderTargetVK : public RenderTarget {
 
   // Offscreen target.
   RenderTargetVK(RendererVK* renderer, int width, int height,
-                 bool linear_interp, bool depth)
+                 bool linear_interp, bool depth, bool depth_texture)
       : RenderTarget(Type::kFramebuffer), renderer_(renderer) {
     physical_width_ = static_cast<float>(width);
     physical_height_ = static_cast<float>(height);
@@ -274,14 +281,24 @@ class RendererVK::RenderTargetVK : public RenderTarget {
               | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
           VK_IMAGE_ASPECT_DEPTH_BIT);
     }
-    // Keep offscreen color readable whenever we're not drawing to it
-    // (see RendererVK::EndRendering_), starting now.
+    if (depth && depth_texture) {
+      depth_set_ = renderer->AllocateTextureSet(
+          depth_image_.view,
+          renderer->GetSampler(TextureWrapping::kClamp, TextureWrapping::kClamp,
+                               false, false));
+    }
+    // Keep offscreen color (and depth that gets sampled) readable
+    // whenever we're not drawing to it (see RendererVK::MakeReadable_),
+    // starting now.
     renderer->RunOneShot([this, renderer](VkCommandBuffer cmd) {
       renderer->Transition(cmd, &color_,
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
       if (depth_) {
-        renderer->Transition(cmd, &depth_image_,
-                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        renderer->Transition(
+            cmd, &depth_image_,
+            depth_set_ != VK_NULL_HANDLE
+                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
       }
     });
     set_ = renderer->AllocateTextureSet(
@@ -297,6 +314,9 @@ class RendererVK::RenderTargetVK : public RenderTarget {
       renderer_->stats_counts()->target_pixels -=
           static_cast<int64_t>(physical_width_) * physical_height_;
       renderer_->FreeTextureSetDeferred(set_);
+      if (depth_set_ != VK_NULL_HANDLE) {
+        renderer_->FreeTextureSetDeferred(depth_set_);
+      }
       renderer_->DestroyImageDeferred(&color_);
       if (depth_) {
         renderer_->DestroyImageDeferred(&depth_image_);
@@ -342,12 +362,15 @@ class RendererVK::RenderTargetVK : public RenderTarget {
   }
 
   auto set() const -> VkDescriptorSet { return set_; }
+  /// For sampling depth; null unless asked for.
+  auto depth_set() const -> VkDescriptorSet { return depth_set_; }
 
  private:
   RendererVK* renderer_{};
   ImageVK color_;
   ImageVK depth_image_;
   VkDescriptorSet set_{};
+  VkDescriptorSet depth_set_{};
 };
 
 class RendererVK::TextureDataVK : public TextureAssetRendererData {
@@ -691,6 +714,12 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, sprite_frag_, nullptr);
   vkDestroyShaderModule(device_, smoke_vert_, nullptr);
   vkDestroyShaderModule(device_, smoke_frag_, nullptr);
+  vkDestroyShaderModule(device_, blur_vert_, nullptr);
+  vkDestroyShaderModule(device_, blur_frag_, nullptr);
+  vkDestroyShaderModule(device_, post_process_vert_, nullptr);
+  vkDestroyShaderModule(device_, post_process_frag_, nullptr);
+  vkDestroyShaderModule(device_, shield_vert_, nullptr);
+  vkDestroyShaderModule(device_, shield_frag_, nullptr);
   vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
   for (auto& f : frames_) {
@@ -838,8 +867,8 @@ void RendererVK::PickPhysicalDevice_() {
     if (!f13.dynamicRendering || !f13.synchronization2) {
       continue;
     }
-    // The object program's push constants and texture sets. Every
-    // desktop GPU has these; the spec minimums are 128 bytes and 4 sets.
+    // Our push constants and texture sets. Every desktop GPU has these;
+    // the spec minimums are 128 bytes and 4 sets.
     if (props.limits.maxPushConstantsSize < sizeof(PushConstants)
         || props.limits.maxBoundDescriptorSets < kSlotCount) {
       continue;
@@ -916,8 +945,10 @@ void RendererVK::CreateDevice_() {
                      VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D16_UNORM}) {
     VkFormatProperties props;
     vkGetPhysicalDeviceFormatProperties(physical_device_, f, &props);
-    if (props.optimalTilingFeatures
-        & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+    // The camera buffer's depth gets sampled at High quality and up.
+    VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                  | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if ((props.optimalTilingFeatures & needed) == needed) {
       depth_format_ = f;
       break;
     }
@@ -1010,6 +1041,14 @@ void RendererVK::CreatePipelineObjects_() {
   sprite_frag_ = make_module(kVkShaderSpriteFrag, sizeof(kVkShaderSpriteFrag));
   smoke_vert_ = make_module(kVkShaderSmokeVert, sizeof(kVkShaderSmokeVert));
   smoke_frag_ = make_module(kVkShaderSmokeFrag, sizeof(kVkShaderSmokeFrag));
+  blur_vert_ = make_module(kVkShaderBlurVert, sizeof(kVkShaderBlurVert));
+  blur_frag_ = make_module(kVkShaderBlurFrag, sizeof(kVkShaderBlurFrag));
+  post_process_vert_ =
+      make_module(kVkShaderPostProcessVert, sizeof(kVkShaderPostProcessVert));
+  post_process_frag_ =
+      make_module(kVkShaderPostProcessFrag, sizeof(kVkShaderPostProcessFrag));
+  shield_vert_ = make_module(kVkShaderShieldVert, sizeof(kVkShaderShieldVert));
+  shield_frag_ = make_module(kVkShaderShieldFrag, sizeof(kVkShaderShieldFrag));
 }
 
 auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
@@ -1018,7 +1057,7 @@ auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
       CreateImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM,
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                   VK_IMAGE_ASPECT_COLOR_BIT);
-  BufferVK staging = CreateBuffer(VkDeviceSize{width} * height * 4,
+  BufferVK staging = CreateBuffer(static_cast<VkDeviceSize>(width) * height * 4,
                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT, rgba);
   RunOneShot([&](VkCommandBuffer cmd) {
     Transition(cmd, &image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1735,11 +1774,20 @@ void RendererVK::EndRendering_() {
   }
   vkCmdEndRendering(cmd_);
   rendering_active_ = false;
+  if (current_target_ != nullptr && !current_target_->is_screen()) {
+    MakeReadable_(current_target_);
+  }
+}
+
+void RendererVK::MakeReadable_(RenderTargetVK* target) {
   // Offscreen targets stay readable whenever we're not drawing into
   // them, since they can get sampled from within other targets'
   // rendering where we can't change layouts.
-  if (current_target_ != nullptr && !current_target_->is_screen()) {
-    Transition(cmd_, current_target_->color_image(),
+  assert(!target->is_screen());
+  Transition(cmd_, target->color_image(),
+             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  if (target->depth_set() != VK_NULL_HANDLE) {
+    Transition(cmd_, target->depth_image(),
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   }
 }
@@ -1838,8 +1886,8 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          | (static_cast<uint64_t>(lines) << 6)
          | (static_cast<uint64_t>(program) << 7)
          // Core format values; ours are all far below 2^24.
-         | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 10)
-         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 34);
+         | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 11)
+         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 35);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -1911,8 +1959,8 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   uint32_t attr_count = 2;
   // Extra attributes from location 2 on, for the programs that read
   // them. Unread attributes are harmless.
-  auto add_attr = [&](uint32_t offset, VkFormat format) {
-    attrs[attr_count] = {attr_count, 0, format, offset};
+  auto add_attr = [&](uint32_t offset, VkFormat format, uint32_t binding = 0) {
+    attrs[attr_count] = {attr_count, binding, format, offset};
     attr_count++;
   };
   if (layout == VertexLayout::kSprite) {
@@ -1922,6 +1970,19 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
     add_attr(offsetof(VertexSmokeFull, erode), VK_FORMAT_R8_UNORM);
     add_attr(offsetof(VertexSmokeFull, diffuse), VK_FORMAT_R8_UNORM);
     add_attr(offsetof(VertexSmokeFull, color), VK_FORMAT_R8G8B8A8_UNORM);
+  } else if (program == Program::kPostProcess) {
+    // Normals, for distortion. Layouts without them feed position
+    // (only the distort variant reads them). The fourth component is
+    // padding.
+    if (layout == VertexLayout::kObjectFull) {
+      add_attr(offsetof(VertexObjectFull, normal),
+               VK_FORMAT_R16G16B16A16_SNORM);
+    } else if (layout == VertexLayout::kObjectSplit) {
+      add_attr(offsetof(VertexObjectSplitDynamic, normal),
+               VK_FORMAT_R16G16B16A16_SNORM, 1);
+    } else {
+      add_attr(attrs[0].offset, attrs[0].format, attrs[0].binding);
+    }
   } else if (program == Program::kFx) {
     // The fx program also takes uv2. Layouts without one feed it uv
     // (GL would feed a constant; nothing draws that way).
@@ -1931,6 +1992,11 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       attrs[2].offset = offsetof(VertexDualTextureFull, uv2);
     }
     attr_count = 3;
+  }
+  if (program == Program::kShield || program == Program::kPostProcess) {
+    // These don't read uv; drop it (keeping a normal at location 2).
+    attrs[1] = attrs[2];
+    attr_count--;
   }
   vinput.vertexAttributeDescriptionCount = attr_count;
   vinput.pVertexAttributeDescriptions = attrs;
@@ -2017,6 +2083,18 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
     case Program::kSmoke:
       vert = smoke_vert_;
       frag = smoke_frag_;
+      break;
+    case Program::kBlur:
+      vert = blur_vert_;
+      frag = blur_frag_;
+      break;
+    case Program::kPostProcess:
+      vert = post_process_vert_;
+      frag = post_process_frag_;
+      break;
+    case Program::kShield:
+      vert = shield_vert_;
+      frag = shield_frag_;
       break;
   }
   stages[0].module = vert;
@@ -2111,7 +2189,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     case Program::kSimple:
       break;
     case Program::kObject:
-      set_count = kSlotCount;
+      set_count = kVignetteSlot + 1;
       break;
     case Program::kColorize:
       set_count = kColorizeSlot + 1;
@@ -2121,7 +2199,16 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       set_count = kMaskSlot + 1;
       break;
     case Program::kSprite:
+    case Program::kShield:
+      set_count = kDepthSlot + 1;
+      break;
     case Program::kSmoke:
+      set_count = kBlurSlot + 1;
+      break;
+    case Program::kBlur:
+      break;
+    case Program::kPostProcess:
+      set_count = kSlotCount;
       break;
   }
   for (uint32_t i = 0; i < set_count; i++) {
@@ -2154,6 +2241,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   } else if (program == Program::kSprite) {
     memcpy(push.extra.sprite.cam_orient, gs->GetCamOrientMatrix().m,
            sizeof(push.extra.sprite.cam_orient));
+  } else if (program == Program::kPostProcess) {
+    memcpy(push.extra.post_process.model_view, gs->model_view_matrix().m,
+           sizeof(push.extra.post_process.model_view));
   }
   vkCmdPushConstants(cmd_, pipeline_layout_,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2225,48 +2315,90 @@ struct ShadingInfo {
 };
 // clang-format off
 constexpr ShadingInfo kShadingInfo[] = {
-  // ints floats texs color premult-int blend 2-sided skip tex
-  {0, 3, 0, 3, false, 0, false, false, TexSource::kNone},   // SimpleColor
-  {1, 4, 0, 4, true, 1, false, false, TexSource::kNone},    // SimpleColorTransparent
-  {1, 4, 0, 4, true, 1, true, false, TexSource::kNone},     // SimpleColorTransparentDoubleSided
-  {0, 0, 1, 0, false, 0, false, false, TexSource::kFirst},  // SimpleTexture
-  {0, 3, 1, 3, false, 0, false, false, TexSource::kFirst},  // SimpleTextureModulated
-  {0, 12, 2, 3, false, 0, false, false, TexSource::kFirst}, // SimpleTextureModulatedColorized
-  {0, 16, 3, 4, false, 0, false, false, TexSource::kFirst}, // SimpleTextureModulatedColorizedMasked
-  {1, 4, 1, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransparent
-  {1, 5, 1, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransFlatness
-  {1, 4, 1, 4, true, 1, true, false, TexSource::kFirst},    // SimpleTextureModulatedTransparentDoubleSided
-  {1, 13, 2, 4, true, 1, false, false, TexSource::kFirst},  // SimpleTextureModulatedTransparentColorized
-  {1, 16, 3, 4, true, 1, false, false, TexSource::kFirst},  // SimpleTextureModulatedTransparentColorizedMasked
-  {1, 13, 2, 4, true, 1, false, false, TexSource::kFirst},  // SimpleTextureModulatedTransparentShadow
-  {1, 14, 2, 4, true, 1, false, false, TexSource::kFirst},  // SimpleTexModulatedTransShadowFlatness
-  {1, 6, 1, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransparentGlow
-  {1, 6, 2, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransparentGlowMaskUV2
-  {1, 4, 1, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransparentUV2Fade
-  {0, 17, 2, 4, false, 2, false, false, TexSource::kFirst}, // SimpleTextureModulatedTransparentLayeredMask
-  {0, 3, 1, 3, false, 0, false, false, TexSource::kFirst},  // Object
-  {2, 4, 1, 4, true, 1, false, false, TexSource::kFirst},   // ObjectTransparent
-  {3, 4, 1, 4, true, 1, false, false, TexSource::kFirst},   // ObjectLightShadowTransparent
-  {1, 0, 0, 0, false, 2, false, false, TexSource::kSpecial},// Special
-  {0, 0, 0, 0, false, 2, true, true, TexSource::kNone},     // Shield
-  {1, 6, 2, 3, false, 0, false, false, TexSource::kFirst},  // ObjectReflect
-  {2, 7, 2, 4, true, 1, false, false, TexSource::kFirst},   // ObjectReflectTransparent
-  {2, 10, 2, 4, true, 1, false, false, TexSource::kFirst},  // ObjectReflectAddTransparent
-  {2, 3, 1, 3, false, 0, false, false, TexSource::kFirst},  // ObjectLightShadow
-  {1, 3, 1, 3, false, 0, false, false, TexSource::kFirst},  // ObjectLightShadowFacingRatio
-  {3, 4, 1, 4, true, 1, false, false, TexSource::kFirst},   // ObjectLightShadowFacingRatioTransparent
-  {2, 6, 2, 3, false, 0, false, false, TexSource::kFirst},  // ObjectReflectLightShadow
-  {3, 7, 2, 4, true, 1, false, false, TexSource::kFirst},   // ObjectReflectLightShadowTransparent
-  {2, 6, 2, 3, false, 0, true, false, TexSource::kFirst},   // ObjectReflectLightShadowDoubleSided
-  {1, 15, 3, 3, false, 0, false, false, TexSource::kFirst}, // ObjectReflectLightShadowColorized
-  {1, 9, 2, 3, false, 0, false, false, TexSource::kFirst},  // ObjectReflectLightShadowAdd
-  {1, 18, 3, 3, false, 0, false, false, TexSource::kFirst}, // ObjectReflectLightShadowAddColorized
-  {0, 4, 1, 4, false, 2, true, false, TexSource::kFirst},   // Smoke
-  {0, 4, 1, 4, false, 2, true, true, TexSource::kFirst},    // SmokeOverlay
-  {0, 0, 0, 0, false, 0, false, false, TexSource::kCamera}, // PostProcess
-  {0, 0, 0, 0, false, 0, false, false, TexSource::kCamera}, // PostProcessEyes
-  {0, 1, 0, 0, false, 0, false, false, TexSource::kCamera}, // PostProcessNormalDistort
-  {2, 4, 1, 4, false, 2, false, false, TexSource::kFirst},  // Sprite
+  // Per type: ints, floats, textures, color floats, premult from int,
+  // blend, double-sided, skip, texture source.
+  // SimpleColor
+  {0, 3, 0, 3, false, 0, false, false, TexSource::kNone},
+  // SimpleColorTransparent
+  {1, 4, 0, 4, true, 1, false, false, TexSource::kNone},
+  // SimpleColorTransparentDoubleSided
+  {1, 4, 0, 4, true, 1, true, false, TexSource::kNone},
+  // SimpleTexture
+  {0, 0, 1, 0, false, 0, false, false, TexSource::kFirst},
+  // SimpleTextureModulated
+  {0, 3, 1, 3, false, 0, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedColorized
+  {0, 12, 2, 3, false, 0, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedColorizedMasked
+  {0, 16, 3, 4, false, 0, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparent
+  {1, 4, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransFlatness
+  {1, 5, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentDoubleSided
+  {1, 4, 1, 4, true, 1, true, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentColorized
+  {1, 13, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentColorizedMasked
+  {1, 16, 3, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentShadow
+  {1, 13, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTexModulatedTransShadowFlatness
+  {1, 14, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentGlow
+  {1, 6, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentGlowMaskUV2
+  {1, 6, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentUV2Fade
+  {1, 4, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // SimpleTextureModulatedTransparentLayeredMask
+  {0, 17, 2, 4, false, 2, false, false, TexSource::kFirst},
+  // Object
+  {0, 3, 1, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectTransparent
+  {2, 4, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // ObjectLightShadowTransparent
+  {3, 4, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // Special
+  {1, 0, 0, 0, false, 2, false, false, TexSource::kSpecial},
+  // Shield
+  {0, 0, 0, 0, false, 2, true, false, TexSource::kNone},
+  // ObjectReflect
+  {1, 6, 2, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectReflectTransparent
+  {2, 7, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // ObjectReflectAddTransparent
+  {2, 10, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // ObjectLightShadow
+  {2, 3, 1, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectLightShadowFacingRatio
+  {1, 3, 1, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectLightShadowFacingRatioTransparent
+  {3, 4, 1, 4, true, 1, false, false, TexSource::kFirst},
+  // ObjectReflectLightShadow
+  {2, 6, 2, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectReflectLightShadowTransparent
+  {3, 7, 2, 4, true, 1, false, false, TexSource::kFirst},
+  // ObjectReflectLightShadowDoubleSided
+  {2, 6, 2, 3, false, 0, true, false, TexSource::kFirst},
+  // ObjectReflectLightShadowColorized
+  {1, 15, 3, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectReflectLightShadowAdd
+  {1, 9, 2, 3, false, 0, false, false, TexSource::kFirst},
+  // ObjectReflectLightShadowAddColorized
+  {1, 18, 3, 3, false, 0, false, false, TexSource::kFirst},
+  // Smoke
+  {0, 4, 1, 4, false, 2, true, false, TexSource::kFirst},
+  // SmokeOverlay
+  {0, 4, 1, 4, false, 2, true, false, TexSource::kFirst},
+  // PostProcess
+  {0, 0, 0, 0, false, 0, false, false, TexSource::kCamera},
+  // PostProcessEyes
+  {0, 0, 0, 0, false, 0, false, false, TexSource::kCamera},
+  // PostProcessNormalDistort
+  {0, 1, 0, 0, false, 0, false, false, TexSource::kCamera},
+  // Sprite
+  {2, 4, 1, 4, false, 2, false, false, TexSource::kFirst},
 };
 // clang-format on
 static_assert(std::size(kShadingInfo)
@@ -2274,7 +2406,9 @@ static_assert(std::size(kShadingInfo)
 
 // Shading types drawn with the object or colorize program, and where
 // they keep the arguments those programs use, as indices into the ints
-// and floats read for them (-1 for none). A colorize mask, when there
+// and floats read for them (-1 for none): light/shadow type, world
+// space, premultiplied add, add color, colorize colors; then whether
+// there's a colorize mask. A colorize mask, when there
 // is one, is always texture 1, and a mask (colorize program) texture 2.
 // The reflection color and cube map are read but unused for now.
 struct ProgramArgs {
@@ -2290,37 +2424,42 @@ struct ProgramArgs {
 constexpr auto GetProgramArgs(ShadingType t) -> std::optional<ProgramArgs> {
   using P = RendererVK::Program;
   switch (t) {
-      // clang-format off
-    //                                                                ls  ws addp add colorize mask
     case ShadingType::kSimpleTextureModulatedColorized:
-                                                     return {{P::kColorize, -1, -1, -1, -1, 3, false}};
+      return {{P::kColorize, -1, -1, -1, -1, 3, false}};
     case ShadingType::kSimpleTextureModulatedColorizedMasked:
-                                                     return {{P::kColorize, -1, -1, -1, 13, 4, true}};
+      return {{P::kColorize, -1, -1, -1, 13, 4, true}};
     case ShadingType::kSimpleTextureModulatedTransparentColorized:
-                                                     return {{P::kColorize, -1, -1, -1, -1, 4, false}};
+      return {{P::kColorize, -1, -1, -1, -1, 4, false}};
     case ShadingType::kSimpleTextureModulatedTransparentColorizedMasked:
-                                                     return {{P::kColorize, -1, -1, -1, 13, 4, true}};
-    case ShadingType::kObject:                       return {{P::kObject, -1, -1, -1, -1, -1, false}};
-    case ShadingType::kObjectTransparent:            return {{P::kObject, -1, -1, 1, -1, -1, false}};
-    case ShadingType::kObjectLightShadow:            return {{P::kObject, 0, 1, -1, -1, -1, false}};
-    case ShadingType::kObjectLightShadowFacingRatio: return {{P::kObject, 0, -1, -1, -1, -1, false}};
+      return {{P::kColorize, -1, -1, -1, 13, 4, true}};
+    case ShadingType::kObject:
+      return {{P::kObject, -1, -1, -1, -1, -1, false}};
+    case ShadingType::kObjectTransparent:
+      return {{P::kObject, -1, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectLightShadow:
+      return {{P::kObject, 0, 1, -1, -1, -1, false}};
+    case ShadingType::kObjectLightShadowFacingRatio:
+      return {{P::kObject, 0, -1, -1, -1, -1, false}};
     case ShadingType::kObjectLightShadowTransparent:
     case ShadingType::kObjectLightShadowFacingRatioTransparent:
-                                                     return {{P::kObject, 2, -1, 1, -1, -1, false}};
-    case ShadingType::kObjectReflect:                return {{P::kObject, -1, 0, -1, -1, -1, false}};
-    case ShadingType::kObjectReflectTransparent:     return {{P::kObject, -1, -1, 1, -1, -1, false}};
-    case ShadingType::kObjectReflectAddTransparent:  return {{P::kObject, -1, -1, 1, 4, -1, false}};
+      return {{P::kObject, 2, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectReflect:
+      return {{P::kObject, -1, 0, -1, -1, -1, false}};
+    case ShadingType::kObjectReflectTransparent:
+      return {{P::kObject, -1, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectReflectAddTransparent:
+      return {{P::kObject, -1, -1, 1, 4, -1, false}};
     case ShadingType::kObjectReflectLightShadow:
     case ShadingType::kObjectReflectLightShadowDoubleSided:
-                                                     return {{P::kObject, 0, 1, -1, -1, -1, false}};
+      return {{P::kObject, 0, 1, -1, -1, -1, false}};
     case ShadingType::kObjectReflectLightShadowTransparent:
-                                                     return {{P::kObject, 2, -1, 1, -1, -1, false}};
+      return {{P::kObject, 2, -1, 1, -1, -1, false}};
     case ShadingType::kObjectReflectLightShadowColorized:
-                                                     return {{P::kObject, 0, -1, -1, -1, 6, false}};
-    case ShadingType::kObjectReflectLightShadowAdd:  return {{P::kObject, 0, -1, -1, 3, -1, false}};
+      return {{P::kObject, 0, -1, -1, -1, 6, false}};
+    case ShadingType::kObjectReflectLightShadowAdd:
+      return {{P::kObject, 0, -1, -1, 3, -1, false}};
     case ShadingType::kObjectReflectLightShadowAddColorized:
-                                                     return {{P::kObject, 0, -1, -1, 3, 9, false}};
-    // clang-format on
+      return {{P::kObject, 0, -1, -1, 3, 9, false}};
     default:
       return std::nullopt;
   }
@@ -2393,13 +2532,40 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       fx.mode[3] = 1.0f;
       break;
     case ShadingType::kSprite:
-      // ints: overlay, camera-aligned. Overlay sprites (High quality
-      // and up) also fade against scene depth; not yet.
+      // ints: overlay, camera-aligned.
       m->program = Program::kSprite;
       m->extra.sprite.params[0] = ints[1] != 0;
+      m->sets[kDepthSlot] = CameraDepthSet_();
+      m->extra.sprite.params[1] =
+          ints[0] != 0 && m->sets[kDepthSlot] != VK_NULL_HANDLE;
       return;
     case ShadingType::kSmoke:
       m->program = Program::kSmoke;
+      return;
+    case ShadingType::kSmokeOverlay: {
+      m->program = Program::kSmoke;
+      auto* view = static_cast<RenderViewDataVK*>(view_data());
+      m->sets[kDepthSlot] = CameraDepthSet_();
+      if (m->sets[kDepthSlot] == VK_NULL_HANDLE || view->blur_buffers.empty()) {
+        m->skip = true;
+        return;
+      }
+      m->sets[kBlurSlot] = RenderTargetSet_(view->blur_buffers.back().get());
+      m->extra.smoke.params[0] = 1.0f;
+      return;
+    }
+    case ShadingType::kShield:
+      // Only drawn when there's a camera buffer depth to compare with.
+      m->program = Program::kShield;
+      m->sets[kDepthSlot] = CameraDepthSet_();
+      m->skip = m->sets[kDepthSlot] == VK_NULL_HANDLE;
+      return;
+    case ShadingType::kPostProcess:
+    case ShadingType::kPostProcessEyes:
+      ReadPostProcessArgs_(shading, 0.0f, m);
+      return;
+    case ShadingType::kPostProcessNormalDistort:
+      ReadPostProcessArgs_(shading, floats[0], m);
       return;
     case ShadingType::kSimpleTextureModulatedTransparentLayeredMask: {
       m->program = Program::kLayered;
@@ -2417,6 +2583,70 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       return;
   }
   fx.misc[1] = premult;
+}
+
+auto RendererVK::CameraDepthSet_() -> VkDescriptorSet {
+  if (!has_camera_render_target()) {
+    return VK_NULL_HANDLE;
+  }
+  return static_cast<RenderTargetVK*>(camera_render_target())->depth_set();
+}
+
+void RendererVK::ReadPostProcessArgs_(ShadingType shading, float distort,
+                                      Material* m) {
+  // As RendererGL::StandardPostProcessSetup_.
+  auto* view = static_cast<RenderViewDataVK*>(view_data());
+  m->sets[kDepthSlot] = CameraDepthSet_();
+  const auto& blur = view->blur_buffers;
+  if (m->sets[kDepthSlot] == VK_NULL_HANDLE || blur.empty()) {
+    m->skip = true;
+    return;
+  }
+  m->program = Program::kPostProcess;
+  m->sets[kSlightBlurSlot] = RenderTargetSet_(blur[0].get());
+  m->sets[kBlurSlot] = RenderTargetSet_(blur[blur.size() > 1 ? 1 : 0].get());
+  m->sets[kBlurMoreSlot] = RenderTargetSet_(blur.back().get());
+  auto& p = m->extra.post_process;
+  p.params[0] = distort;
+  p.params[1] = g_base->graphics_server->quality() >= GraphicsQuality::kHigher;
+  p.params[2] = shading == ShadingType::kPostProcessEyes;
+  p.eye_depth[0] = kBackingDepth3;
+  p.eye_depth[1] = kBackingDepth4 - kBackingDepth3;
+
+  // Depths inside the middle two values are sharp, so ranges
+  // bracketing the whole depth buffer blur nothing. BA_DISABLE_DOF=1
+  // is re-read each frame so automation can toggle it mid-run.
+  RenderPass* beauty = pass_->frame_def()->beauty_pass();
+  auto set_dof = [&p](float a, float b, float c, float d) {
+    p.dof[0] = a;
+    p.dof[1] = b;
+    p.dof[2] = c;
+    p.dof[3] = d;
+  };
+  auto dof_disable = g_core->platform->GetEnv("BA_DISABLE_DOF");
+  const DepthOfField& dof =
+      pass_->frame_def()->current_view()->depth_of_field();
+  float near = dof_near_smoothed();
+  float far = dof_far_smoothed();
+  if ((dof_disable.has_value() && *dof_disable == "1")
+      || dof.mode == DepthOfField::Mode::kOff) {
+    set_dof(-2.0f, -1.0f, 2.0f, 3.0f);
+  } else if (dof.mode == DepthOfField::Mode::kRange) {
+    set_dof(GetZBufferValueForDistance(beauty, dof.blur_near),
+            GetZBufferValueForDistance(beauty, dof.focus_near),
+            GetZBufferValueForDistance(beauty, dof.focus_far),
+            GetZBufferValueForDistance(beauty, dof.blur_far));
+  } else if (pass_->frame_def()->orbiting()) {
+    set_dof(GetZBufferValue(beauty, 0.80f * near),
+            GetZBufferValue(beauty, 0.91f * near),
+            GetZBufferValue(beauty, 1.01f * far),
+            GetZBufferValue(beauty, 1.10f * far));
+  } else {
+    set_dof(GetZBufferValue(beauty, 0.93f * near),
+            GetZBufferValue(beauty, 0.99f * near),
+            GetZBufferValue(beauty, 1.03f * far),
+            GetZBufferValue(beauty, 1.09f * far));
+  }
 }
 
 void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
@@ -2537,6 +2767,7 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
   BeginFrameIfNeeded_();
   // Draws go here; we switch to it lazily on the first one.
   draw_target_ = target;
+  pass_ = &pass;
   auto* gs = g_base->graphics_server;
 
   buffer->ReadBegin();
@@ -2804,12 +3035,11 @@ void RendererVK::BlitBuffer(RenderTarget* src_in, RenderTarget* dst_in,
                    &copy);
   }
 
-  // Leave offscreen color readable (see EndRendering_).
   if (!src->is_screen()) {
-    Transition(cmd_, src_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    MakeReadable_(src);
   }
   if (!dst->is_screen()) {
-    Transition(cmd_, dst_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    MakeReadable_(dst);
   }
 }
 
@@ -2905,7 +3135,57 @@ void RendererVK::UpdateVignetteTex_(bool force) {
       view->vignette.view, GetSampler(TextureWrapping::kClamp,
                                       TextureWrapping::kClamp, false, true));
 }
-void RendererVK::GenerateCameraBufferBlurPasses() {}
+void RendererVK::GenerateCameraBufferBlurPasses() {
+  // As RendererGL::GenerateCameraBufferBlurPasses: a chain of half-size
+  // blurs of the camera buffer (plus a same-size extra at Higher).
+  auto* view = static_cast<RenderViewDataVK*>(view_data());
+  auto* cam = static_cast<RenderTargetVK*>(camera_render_target());
+  assert(cam != nullptr);
+  bool higher = g_base->graphics_server->quality() >= GraphicsQuality::kHigher;
+  if (cam->physical_width() != view->blur_for_width
+      || cam->physical_height() != view->blur_for_height
+      || blur_res_count() != view->blur_for_count
+      || view->blur_buffers.empty()) {
+    view->blur_buffers.clear();
+    view->blur_for_width = cam->physical_width();
+    view->blur_for_height = cam->physical_height();
+    view->blur_for_count = blur_res_count();
+    auto w = static_cast<int>(view->blur_for_width);
+    auto h = static_cast<int>(view->blur_for_height);
+    for (int i = 0; i < blur_res_count() + (higher ? 1 : 0); i++) {
+      if (i < blur_res_count()) {
+        assert(w % 2 == 0 && h % 2 == 0);
+        w /= 2;
+        h /= 2;
+      }
+      view->blur_buffers.push_back(Object::New<RenderTarget, RenderTargetVK>(
+          this, w, h, true, false, false));
+    }
+  }
+
+  SetDepthWriting(false);
+  SetDepthTesting(false);
+  auto* gs = g_base->graphics_server;
+  gs->ModelViewReset();
+  gs->SetOrthoProjection(-1, 1, -1, 1, -1, 1);
+  Material m;
+  m.program = Program::kBlur;
+  m.double_sided = true;
+  RenderTargetVK* src = cam;
+  for (auto& buffer : view->blur_buffers) {
+    auto* dst = static_cast<RenderTargetVK*>(buffer.get());
+    // The same-size extra spreads its taps wider.
+    float scale = dst->physical_width() == src->physical_width() ? 2.0f : 1.0f;
+    m.extra.blur.pixel_size[0] = scale / dst->physical_width();
+    m.extra.blur.pixel_size[1] = scale / dst->physical_height();
+    m.sets[kColorSlot] = src->set();
+    material_ = m;
+    dynamic_state_dirty_ = true;
+    draw_target_ = dst;
+    screen_mesh_->Draw(false);
+    src = dst;
+  }
+}
 auto RendererVK::IsMSAAEnabled() const -> bool { return false; }
 void RendererVK::UpdateMSAAEnabled_() {}
 auto RendererVK::GetMSAASampleCounts() -> std::vector<int> { return {}; }
@@ -2917,9 +3197,8 @@ void RendererVK::VRSyncRenderStates() {}
 #endif
 
 auto RendererVK::GetAutoGraphicsQuality() -> GraphicsQuality {
-  // Until the post-processing passes exist, stay at a quality that
-  // doesn't route the world through the camera buffer.
-  return GraphicsQuality::kMedium;
+  // As RendererGL on desktop: assume something speedy.
+  return GraphicsQuality::kHigher;
 }
 
 auto RendererVK::GetAutoTextureQuality() -> TextureQuality {
@@ -2945,8 +3224,8 @@ auto RendererVK::NewFramebufferRenderTarget(int width, int height,
                                             bool high_quality, bool msaa,
                                             bool alpha)
     -> Object::Ref<RenderTarget> {
-  return Object::New<RenderTarget, RenderTargetVK>(this, width, height,
-                                                   linear_interp, depth);
+  return Object::New<RenderTarget, RenderTargetVK>(
+      this, width, height, linear_interp, depth, depth_texture);
 }
 
 auto RendererVK::NewMeshAssetData(const MeshAsset& mesh)

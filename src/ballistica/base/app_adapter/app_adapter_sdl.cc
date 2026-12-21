@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if BA_PLATFORM_MACOS && BA_OPENGL_IS_ES

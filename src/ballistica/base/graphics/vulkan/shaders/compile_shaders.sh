@@ -2,7 +2,8 @@
 # Released under the MIT License. See LICENSE for details.
 #
 # Regenerates ../shaders_spv.h from the GLSL sources in this directory.
-# Needs glslc (from shaderc). Run after editing any shader.
+# Needs glslc (from shaderc) and clang-format. Run after editing any
+# shader.
 
 set -e
 cd "$(dirname "$0")"
@@ -28,7 +29,10 @@ trap 'rm -rf "$TMP"' EXIT
     glslc -O --target-env=vulkan1.3 -mfmt=num -o "$TMP/$name.inc" "$src"
     echo ""
     echo "inline constexpr uint32_t ${cname}[] = {"
-    cat "$TMP/$name.inc"
+    # Comma-separated, six words a line, for cpplint.
+    tr -s ', \n' '\n\n\n' < "$TMP/$name.inc" | grep -v '^$' \
+      | awk '{printf "%s%s,", (NR % 6 == 1 ? "  " : " "), $0}
+             NR % 6 == 0 {print ""} END {if (NR % 6) print ""}'
     echo "};"
   done
   echo ""
@@ -36,4 +40,6 @@ trap 'rm -rf "$TMP"' EXIT
   echo ""
   echo "#endif  // BALLISTICA_BASE_GRAPHICS_VULKAN_SHADERS_SPV_H_"
 } > "$OUT"
+# Match the project's formatting so format passes leave it alone.
+clang-format -i "$OUT"
 echo "Wrote $OUT"
