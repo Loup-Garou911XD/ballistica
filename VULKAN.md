@@ -7,8 +7,11 @@ opt-in at build time and at run time.
 ## Status
 
 Milestone 1 is done: the Vulkan backend boots on Linux under SDL,
-presents through a swapchain, and draws the UI and gameplay with a
-single pipeline family.
+presents through a swapchain, and draws the UI and gameplay.
+
+Milestone 2 (real shaders) is in progress. Done so far: the object
+program, with lights and shadows, colorize, add color and vignette, for
+every object shading type. Reflections still need cube maps.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -125,16 +128,14 @@ shows all of it.
   ONE_MINUS_SRC_ALPHA; depth compare is LESS, or LEQUAL when drawing at
   equal depth; double-sided means no culling; flip-cull-face swaps back
   and front culling.
-- Pipelines are keyed on vertex layout, blend mode, primitive type and
-  the color and depth formats.
+- Pipelines are keyed on shader program, vertex layout, blend mode,
+  primitive type and the color and depth formats.
 
 ### Milestone 1 scope cuts
 
-- Every shading type draws with one "color times texture" shader.
-  Lighting, reflections, shadows, colorize, glow and the other GL
-  shader variants come in milestone 2. Shield, smoke-overlay and
-  special VR shading are skipped; debug drawing is parsed but not
-  drawn.
+- Shading types without a ported program draw with the simple "color
+  times texture" one. Shield, smoke-overlay and special VR shading are
+  skipped; debug drawing is parsed but not drawn.
 - Command-buffer parsing is table-driven: each shading type only has
   to consume the right number of ints, floats, textures, meshes and
   mesh-datas from the render command buffer's separate streams.
@@ -144,6 +145,35 @@ shows all of it.
 - 8-bit mesh indices are widened to 16-bit.
 - Auto graphics quality reports Medium (no camera-buffer effects yet);
   auto texture quality reports High.
+
+### Shader programs
+
+- Two programs so far: `simple` (color times texture) and `object`
+  (GL's `ProgramObjectGL` minus reflections). Sources are in
+  `shaders/`.
+- GL builds a separate program for each feature combination. The
+  Vulkan object program is a single program instead: a feature a draw
+  doesn't use gets a neutral input. Colorize gets a white mask with
+  white colors, add gets zero, and a flag turns off the light/shadow
+  lookup (a texture can't hold exactly the neutral 0.5). This keeps
+  the pipeline count down for the cost of a couple of extra texture
+  reads per object draw.
+- Textures go in one descriptor set per slot (color, light/shadow,
+  colorize, vignette), all with the same one-sampler layout. Every
+  texture and render target already owns such a set, so any of them
+  can be bound in any slot with no per-draw descriptor writes.
+- Per-draw values go in push constants: MVP, color, the light/shadow
+  matrix, add color, three colorize colors and flags, 224 bytes. That
+  is over the spec minimum of 128 but within the 256 every desktop GPU
+  offers; devices with less are skipped at startup. Reflections will
+  need the model-world matrix and camera position too, which won't fit,
+  so they will likely bring a per-frame uniform buffer.
+- The light/shadow matrix is premultiplied on the CPU (model-world
+  times light/shadow projection, or the projection alone for
+  world-space meshes) so the vertex shader does one transform.
+- Object color is multiplied by the view's tint, as GL does. The
+  vignette is a 64x64 texture per view, built with GL's falloff and
+  rebuilt only when its colors change.
 
 ### Automation screenshots
 
@@ -182,9 +212,9 @@ this on purpose, and it isn't part of the Vulkan work. The block is
 marked `LOCAL ONLY, keep out of PRs` in the source. Exclude
 `src/ballistica/base/base.cc` (or that block) when raising a PR.
 
-The Vulkan capture support in `automation.{h,cc}` (`HasPendingCaptures`
-and the `RendererVK` branch in `RunPendingCaptures`) is part of the
-backend and does go in the PR.
+The capture support (`Renderer::ReadBackFrame` and its call in
+`Automation::RunPendingCaptures`) is part of the backend and does go in
+the PR.
 
 ## Known issues not specific to Vulkan
 
@@ -197,11 +227,17 @@ Seen on GL too while testing, so not treated as renderer bugs:
   the next launch, since they can advertise different texture formats.
 - With the desktop session locked or the display asleep, presents
   stall and window captures come back black, on both renderers.
+- After switching renderers, the reload can take over 20 seconds, and
+  quitting before it finishes restarts it on the next launch. Wait
+  about 45 seconds before taking comparison screenshots.
 
 ## Next milestones
 
-2. Port the real shaders: object lighting, reflections (cube maps),
-   shadows, colorize, glow, shield, smoke, blur and post-process.
+2. Port the real shaders. Done: object lighting and shadows (with
+   colorize and add). Remaining, roughly in order of visual impact:
+   colorize and masked variants of the simple shaders, glow, flatness
+   and layered-mask text; reflections (cube-map upload); shield and
+   smoke; camera-buffer blur and post-process.
    Also consider moving the backend-independent transform and scissor
    command handling (now duplicated in `RendererGL` and `RendererVK`)
    into `Renderer`.

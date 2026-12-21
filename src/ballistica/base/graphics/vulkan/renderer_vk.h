@@ -7,6 +7,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -153,15 +154,37 @@ class RendererVK : public Renderer {
  private:
   enum class BlendMode : uint8_t { kNone, kAlpha, kPremult };
 
-  /// What our shaders take as push constants (see shaders/simple.vert).
+  /// Our shader programs.
+  enum class Program : uint8_t { kSimple, kObject };
+
+  /// What our shaders take as push constants (see shaders/*.vert). The
+  /// simple program uses only the part before light_shadow.
   struct PushConstants {
     float mvp[16];
     float color[4];
+    /// Object program from here on: model space to light/shadow buffer.
+    float light_shadow[16];
+    float add[4];
+    float colorize[3][4];
+    /// Premultiplied add terms, light/shadow on, transparent.
+    float params[4];
+  };
+  static constexpr uint32_t kSimplePushSize =
+      offsetof(PushConstants, light_shadow);
+
+  /// Texture slots (descriptor set numbers) of the object program.
+  enum TextureSlot : uint8_t {
+    kColorSlot,
+    kLightShadowSlot,
+    kColorizeSlot,
+    kVignetteSlot,
+    kSlotCount
   };
 
-  /// What the current shading type asks for, as far as our one
-  /// pipeline family can deliver it.
+  /// What the current shading type asks for, as far as our programs
+  /// can deliver it.
   struct Material {
+    Program program{Program::kSimple};
     BlendMode blend{BlendMode::kNone};
     bool double_sided{};
     /// Draws with this material are dropped (shading types that need
@@ -169,6 +192,14 @@ class RendererVK : public Renderer {
     bool skip{};
     float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
     VkDescriptorSet texture_set{};
+    // Object program only.
+    /// Null for no lights and shadows.
+    VkDescriptorSet light_shadow_set{};
+    VkDescriptorSet colorize_set{};
+    bool world_space{};
+    float add_premultiplied{};
+    float add[3]{};
+    float colorize[3][3]{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
   };
 
   struct FrameResources {
@@ -225,10 +256,12 @@ class RendererVK : public Renderer {
   void DrawMesh_(VertexLayout layout, const BufferVK* vb0, const BufferVK* vb1,
                  const BufferVK* ib, VkIndexType index_type,
                  uint32_t element_count, bool lines);
-  auto GetPipeline_(uint64_t key, VertexLayout layout, BlendMode blend,
-                    bool lines, VkFormat color_format, VkFormat depth_format)
-      -> VkPipeline;
+  auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
+                    BlendMode blend, bool lines, VkFormat color_format,
+                    VkFormat depth_format) -> VkPipeline;
   auto TextureSet_(const TextureAsset* t) -> VkDescriptorSet;
+  /// The light/shadow buffer objects sample; null for none.
+  auto LightShadowSet_(LightShadowType type) -> VkDescriptorSet;
   auto RenderTargetSet_(RenderTarget* t) -> VkDescriptorSet;
   void ScissorPush_(const Rect& r);
   void ScissorPop_();
@@ -263,6 +296,9 @@ class RendererVK : public Renderer {
   auto AllocateTextureSet(VkImageView view, VkSampler sampler)
       -> VkDescriptorSet;
   void FreeTextureSetDeferred(VkDescriptorSet set);
+  /// Make a sampled RGBA8 image from pixels (rows bottom-up, as GL).
+  auto CreateRGBA8Image(uint32_t width, uint32_t height, const uint8_t* rgba)
+      -> ImageVK;
   auto GetSampler(TextureWrapping wrap_u, TextureWrapping wrap_v, bool mipmaps,
                   bool linear) -> VkSampler;
   /// Whether this device can sample a compressed texture format.
@@ -321,6 +357,8 @@ class RendererVK : public Renderer {
   VkPipelineLayout pipeline_layout_{};
   VkShaderModule simple_vert_{};
   VkShaderModule simple_frag_{};
+  VkShaderModule object_vert_{};
+  VkShaderModule object_frag_{};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;
@@ -335,7 +373,7 @@ class RendererVK : public Renderer {
   // What's bound in this frame's command buffer, to skip rebinding.
   static constexpr uint64_t kNoPipeline = UINT64_MAX;
   uint64_t bound_pipeline_key_{kNoPipeline};
-  VkDescriptorSet bound_set_{};
+  VkDescriptorSet bound_sets_[kSlotCount]{};
   VkBuffer bound_vertex_buffers_[2]{};
   VkBuffer bound_index_buffer_{};
   bool dynamic_state_dirty_{true};

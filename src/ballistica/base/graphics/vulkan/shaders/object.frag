@@ -1,0 +1,56 @@
+// Released under the MIT License. See LICENSE for details.
+
+#version 450
+
+// Keep in step with RendererVK::PushConstants.
+layout(push_constant) uniform PushConstants {
+  mat4 mvp;
+  vec4 color;
+  mat4 light_shadow;
+  vec4 add;
+  vec4 colorize[3];
+  // x: 1 if color and texture are premultiplied (transparent draws).
+  // y: 1 to apply the light/shadow buffer.
+  // z: 1 for transparent draws.
+  vec4 params;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D color_tex;
+layout(set = 1, binding = 0) uniform sampler2D light_shadow_tex;
+layout(set = 2, binding = 0) uniform sampler2D colorize_tex;
+layout(set = 3, binding = 0) uniform sampler2D vignette_tex;
+
+layout(location = 0) in vec2 v_uv;
+layout(location = 1) in vec4 v_screen;
+layout(location = 2) in vec4 v_light_shadow_uv;
+
+layout(location = 0) out vec4 out_color;
+
+void main() {
+  vec4 texel = texture(color_tex, v_uv);
+  // What terms added after the base color scale by: premultiplied
+  // draws have a base color already scaled by alpha, so those terms
+  // must be too.
+  float add_k = mix(1.0, pc.color.a * texel.a, pc.params.x);
+
+  // Colorize masks; with white colorize colors these are no-ops.
+  vec3 mask = texture(colorize_tex, v_uv).rgb;
+  vec4 c = pc.color * texel
+           * (vec4(1.0 - mask.r) + pc.colorize[0] * mask.r)
+           * (vec4(1.0 - mask.g) + pc.colorize[1] * mask.g)
+           * (vec4(1.0 - mask.b) + pc.colorize[2] * mask.b);
+
+  // Lights and shadows: 0.5 in the buffer is neutral.
+  if (pc.params.y != 0.0) {
+    vec4 ls = textureProj(light_shadow_tex, v_light_shadow_uv);
+    if (pc.params.z != 0.0) {
+      c = c * vec4(2.0 * ls.rgb, 1.0) + vec4((ls.rgb - 0.5) * add_k, 0.0);
+    } else {
+      c = c * (2.0 * ls) + (ls - 0.5);
+    }
+  }
+
+  c += vec4(pc.add.rgb * add_k, 0.0);
+  c -= vec4(textureProj(vignette_tex, v_screen).rgb * add_k, 0.0);
+  out_color = c;
+}

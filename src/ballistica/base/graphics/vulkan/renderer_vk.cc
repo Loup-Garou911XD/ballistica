@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <list>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -227,7 +228,20 @@ static auto ExpandToRGBA8(TextureFormat f, const uint8_t* src, int w, int h)
 // ---------------------------------------------------------------------------
 // Nested types.
 
-struct RendererVK::RenderViewDataVK : public RenderViewRendererData {};
+struct RendererVK::RenderViewDataVK : public RenderViewRendererData {
+  explicit RenderViewDataVK(RendererVK* renderer) : renderer(renderer) {}
+  ~RenderViewDataVK() override {
+    renderer->FreeTextureSetDeferred(vignette_set);
+    renderer->DestroyImageDeferred(&vignette);
+  }
+  RendererVK* renderer;
+  /// Subtracted from objects' color, by screen position.
+  ImageVK vignette;
+  VkDescriptorSet vignette_set{};
+  /// The colors it was made for.
+  Vector3f vignette_outer{-1.0f, -1.0f, -1.0f};
+  Vector3f vignette_inner{-1.0f, -1.0f, -1.0f};
+};
 
 class RendererVK::RenderTargetVK : public RenderTarget {
  public:
@@ -249,8 +263,7 @@ class RendererVK::RenderTargetVK : public RenderTarget {
         static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1,
         VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-            | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT);
     if (depth) {
       depth_image_ = renderer->CreateImage(
@@ -272,9 +285,9 @@ class RendererVK::RenderTargetVK : public RenderTarget {
       }
     });
     set_ = renderer->AllocateTextureSet(
-        color_.view, renderer->GetSampler(TextureWrapping::kClamp,
-                                          TextureWrapping::kClamp, false,
-                                          linear_interp));
+        color_.view,
+        renderer->GetSampler(TextureWrapping::kClamp, TextureWrapping::kClamp,
+                             false, linear_interp));
     renderer->stats_counts()->target_pixels +=
         static_cast<int64_t>(width) * height;
   }
@@ -400,9 +413,9 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
                         + std::to_string(static_cast<int>(format)) + ").");
         return;
       }
-      for (int src = base; src < kMaxTextureLevels && pd.buffers[src] != nullptr
-                           && pd.formats[src] == format
-                           && levels.size() < full_chain;
+      for (int src = base;
+           src < kMaxTextureLevels && pd.buffers[src] != nullptr
+           && pd.formats[src] == format && levels.size() < full_chain;
            src++) {
         levels.emplace_back(pd.buffers[src], pd.sizes[src]);
       }
@@ -425,8 +438,8 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
       total = (total + 15) & ~static_cast<VkDeviceSize>(15);
       VkBufferImageCopy c{};
       c.bufferOffset = total;
-      c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,
-                            static_cast<uint32_t>(i), 0, 1};
+      c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, static_cast<uint32_t>(i),
+                            0, 1};
       c.imageExtent = {std::max(1u, width >> i), std::max(1u, height >> i), 1};
       copies.push_back(c);
       total += levels[i].second;
@@ -455,8 +468,8 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
     });
     renderer_->DestroyBufferDeferred(&staging);
 
-    bool quality_mips = g_base->graphics_server->quality()
-                        >= GraphicsQuality::kMedium;
+    bool quality_mips =
+        g_base->graphics_server->quality() >= GraphicsQuality::kMedium;
     set_ = renderer_->AllocateTextureSet(
         image_.view, renderer_->GetSampler(pd.wrap_h, pd.wrap_v, mips > 1,
                                            quality_mips || mips > 1));
@@ -471,21 +484,20 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
   void GenerateMips_(VkCommandBuffer cmd, uint32_t width, uint32_t height,
                      uint32_t mips) {
     auto barrier = [&](uint32_t level, VkImageLayout from, VkImageLayout to) {
-      ImageBarrier(cmd, image_.image, {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1},
-                   from, to);
+      ImageBarrier(cmd, image_.image,
+                   {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1}, from, to);
     };
     for (uint32_t i = 1; i < mips; i++) {
       barrier(i - 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
       VkImageBlit blit{};
       blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1};
-      blit.srcOffsets[1] = {static_cast<int32_t>(std::max(1u, width >> (i - 1))),
-                            static_cast<int32_t>(std::max(1u, height >> (i - 1))),
-                            1};
+      blit.srcOffsets[1] = {
+          static_cast<int32_t>(std::max(1u, width >> (i - 1))),
+          static_cast<int32_t>(std::max(1u, height >> (i - 1))), 1};
       blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
       blit.dstOffsets[1] = {static_cast<int32_t>(std::max(1u, width >> i)),
-                            static_cast<int32_t>(std::max(1u, height >> i)),
-                            1};
+                            static_cast<int32_t>(std::max(1u, height >> i)), 1};
       vkCmdBlitImage(cmd, image_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                      image_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                      &blit, VK_FILTER_LINEAR);
@@ -512,9 +524,9 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
     if (verts.empty()) {
       return;
     }
-    vertices_ = renderer->CreateBuffer(verts.size() * sizeof(verts[0]),
-                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                       verts.data());
+    vertices_ =
+        renderer->CreateBuffer(verts.size() * sizeof(verts[0]),
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, verts.data());
     switch (mesh.GetIndexSize()) {
       case 1:
         // Vulkan wants an extension for 8 bit indices; widen them.
@@ -668,6 +680,8 @@ RendererVK::~RendererVK() {
   }
   vkDestroyShaderModule(device_, simple_vert_, nullptr);
   vkDestroyShaderModule(device_, simple_frag_, nullptr);
+  vkDestroyShaderModule(device_, object_vert_, nullptr);
+  vkDestroyShaderModule(device_, object_frag_, nullptr);
   vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
   for (auto& f : frames_) {
@@ -815,6 +829,12 @@ void RendererVK::PickPhysicalDevice_() {
     if (!f13.dynamicRendering || !f13.synchronization2) {
       continue;
     }
+    // The object program's push constants and texture sets. Every
+    // desktop GPU has these; the spec minimums are 128 bytes and 4 sets.
+    if (props.limits.maxPushConstantsSize < sizeof(PushConstants)
+        || props.limits.maxBoundDescriptorSets < kSlotCount) {
+      continue;
+    }
     int score = 1;
     if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
       score = 3;
@@ -840,8 +860,7 @@ void RendererVK::PickPhysicalDevice_() {
       LogName::kBaGraphics, LogLevel::kInfo,
       std::string("Vulkan renderer using ") + device_props_.deviceName
           + " (Vulkan "
-          + std::to_string(VK_API_VERSION_MAJOR(device_props_.apiVersion))
-          + "."
+          + std::to_string(VK_API_VERSION_MAJOR(device_props_.apiVersion)) + "."
           + std::to_string(VK_API_VERSION_MINOR(device_props_.apiVersion))
           + ").");
 }
@@ -946,9 +965,15 @@ void RendererVK::CreatePipelineObjects_() {
   VkPushConstantRange range{};
   range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   range.size = sizeof(PushConstants);
-  VkPipelineLayoutCreateInfo pinfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-  pinfo.setLayoutCount = 1;
-  pinfo.pSetLayouts = &texture_set_layout_;
+  // One single-texture set per texture slot, so any texture's own set
+  // can go in any slot.
+  VkDescriptorSetLayout set_layouts[kSlotCount];
+  std::fill(std::begin(set_layouts), std::end(set_layouts),
+            texture_set_layout_);
+  VkPipelineLayoutCreateInfo pinfo{
+      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pinfo.setLayoutCount = kSlotCount;
+  pinfo.pSetLayouts = set_layouts;
   pinfo.pushConstantRangeCount = 1;
   pinfo.pPushConstantRanges = &range;
   BA_VK_CHECK(
@@ -962,35 +987,40 @@ void RendererVK::CreatePipelineObjects_() {
     BA_VK_CHECK(vkCreateShaderModule(device_, &info, nullptr, &m));
     return m;
   };
-  simple_vert_ = make_module(kVkShaderSimpleVert,
-                             sizeof(kVkShaderSimpleVert));
-  simple_frag_ = make_module(kVkShaderSimpleFrag,
-                             sizeof(kVkShaderSimpleFrag));
+  simple_vert_ = make_module(kVkShaderSimpleVert, sizeof(kVkShaderSimpleVert));
+  simple_frag_ = make_module(kVkShaderSimpleFrag, sizeof(kVkShaderSimpleFrag));
+  object_vert_ = make_module(kVkShaderObjectVert, sizeof(kVkShaderObjectVert));
+  object_frag_ = make_module(kVkShaderObjectFrag, sizeof(kVkShaderObjectFrag));
 }
 
-void RendererVK::CreateDefaultTextures_() {
-  white_image_ = CreateImage(
-      1, 1, 1, VK_FORMAT_R8G8B8A8_UNORM,
-      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-      VK_IMAGE_ASPECT_COLOR_BIT);
-  uint8_t white[4]{255, 255, 255, 255};
-  BufferVK staging =
-      CreateBuffer(4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, white);
+auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
+                                  const uint8_t* rgba) -> ImageVK {
+  ImageVK image =
+      CreateImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                  VK_IMAGE_ASPECT_COLOR_BIT);
+  BufferVK staging = CreateBuffer(VkDeviceSize{width} * height * 4,
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, rgba);
   RunOneShot([&](VkCommandBuffer cmd) {
-    Transition(cmd, &white_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(cmd, &image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c{};
     c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     c.imageSubresource.layerCount = 1;
-    c.imageExtent = {1, 1, 1};
-    vkCmdCopyBufferToImage(cmd, staging.buffer, white_image_.image,
+    c.imageExtent = {width, height, 1};
+    vkCmdCopyBufferToImage(cmd, staging.buffer, image.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-    Transition(cmd, &white_image_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cmd, &image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   });
   DestroyBufferNow(&staging);
+  return image;
+}
+
+void RendererVK::CreateDefaultTextures_() {
+  uint8_t white[4]{255, 255, 255, 255};
+  white_image_ = CreateRGBA8Image(1, 1, white);
   white_set_ = AllocateTextureSet(
-      white_image_.view,
-      GetSampler(TextureWrapping::kRepeat, TextureWrapping::kRepeat, false,
-                 false));
+      white_image_.view, GetSampler(TextureWrapping::kRepeat,
+                                    TextureWrapping::kRepeat, false, false));
 }
 
 void RendererVK::ReportTextureCompressionTypes_() {
@@ -1067,9 +1097,10 @@ auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
   binfo.usage = usage;
   VmaAllocationCreateInfo ainfo{};
   ainfo.usage = VMA_MEMORY_USAGE_AUTO;
-  ainfo.flags = (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
-                          : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
-                | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+  ainfo.flags =
+      (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)
+      | VMA_ALLOCATION_CREATE_MAPPED_BIT;
   VmaAllocationInfo info{};
   BA_VK_CHECK(vmaCreateBuffer(allocator_, &binfo, &ainfo, &out.buffer,
                               &out.allocation, &info));
@@ -1316,10 +1347,10 @@ void RendererVK::CreateSwapchain_() {
   VkExtent2D extent = caps.currentExtent;
   if (extent.width == UINT32_MAX) {
     // The window system lets us choose; go with the window's pixel size.
-    extent.width = static_cast<uint32_t>(
-        g_base->graphics_server->screen_pixel_width());
-    extent.height = static_cast<uint32_t>(
-        g_base->graphics_server->screen_pixel_height());
+    extent.width =
+        static_cast<uint32_t>(g_base->graphics_server->screen_pixel_width());
+    extent.height =
+        static_cast<uint32_t>(g_base->graphics_server->screen_pixel_height());
     extent.width = std::clamp(extent.width, caps.minImageExtent.width,
                               caps.maxImageExtent.width);
     extent.height = std::clamp(extent.height, caps.minImageExtent.height,
@@ -1387,10 +1418,9 @@ void RendererVK::CreateSwapchain_() {
   info.imageColorSpace = format.colorSpace;
   info.imageExtent = extent;
   info.imageArrayLayers = 1;
-  info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                    | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                    | (caps.supportedUsageFlags
-                       & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+  info.imageUsage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+      | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
   info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
   info.preTransform = caps.currentTransform;
   info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -1486,10 +1516,9 @@ void RendererVK::BeginFrameIfNeeded_() {
 
   have_swapchain_image_ = false;
   if (swapchain_ != VK_NULL_HANDLE) {
-    VkResult r =
-        vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
-                              frame.image_available, VK_NULL_HANDLE,
-                              &swapchain_image_index_);
+    VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
+                                       frame.image_available, VK_NULL_HANDLE,
+                                       &swapchain_image_index_);
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
       have_swapchain_image_ = true;
       // Whatever was there before is of no interest.
@@ -1513,7 +1542,7 @@ void RendererVK::BeginFrameIfNeeded_() {
   frame.frame_number = frame_number_;
   cmd_ = frame.cmd;
   bound_pipeline_key_ = kNoPipeline;
-  bound_set_ = VK_NULL_HANDLE;
+  std::fill(std::begin(bound_sets_), std::end(bound_sets_), VK_NULL_HANDLE);
   bound_vertex_buffers_[0] = bound_vertex_buffers_[1] = VK_NULL_HANDLE;
   bound_index_buffer_ = VK_NULL_HANDLE;
   dynamic_state_dirty_ = true;
@@ -1780,11 +1809,12 @@ void RendererVK::ScissorPop_() {
 
 // Pipeline cache key. Formats are masked to 28 bits each; plenty for
 // every format we use.
-static auto PipelineKey(RendererVK::VertexLayout layout, int blend, bool lines,
-                        VkFormat color_format, VkFormat depth_format)
-    -> uint64_t {
+static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
+                        bool lines, VkFormat color_format,
+                        VkFormat depth_format) -> uint64_t {
   return static_cast<uint64_t>(layout) | (static_cast<uint64_t>(blend) << 4)
          | (static_cast<uint64_t>(lines) << 6)
+         | (static_cast<uint64_t>(program) << 7)
          | ((static_cast<uint64_t>(color_format) & 0xFFFFFFF) << 8)
          | ((static_cast<uint64_t>(depth_format) & 0xFFFFFFF) << 36);
 }
@@ -1801,8 +1831,8 @@ static void SingleBinding(
   attrs[1].offset = offsetof(T, uv);
 }
 
-auto RendererVK::GetPipeline_(uint64_t key, VertexLayout layout,
-                              BlendMode blend, bool lines,
+auto RendererVK::GetPipeline_(uint64_t key, Program program,
+                              VertexLayout layout, BlendMode blend, bool lines,
                               VkFormat color_format, VkFormat depth_format)
     -> VkPipeline {
   auto i = pipelines_.find(key);
@@ -1853,8 +1883,7 @@ auto RendererVK::GetPipeline_(uint64_t key, VertexLayout layout,
   }
   VkPipelineVertexInputStateCreateInfo vinput{
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  vinput.vertexBindingDescriptionCount =
-      static_cast<uint32_t>(bindings.size());
+  vinput.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
   vinput.pVertexBindingDescriptions = bindings.data();
   vinput.vertexAttributeDescriptionCount = 2;
   vinput.pVertexAttributeDescriptions = attrs;
@@ -1882,8 +1911,7 @@ auto RendererVK::GetPipeline_(uint64_t key, VertexLayout layout,
       VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
 
   VkPipelineColorBlendAttachmentState blend_att{};
-  blend_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT
-                             | VK_COLOR_COMPONENT_G_BIT
+  blend_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
                              | VK_COLOR_COMPONENT_B_BIT
                              | VK_COLOR_COMPONENT_A_BIT;
   if (blend != BlendMode::kNone) {
@@ -1916,11 +1944,12 @@ auto RendererVK::GetPipeline_(uint64_t key, VertexLayout layout,
   VkPipelineShaderStageCreateInfo stages[2]{};
   stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  stages[0].module = simple_vert_;
+  bool object = program == Program::kObject;
+  stages[0].module = object ? object_vert_ : simple_vert_;
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = simple_frag_;
+  stages[1].module = object ? object_frag_ : simple_frag_;
   stages[1].pName = "main";
 
   VkPipelineRenderingCreateInfo rendering{
@@ -1963,11 +1992,13 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   VkFormat color_format = current_target_->color_image()->format;
   ImageVK* depth = current_target_->depth_image();
   VkFormat depth_format = depth ? depth->format : VK_FORMAT_UNDEFINED;
-  uint64_t key = PipelineKey(layout, static_cast<int>(material_.blend), lines,
+  Program program = material_.program;
+  uint64_t key = PipelineKey(static_cast<int>(program), layout,
+                             static_cast<int>(material_.blend), lines,
                              color_format, depth_format);
   if (key != bound_pipeline_key_) {
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      GetPipeline_(key, layout, material_.blend, lines,
+                      GetPipeline_(key, program, layout, material_.blend, lines,
                                    color_format, depth_format));
     bound_pipeline_key_ = key;
   }
@@ -1989,23 +2020,60 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                                      : VK_COMPARE_OP_LESS);
     dynamic_state_dirty_ = false;
   }
-  VkDescriptorSet set =
-      material_.texture_set != VK_NULL_HANDLE ? material_.texture_set
-                                              : white_set_;
-  if (set != bound_set_) {
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            pipeline_layout_, 0, 1, &set, 0, nullptr);
-    bound_set_ = set;
+  bool object = program == Program::kObject;
+  auto or_white = [this](VkDescriptorSet set) {
+    return set != VK_NULL_HANDLE ? set : white_set_;
+  };
+  VkDescriptorSet sets[kSlotCount]{or_white(material_.texture_set)};
+  uint32_t set_count = 1;
+  if (object) {
+    sets[kLightShadowSlot] = or_white(material_.light_shadow_set);
+    sets[kColorizeSlot] = or_white(material_.colorize_set);
+    sets[kVignetteSlot] =
+        or_white(static_cast<RenderViewDataVK*>(view_data())->vignette_set);
+    set_count = kSlotCount;
+  }
+  for (uint32_t i = 0; i < set_count; i++) {
+    if (sets[i] != bound_sets_[i]) {
+      // Rebind from the first changed one on.
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              pipeline_layout_, i, set_count - i, sets + i, 0,
+                              nullptr);
+      std::copy(sets + i, sets + set_count, bound_sets_ + i);
+      break;
+    }
   }
 
-  // GL-style matrix; the vertex shader remaps depth for Vulkan.
+  // GL-style matrices; the vertex shader remaps depth for Vulkan.
+  auto* gs = g_base->graphics_server;
   PushConstants push;
-  memcpy(push.mvp, g_base->graphics_server->GetModelViewProjectionMatrix().m,
-         sizeof(push.mvp));
+  memcpy(push.mvp, gs->GetModelViewProjectionMatrix().m, sizeof(push.mvp));
   memcpy(push.color, material_.color, sizeof(push.color));
+  if (object) {
+    // Objects take on the view's tint (as in GL).
+    for (int i = 0; i < 3; i++) {
+      push.color[i] *= tint().v[i];
+    }
+    const Matrix44f& ls = gs->light_shadow_projection_matrix();
+    memcpy(push.light_shadow,
+           material_.world_space ? ls.m : (gs->GetModelWorldMatrix() * ls).m,
+           sizeof(push.light_shadow));
+    for (int i = 0; i < 3; i++) {
+      push.add[i] = material_.add[i];
+      for (int j = 0; j < 3; j++) {
+        push.colorize[i][j] = material_.colorize[i][j];
+      }
+      push.colorize[i][3] = 1.0f;
+    }
+    push.add[3] = 0.0f;
+    push.params[0] = material_.add_premultiplied;
+    push.params[1] = material_.light_shadow_set != VK_NULL_HANDLE;
+    push.params[2] = material_.blend != BlendMode::kNone;
+    push.params[3] = 0.0f;
+  }
   vkCmdPushConstants(cmd_, pipeline_layout_,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                     0, sizeof(push), &push);
+                     0, object ? sizeof(push) : kSimplePushSize, &push);
 
   VkBuffer vbs[2]{vb0->buffer, vb1 ? vb1->buffer : VK_NULL_HANDLE};
   if (vbs[0] != bound_vertex_buffers_[0]
@@ -2119,7 +2187,56 @@ constexpr ShadingInfo kShadingInfo[] = {
 // clang-format on
 static_assert(std::size(kShadingInfo)
               == static_cast<size_t>(ShadingType::kCount));
+
+// Where object shading types keep the arguments the object program
+// uses, as indices into the ints and floats read for them (-1 for
+// none). A colorize mask, when there is one, is always texture 1. The
+// reflection color and cube map are read but unused for now.
+struct ObjectArgs {
+  int8_t light_shadow_int;
+  int8_t world_space_int;
+  int8_t add_premult_int;
+  int8_t add_float;
+  int8_t colorize_float;
+};
+constexpr auto GetObjectArgs(ShadingType t) -> std::optional<ObjectArgs> {
+  switch (t) {
+      // clang-format off
+    //                                                  ls  ws addp add colorize
+    case ShadingType::kObject:                              return {{-1, -1, -1, -1, -1}};
+    case ShadingType::kObjectTransparent:                   return {{-1, -1, 1, -1, -1}};
+    case ShadingType::kObjectLightShadow:                   return {{0, 1, -1, -1, -1}};
+    case ShadingType::kObjectLightShadowFacingRatio:        return {{0, -1, -1, -1, -1}};
+    case ShadingType::kObjectLightShadowTransparent:
+    case ShadingType::kObjectLightShadowFacingRatioTransparent:
+                                                            return {{2, -1, 1, -1, -1}};
+    case ShadingType::kObjectReflect:                       return {{-1, 0, -1, -1, -1}};
+    case ShadingType::kObjectReflectTransparent:            return {{-1, -1, 1, -1, -1}};
+    case ShadingType::kObjectReflectAddTransparent:         return {{-1, -1, 1, 4, -1}};
+    case ShadingType::kObjectReflectLightShadow:
+    case ShadingType::kObjectReflectLightShadowDoubleSided: return {{0, 1, -1, -1, -1}};
+    case ShadingType::kObjectReflectLightShadowTransparent: return {{2, -1, 1, -1, -1}};
+    case ShadingType::kObjectReflectLightShadowColorized:   return {{0, -1, -1, -1, 6}};
+    case ShadingType::kObjectReflectLightShadowAdd:         return {{0, -1, -1, 3, -1}};
+    case ShadingType::kObjectReflectLightShadowAddColorized:
+                                                            return {{0, -1, -1, 3, 9}};
+    // clang-format on
+    default:
+      return std::nullopt;
+  }
+}
 }  // namespace
+
+auto RendererVK::LightShadowSet_(LightShadowType type) -> VkDescriptorSet {
+  switch (type) {
+    case LightShadowType::kTerrain:
+      return RenderTargetSet_(light_shadow_render_target());
+    case LightShadowType::kObject:
+      return RenderTargetSet_(light_render_target());
+    default:
+      return VK_NULL_HANDLE;
+  }
+}
 
 void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
   auto shading = static_cast<ShadingType>(buffer->GetInt());
@@ -2179,6 +2296,27 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
           break;
       }
       break;
+    }
+  }
+  if (auto args = GetObjectArgs(shading)) {
+    m.program = Program::kObject;
+    if (args->light_shadow_int >= 0) {
+      m.light_shadow_set = LightShadowSet_(
+          static_cast<LightShadowType>(ints[args->light_shadow_int]));
+    }
+    m.world_space =
+        args->world_space_int >= 0 && ints[args->world_space_int] != 0;
+    if (args->add_premult_int >= 0) {
+      m.add_premultiplied = ints[args->add_premult_int] ? 1.0f : 0.0f;
+    }
+    if (args->add_float >= 0) {
+      std::copy_n(floats + args->add_float, 3, m.add);
+    }
+    if (args->colorize_float >= 0) {
+      for (int i = 0; i < 3; i++) {
+        std::copy_n(floats + args->colorize_float + 3 * i, 3, m.colorize[i]);
+      }
+      m.colorize_set = TextureSet_(textures[1]);
     }
   }
   bool cull_changed = m.double_sided != material_.double_sided;
@@ -2458,9 +2596,9 @@ void RendererVK::BlitBuffer(RenderTarget* src_in, RenderTarget* dst_in,
     copy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     copy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     copy.extent = {src_depth->width, src_depth->height, 1};
-    vkCmdCopyImage(cmd_, src_depth->image,
-                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_depth->image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    vkCmdCopyImage(cmd_, src_depth->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_depth->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                   &copy);
   }
 
   // Leave offscreen color readable (see EndRendering_).
@@ -2516,7 +2654,54 @@ void RendererVK::PushGroupMarker(const char* label) {}
 void RendererVK::PopGroupMarker() {}
 void RendererVK::DrawDebug() {}
 void RendererVK::CheckForErrors() {}
-void RendererVK::UpdateVignetteTex_(bool force) {}
+void RendererVK::UpdateVignetteTex_(bool force) {
+  auto* view = static_cast<RenderViewDataVK*>(view_data());
+  assert(view == dynamic_cast<RenderViewDataVK*>(view_data()));
+  if (!force && view->vignette_set != VK_NULL_HANDLE
+      && view->vignette_outer == vignette_outer()
+      && view->vignette_inner == vignette_inner()) {
+    return;
+  }
+  view->vignette_outer = vignette_outer();
+  view->vignette_inner = vignette_inner();
+
+  // Same falloff as RendererGL::UpdateVignetteTex_.
+  constexpr int kSize = 64;
+  auto channel = [](float v) {
+    return std::clamp(255.0f * (1.0f - v), 0.0f, 255.0f);
+  };
+  float outer[3], inner[3];
+  for (int i = 0; i < 3; i++) {
+    outer[i] = channel(view->vignette_outer.v[i]);
+    inner[i] = channel(view->vignette_inner.v[i]);
+  }
+  std::vector<uint8_t> pixels(kSize * kSize * 4);
+  uint8_t* b = pixels.data();
+  constexpr float kMaxC = 0.5f * 0.5f * 0.5f * 0.5f;
+  for (int y = 0; y < kSize; y++) {
+    float d3 = static_cast<float>(y) / (kSize - 1);
+    float d4 = 1.0f - d3;
+    for (int x = 0; x < kSize; x++) {
+      float d1 = static_cast<float>(x) / (kSize - 1);
+      float d2 = 1.0f - d1;
+      float c = 1.0f - (d1 * d2 * d3 * d4) / kMaxC;
+      c = std::clamp(0.5f * (c * c) + 0.5f * c, 0.0f, 1.0f);
+      for (int i = 0; i < 3; i++) {
+        b[i] = static_cast<uint8_t>(c * outer[i] + (1.0f - c) * inner[i]);
+      }
+      b[3] = 255;
+      b += 4;
+    }
+  }
+
+  // Frames in flight may still read the old one.
+  FreeTextureSetDeferred(view->vignette_set);
+  DestroyImageDeferred(&view->vignette);
+  view->vignette = CreateRGBA8Image(kSize, kSize, pixels.data());
+  view->vignette_set = AllocateTextureSet(
+      view->vignette.view, GetSampler(TextureWrapping::kClamp,
+                                      TextureWrapping::kClamp, false, true));
+}
 void RendererVK::GenerateCameraBufferBlurPasses() {}
 auto RendererVK::IsMSAAEnabled() const -> bool { return false; }
 void RendererVK::UpdateMSAAEnabled_() {}
@@ -2542,7 +2727,7 @@ auto RendererVK::GetAutoTextureQuality() -> TextureQuality {
 // Object creation.
 
 auto RendererVK::NewRenderViewData() -> Object::Ref<RenderViewRendererData> {
-  return Object::New<RenderViewRendererData, RenderViewDataVK>();
+  return Object::New<RenderViewRendererData, RenderViewDataVK>(this);
 }
 
 void RendererVK::LoadCurrentViewData() {}
@@ -2628,20 +2813,16 @@ void RendererVK::UpdateMeshes(
 
     switch (mesh_data->type()) {
       case MeshDataType::kIndexedSimpleSplit:
-        m->SetVertexData(
-            0, static_cast<MeshBuffer<VertexSimpleSplitStatic>*>(
-                   (buffer++)->get()));
-        m->SetVertexData(
-            1, static_cast<MeshBuffer<VertexSimpleSplitDynamic>*>(
-                   (buffer++)->get()));
+        m->SetVertexData(0, static_cast<MeshBuffer<VertexSimpleSplitStatic>*>(
+                                (buffer++)->get()));
+        m->SetVertexData(1, static_cast<MeshBuffer<VertexSimpleSplitDynamic>*>(
+                                (buffer++)->get()));
         break;
       case MeshDataType::kIndexedObjectSplit:
-        m->SetVertexData(
-            0, static_cast<MeshBuffer<VertexObjectSplitStatic>*>(
-                   (buffer++)->get()));
-        m->SetVertexData(
-            1, static_cast<MeshBuffer<VertexObjectSplitDynamic>*>(
-                   (buffer++)->get()));
+        m->SetVertexData(0, static_cast<MeshBuffer<VertexObjectSplitStatic>*>(
+                                (buffer++)->get()));
+        m->SetVertexData(1, static_cast<MeshBuffer<VertexObjectSplitDynamic>*>(
+                                (buffer++)->get()));
         break;
       case MeshDataType::kIndexedSimpleFull:
         m->SetVertexData(

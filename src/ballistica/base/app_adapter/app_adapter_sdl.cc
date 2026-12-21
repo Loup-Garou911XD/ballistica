@@ -1510,8 +1510,7 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
         SDL_Window* window = sdl_window_;
         provider.create_surface = [window](VkInstance instance) {
           VkSurfaceKHR surface{};
-          if (!SDL_Vulkan_CreateSurface(window, instance, nullptr,
-                                        &surface)) {
+          if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
             g_core->logging->Log(
                 LogName::kBaGraphics, LogLevel::kError,
                 std::string("SDL_Vulkan_CreateSurface failed: ")
