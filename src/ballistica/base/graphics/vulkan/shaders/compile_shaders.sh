@@ -22,19 +22,29 @@ trap 'rm -rf "$TMP"' EXIT
   echo "#include <cstdint>"
   echo ""
   echo "namespace ballistica::base {"
-  for src in *.vert *.frag; do
-    name=$(echo "$src" | tr '.' '_')
-    # simple.vert -> kVkShaderSimpleVert
-    cname=kVkShader$(echo "$src" | sed -E 's/(^|[._])([a-z])/\U\2/g')
-    glslc -O --target-env=vulkan1.1 -mfmt=num -o "$TMP/$name.inc" "$src"
+  # emit <source> <C name> <glslc flags...>
+  emit() {
+    src=$1
+    cname=$2
+    shift 2
+    glslc -O "$@" -mfmt=num -o "$TMP/$cname.inc" "$src"
     echo ""
     echo "inline constexpr uint32_t ${cname}[] = {"
     # Comma-separated, six words a line, for cpplint.
-    tr -s ', \n' '\n\n\n' < "$TMP/$name.inc" | grep -v '^$' \
+    tr -s ', \n' '\n\n\n' < "$TMP/$cname.inc" | grep -v '^$' \
       | awk '{printf "%s%s,", (NR % 6 == 1 ? "  " : " "), $0}
              NR % 6 == 0 {print ""} END {if (NR % 6) print ""}'
     echo "};"
+  }
+  for src in *.vert *.frag; do
+    # simple.vert -> kVkShaderSimpleVert
+    cname=kVkShader$(echo "$src" | sed -E 's/(^|[._])([a-z])/\U\2/g')
+    emit "$src" "$cname" --target-env=vulkan1.1
   done
+  # The object program with ray queries, for ray tracing (Vulkan 1.3
+  # devices; ray queries need SPIR-V 1.4).
+  emit object.vert kVkShaderObjectRtVert --target-env=vulkan1.2 -DRAY_QUERY
+  emit object.frag kVkShaderObjectRtFrag --target-env=vulkan1.2 -DRAY_QUERY
   echo ""
   echo "}  // namespace ballistica::base"
   echo ""

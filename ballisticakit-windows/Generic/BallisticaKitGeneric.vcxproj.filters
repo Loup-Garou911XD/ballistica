@@ -712,6 +712,9 @@
     <ClInclude Include="..\..\src\ballistica\base\graphics\texture\ktx2.h">
       <Filter>ballistica\base\graphics\texture</Filter>
     </ClInclude>
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_tracing_vk.cc">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.cc">
       <Filter>ballistica\base\graphics\vulkan</Filter>
     </ClCompile>

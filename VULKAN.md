@@ -34,6 +34,10 @@ Tested here: the extension path on both GPUs and on lavapipe
 (software). Not built or run here: Windows, macOS, Android; see
 "Platforms" below for what each still needs.
 
+Milestone 5 (ray tracing) is done: optional ray-traced shadows and
+ambient occlusion with `VK_KHR_ray_query`, each behind its own
+environment variable. See "Ray tracing" below.
+
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
 errors:
@@ -62,6 +66,8 @@ Run-time environment variables:
 | `BA_RENDERER=vulkan` | Use the Vulkan renderer (otherwise GL). |
 | `BA_VULKAN_VALIDATION=0/1` | Validation layer; defaults on in debug builds when installed. |
 | `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice. |
+| `BA_VULKAN_RT_SHADOWS=1` | Ray-traced shadows (needs ray query support; RTX and similar). |
+| `BA_VULKAN_RT_AO=1` | Ray-traced ambient occlusion. Works alone or with the shadows. |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
 | `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
@@ -492,6 +498,67 @@ suboptimal recreates the swapchain, which would then happen every
 frame. Which extent to use depends on how the device reports it, so
 this wants a device to test on.
 
+## Ray tracing
+
+Two optional effects for object draws in the beauty pass (the world;
+not the background, overlays or UI), traced from the object fragment
+shader with ray queries:
+
+- Shadows (`BA_VULKAN_RT_SHADOWS=1`): one ray toward the light. The
+  direction is the light/shadow pass's own light (pitched 80 degrees,
+  nearly overhead, or the view's light pitch and heading), so the new
+  shadows fall the same way as the engine's soft blob shadows rather
+  than fighting them. Full shadow multiplies by 0.6.
+- Ambient occlusion (`BA_VULKAN_RT_AO=1`): six cosine-weighted rays
+  within one world unit (a character is a bit over one), nearer hits
+  occluding more, at most 70% darker. The ray pattern is fixed per
+  pixel (interleaved gradient noise) so its slight grain doesn't
+  crawl; there's no temporal accumulation or denoiser.
+
+How it works:
+
+- Needs a Vulkan 1.3 device with `VK_KHR_acceleration_structure`,
+  `VK_KHR_ray_query` and buffer device addresses. Otherwise it logs a
+  warning and stays off (Intel Iris Xe here has no ray tracing).
+- Each mesh drawn opaque in the beauty pass gets a bottom-level
+  acceleration structure, built the first time it's drawn and again
+  when its data changes; meshes that change more than 8 times get left
+  out rather than rebuilt every frame. Models never change.
+- Every such draw adds an instance (the mesh's structure and its
+  model-to-world matrix) to the frame's top-level structure, one per
+  frame slot, which grows when a frame overflows it.
+- Both builds go into the upload command buffer, which runs ahead of
+  the frame's commands in the same submit, so shading sees this
+  frame's positions: no frame of lag. A barrier makes the result
+  visible to fragment shaders.
+- The object shaders get a second build with `-DRAY_QUERY` (SPIR-V
+  1.5, since ray queries need 1.4); the normal builds don't change.
+  The two effects are specialization constants 3 and 4, so pipelines
+  without them trace nothing. The ray-query fragment shader takes a
+  face normal from screen-space derivatives of the world position,
+  since some object layouts have no normals, and offsets ray origins
+  along it (more with distance) to avoid self-hits.
+- The scene's top-level structure is descriptor set 6, bound once per
+  frame.
+
+Cost on the RTX 3050 Laptop, release build, same window as the other
+numbers (fps, GPU time per frame):
+
+| | Menu | Replay |
+| --- | --- | --- |
+| Off | 4,439 (131us) | 4,459 (122us) |
+| Shadows | 3,831 (203us) | 3,605 (167us) |
+| Ambient occlusion | 1,703 (537us) | 2,285 (308us) |
+| Both | 1,496 (619us) | 2,190 (324us) |
+
+Verified: validation and synchronization validation clean with both
+on, in the menu and gameplay; shadows land under walkways and bridges
+and characters cast them; occlusion darkens wall corners and crevices.
+
+Possible later work: a denoiser (or temporal accumulation) so the
+occlusion could use fewer rays, settings in the graphics menu instead
+of environment variables, and compacting bottom-level structures.
+
 ## Known issues not specific to Vulkan
 
 Seen on GL too while testing, so not treated as renderer bugs:
@@ -520,5 +587,4 @@ Seen on GL too while testing, so not treated as renderer bugs:
    level with it on Intel.
 4. Platforms: done here (see "Platforms"). Left: building and running
    on Windows and macOS, an Android app adapter and pre-rotation.
-5. Optional ray tracing (`VK_KHR_ray_query` and acceleration
-   structures) once parity is reached.
+5. Optional ray tracing: done (see "Ray tracing").

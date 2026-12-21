@@ -1,0 +1,475 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Optional ray tracing for the Vulkan renderer: shadows and ambient
+// occlusion for object draws, traced with VK_KHR_ray_query from the
+// object fragment shader (see RendererVK's ray tracing notes and
+// VULKAN.md). Needs a Vulkan 1.3 device with acceleration structures
+// and ray queries; core 1.2 and 1.3 entry points get called directly.
+
+#if BA_ENABLE_VULKAN
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ballistica/base/graphics/graphics_server.h"
+#include "ballistica/base/graphics/vulkan/renderer_vk.h"
+#include "ballistica/core/core.h"
+#include "ballistica/core/logging/logging.h"
+#include "ballistica/core/platform/platform.h"
+#include "external/vulkan_memory_allocator/vk_mem_alloc.h"
+
+namespace ballistica::base {
+
+namespace {
+
+// Extension entry points, loaded with the ray tracing resources.
+struct RayEntryPoints {
+  PFN_vkCreateAccelerationStructureKHR create{};
+  PFN_vkDestroyAccelerationStructureKHR destroy{};
+  PFN_vkGetAccelerationStructureBuildSizesKHR build_sizes{};
+  PFN_vkCmdBuildAccelerationStructuresKHR cmd_build{};
+  PFN_vkGetAccelerationStructureDeviceAddressKHR address{};
+};
+RayEntryPoints g_rt;
+
+const char* const kRayExtensions[] = {
+    VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+    VK_KHR_RAY_QUERY_EXTENSION_NAME,
+    VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+
+/// Meshes whose data changes more often than this get left out of the
+/// scene rather than rebuilt every frame.
+constexpr int kMaxRayRebuilds = 8;
+
+auto EnvOn(const char* name) -> bool {
+  auto env = g_core->platform->GetEnv(name);
+  return env && *env != "0";
+}
+
+auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
+  return (value + alignment - 1) / alignment * alignment;
+}
+
+void MemoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage,
+                   VkAccessFlags2 dst_access) {
+  VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  barrier.srcStageMask =
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+  barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  barrier.dstStageMask = dst_stage;
+  barrier.dstAccessMask = dst_access;
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.memoryBarrierCount = 1;
+  dep.pMemoryBarriers = &barrier;
+  vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+}  // namespace
+
+auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
+  uint32_t features = (EnvOn("BA_VULKAN_RT_SHADOWS") ? kObjectRayShadows : 0)
+                      | (EnvOn("BA_VULKAN_RT_AO") ? kObjectRayAO : 0);
+  if (features == 0) {
+    return false;
+  }
+  auto fail = [](const char* why) {
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
+                         std::string("Vulkan ray tracing off: ") + why);
+    return false;
+  };
+  if (!core13_) {
+    return fail("needs a Vulkan 1.3 device.");
+  }
+  if (device_props_.limits.maxBoundDescriptorSets < kRaySet + 1) {
+    return fail("too few descriptor sets.");
+  }
+  uint32_t count{};
+  vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &count,
+                                       nullptr);
+  std::vector<VkExtensionProperties> exts(count);
+  vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &count,
+                                       exts.data());
+  for (const char* name : kRayExtensions) {
+    bool found = std::any_of(exts.begin(), exts.end(), [name](auto& e) {
+      return strcmp(e.extensionName, name) == 0;
+    });
+    if (!found) {
+      return fail("the device has no ray queries.");
+    }
+  }
+  VkPhysicalDeviceRayQueryFeaturesKHR rq{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+  VkPhysicalDeviceAccelerationStructureFeaturesKHR as{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+  VkPhysicalDeviceVulkan12Features f12{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  as.pNext = &rq;
+  f12.pNext = &as;
+  VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+  f2.pNext = &f12;
+  vkGetPhysicalDeviceFeatures2(physical_device_, &f2);
+  if (!rq.rayQuery || !as.accelerationStructure || !f12.bufferDeviceAddress) {
+    return fail("the device has no ray queries.");
+  }
+
+  VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+  VkPhysicalDeviceProperties2 p2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  p2.pNext = &as_props;
+  vkGetPhysicalDeviceProperties2(physical_device_, &p2);
+  ray_scratch_alignment_ = std::max<VkDeviceSize>(
+      1, as_props.minAccelerationStructureScratchOffsetAlignment);
+
+  extensions->insert(extensions->end(), std::begin(kRayExtensions),
+                     std::end(kRayExtensions));
+  ray_features_ = features;
+  g_core->logging->Log(
+      LogName::kBaGraphics, LogLevel::kInfo,
+      std::string("Vulkan ray tracing on:")
+          + (features & kObjectRayShadows ? " shadows" : "")
+          + (features & kObjectRayAO ? " ambient-occlusion" : "") + ".");
+  return true;
+}
+
+auto RendererVK::CreateDeviceBuffer_(VkDeviceSize size,
+                                     VkBufferUsageFlags usage) -> BufferVK {
+  BufferVK out;
+  VkBufferCreateInfo binfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  binfo.size = std::max<VkDeviceSize>(size, 4);
+  binfo.usage = usage;
+  VmaAllocationCreateInfo ainfo{};
+  ainfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+  BA_VK_CHECK(vmaCreateBuffer(allocator_, &binfo, &ainfo, &out.buffer,
+                              &out.allocation, nullptr));
+  out.size = binfo.size;
+  return out;
+}
+
+auto RendererVK::BufferAddress_(const BufferVK& buffer) const
+    -> VkDeviceAddress {
+  VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+  info.buffer = buffer.buffer;
+  return vkGetBufferDeviceAddress(device_, &info);
+}
+
+void RendererVK::ComputeSunDirection_(float* out) const {
+  // The light/shadow pass's light, so ray-traced shadows fall the way
+  // the engine's own do (see RenderPass::Render): its view is a pitch
+  // about x then a heading about y, and the light is down its +z.
+  float pitch = 80.0f;
+  float heading = 0.0f;
+  if (!shadow_ortho()) {
+    pitch = light_pitch();
+    heading = light_heading();
+  }
+  float p = pitch * kPi / 180.0f;
+  float h = heading * kPi / 180.0f;
+  out[0] = -cosf(p) * sinf(h);
+  out[1] = sinf(p);
+  out[2] = cosf(p) * cosf(h);
+  out[3] = 0.0f;
+}
+
+void RendererVK::CreateRayResources_() {
+  auto load = [this](auto* fn, const char* name) {
+    auto p = vkGetDeviceProcAddr(device_, name);
+    if (p == nullptr) {
+      FatalError(std::string("Vulkan entry point missing: ") + name);
+    }
+    *fn = reinterpret_cast<std::remove_pointer_t<decltype(fn)>>(p);
+  };
+  load(&g_rt.create, "vkCreateAccelerationStructureKHR");
+  load(&g_rt.destroy, "vkDestroyAccelerationStructureKHR");
+  load(&g_rt.build_sizes, "vkGetAccelerationStructureBuildSizesKHR");
+  load(&g_rt.cmd_build, "vkCmdBuildAccelerationStructuresKHR");
+  load(&g_rt.address, "vkGetAccelerationStructureDeviceAddressKHR");
+
+  VkDescriptorSetLayoutBinding binding{};
+  binding.binding = 0;
+  binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+  binding.descriptorCount = 1;
+  binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  VkDescriptorSetLayoutCreateInfo linfo{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  linfo.bindingCount = 1;
+  linfo.pBindings = &binding;
+  BA_VK_CHECK(
+      vkCreateDescriptorSetLayout(device_, &linfo, nullptr, &ray_set_layout_));
+  VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                             kFramesInFlight};
+  VkDescriptorPoolCreateInfo poolinfo{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  poolinfo.maxSets = kFramesInFlight;
+  poolinfo.poolSizeCount = 1;
+  poolinfo.pPoolSizes = &psize;
+  BA_VK_CHECK(vkCreateDescriptorPool(device_, &poolinfo, nullptr, &ray_pool_));
+  for (auto& rf : ray_frames_) {
+    VkDescriptorSetAllocateInfo ainfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ainfo.descriptorPool = ray_pool_;
+    ainfo.descriptorSetCount = 1;
+    ainfo.pSetLayouts = &ray_set_layout_;
+    BA_VK_CHECK(vkAllocateDescriptorSets(device_, &ainfo, &rf.set));
+  }
+  // A typical game frame has a few hundred opaque object draws.
+  ray_instances_wanted_ = 512;
+}
+
+void RendererVK::DestroyRayResources_() {
+  for (auto& rf : ray_frames_) {
+    if (rf.tlas != VK_NULL_HANDLE) {
+      g_rt.destroy(device_, rf.tlas, nullptr);
+    }
+    DestroyBufferNow(&rf.tlas_buffer);
+    DestroyBufferNow(&rf.instances);
+    DestroyBufferNow(&rf.scratch);
+    rf = RayFrameVK{};
+  }
+  vkDestroyDescriptorPool(device_, ray_pool_, nullptr);
+  vkDestroyDescriptorSetLayout(device_, ray_set_layout_, nullptr);
+}
+
+void RendererVK::DestroyAccelerationStructure_(
+    VkAccelerationStructureKHR handle) {
+  g_rt.destroy(device_, handle, nullptr);
+}
+
+void RendererVK::BeginRayFrame_(VkCommandBuffer cmd) {
+  RayFrameVK& rf = ray_frames_[frame_slot_];
+  if (rf.capacity < ray_instances_wanted_) {
+    // This slot's last frame is done, so nothing uses these any more.
+    if (rf.tlas != VK_NULL_HANDLE) {
+      g_rt.destroy(device_, rf.tlas, nullptr);
+    }
+    DestroyBufferNow(&rf.tlas_buffer);
+    DestroyBufferNow(&rf.instances);
+    rf.capacity = ray_instances_wanted_ + ray_instances_wanted_ / 2;
+    rf.instances =
+        CreateBuffer(rf.capacity * sizeof(VkAccelerationStructureInstanceKHR),
+                     kRayInputUsage, nullptr);
+
+    VkAccelerationStructureGeometryKHR geometry{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    geometry.geometry.instances.sType =
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    VkAccelerationStructureBuildGeometryInfoKHR info{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    info.geometryCount = 1;
+    info.pGeometries = &geometry;
+    VkAccelerationStructureBuildSizesInfoKHR sizes{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    g_rt.build_sizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                     &info, &rf.capacity, &sizes);
+    rf.tlas_buffer = CreateDeviceBuffer_(
+        sizes.accelerationStructureSize,
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+            | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    VkAccelerationStructureCreateInfoKHR cinfo{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    cinfo.buffer = rf.tlas_buffer.buffer;
+    cinfo.size = sizes.accelerationStructureSize;
+    cinfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    BA_VK_CHECK(g_rt.create(device_, &cinfo, nullptr, &rf.tlas));
+
+    VkWriteDescriptorSetAccelerationStructureKHR as_write{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    as_write.accelerationStructureCount = 1;
+    as_write.pAccelerationStructures = &rf.tlas;
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.pNext = &as_write;
+    write.dstSet = rf.set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+  }
+  rf.count = 0;
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipeline_layout_, kRaySet, 1, &rf.set, 0, nullptr);
+}
+
+void RendererVK::DestroyRayMesh_(RayMeshVK* mesh) {
+  if (mesh->blas != VK_NULL_HANDLE) {
+    // The buffer goes after the structure in the same deferred batch.
+    DeferredDelete d{frame_number_};
+    d.acceleration_structure = mesh->blas;
+    deferred_deletes_.push_back(d);
+    mesh->blas = VK_NULL_HANDLE;
+  }
+  DestroyBufferDeferred(&mesh->buffer);
+  mesh->address = 0;
+}
+
+void RendererVK::AddRayInstance_(RayMeshVK* mesh,
+                                 const RayGeometryVK& geometry) {
+  if (mesh->left_out || geometry.positions == nullptr
+      || geometry.indices == nullptr || geometry.stride == 0
+      || geometry.index_count < 3 || geometry.vertex_count == 0) {
+    return;
+  }
+  if (mesh->blas == VK_NULL_HANDLE || mesh->version != geometry.version) {
+    if (mesh->blas != VK_NULL_HANDLE) {
+      DestroyRayMesh_(mesh);
+      if (++mesh->rebuilds > kMaxRayRebuilds) {
+        mesh->left_out = true;
+        return;
+      }
+    }
+    RayBuildVK build;
+    VkAccelerationStructureGeometryKHR& g = build.geometry;
+    g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    auto& tri = g.geometry.triangles;
+    tri.sType =
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    tri.vertexData.deviceAddress = BufferAddress_(*geometry.positions);
+    tri.vertexStride = geometry.stride;
+    tri.maxVertex = geometry.vertex_count - 1;
+    tri.indexType = geometry.index_type;
+    tri.indexData.deviceAddress = BufferAddress_(*geometry.indices);
+    build.primitive_count = geometry.index_count / 3;
+
+    VkAccelerationStructureBuildGeometryInfoKHR info{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    info.geometryCount = 1;
+    info.pGeometries = &g;
+    VkAccelerationStructureBuildSizesInfoKHR sizes{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    g_rt.build_sizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                     &info, &build.primitive_count, &sizes);
+    build.scratch_size = sizes.buildScratchSize;
+    mesh->buffer = CreateDeviceBuffer_(
+        sizes.accelerationStructureSize,
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+            | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    VkAccelerationStructureCreateInfoKHR cinfo{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    cinfo.buffer = mesh->buffer.buffer;
+    cinfo.size = sizes.accelerationStructureSize;
+    cinfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    BA_VK_CHECK(g_rt.create(device_, &cinfo, nullptr, &mesh->blas));
+    VkAccelerationStructureDeviceAddressInfoKHR ainfo{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+    ainfo.accelerationStructure = mesh->blas;
+    mesh->address = g_rt.address(device_, &ainfo);
+    mesh->version = geometry.version;
+    build.blas = mesh->blas;
+    ray_builds_.push_back(build);
+  }
+
+  RayFrameVK& rf = ray_frames_[frame_slot_];
+  if (rf.count < rf.capacity) {
+    VkAccelerationStructureInstanceKHR instance{};
+    // GL's column-major 4x4 to Vulkan's row-major 3x4.
+    for (int row = 0; row < 3; row++) {
+      for (int col = 0; col < 4; col++) {
+        instance.transform.matrix[row][col] = ray_model_world_[col * 4 + row];
+      }
+    }
+    instance.mask = 0xFF;
+    instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    instance.accelerationStructureReference = mesh->address;
+    memcpy(static_cast<VkAccelerationStructureInstanceKHR*>(rf.instances.mapped)
+               + rf.count,
+           &instance, sizeof(instance));
+  }
+  // Past capacity, count on: the next frame in this slot grows to fit.
+  rf.count++;
+}
+
+void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
+  RayFrameVK& rf = ray_frames_[frame_slot_];
+  ray_instances_wanted_ = std::max(ray_instances_wanted_, rf.count);
+  uint32_t count = std::min(rf.count, rf.capacity);
+
+  // Each build gets its own scratch region, so they can run together.
+  std::vector<VkDeviceSize> offsets(ray_builds_.size());
+  VkDeviceSize total{};
+  for (size_t i = 0; i < ray_builds_.size(); i++) {
+    offsets[i] = total;
+    total =
+        AlignUp(total + ray_builds_[i].scratch_size, ray_scratch_alignment_);
+  }
+  VkAccelerationStructureGeometryKHR tlas_geometry{
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+  tlas_geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+  tlas_geometry.geometry.instances.sType =
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+  tlas_geometry.geometry.instances.data.deviceAddress =
+      BufferAddress_(rf.instances);
+  VkAccelerationStructureBuildGeometryInfoKHR tlas_info{
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+  tlas_info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+  tlas_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+  tlas_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+  tlas_info.dstAccelerationStructure = rf.tlas;
+  tlas_info.geometryCount = 1;
+  tlas_info.pGeometries = &tlas_geometry;
+  VkAccelerationStructureBuildSizesInfoKHR sizes{
+      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+  g_rt.build_sizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                   &tlas_info, &count, &sizes);
+  VkDeviceSize tlas_offset = total;
+  total += sizes.buildScratchSize + ray_scratch_alignment_;
+  if (rf.scratch.size < total) {
+    DestroyBufferDeferred(&rf.scratch);
+    rf.scratch = CreateDeviceBuffer_(
+        total + total / 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                               | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+  }
+  VkDeviceAddress scratch =
+      AlignUp(BufferAddress_(rf.scratch), ray_scratch_alignment_);
+
+  if (!ray_builds_.empty()) {
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos(
+        ray_builds_.size());
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(
+        ray_builds_.size());
+    std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> range_ptrs(
+        ray_builds_.size());
+    for (size_t i = 0; i < ray_builds_.size(); i++) {
+      auto& info = infos[i];
+      info.sType =
+          VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+      info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+      info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+      info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+      info.dstAccelerationStructure = ray_builds_[i].blas;
+      info.geometryCount = 1;
+      info.pGeometries = &ray_builds_[i].geometry;
+      info.scratchData.deviceAddress = scratch + offsets[i];
+      ranges[i] = {ray_builds_[i].primitive_count, 0, 0, 0};
+      range_ptrs[i] = &ranges[i];
+    }
+    g_rt.cmd_build(cmd, static_cast<uint32_t>(infos.size()), infos.data(),
+                   range_ptrs.data());
+    // The top level reads what the bottom levels wrote.
+    MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+    ray_builds_.clear();
+  }
+
+  vmaFlushAllocation(allocator_, rf.instances.allocation, 0,
+                     count * sizeof(VkAccelerationStructureInstanceKHR));
+  tlas_info.scratchData.deviceAddress = scratch + tlas_offset;
+  VkAccelerationStructureBuildRangeInfoKHR range{count, 0, 0, 0};
+  const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = &range;
+  g_rt.cmd_build(cmd, 1, &tlas_info, &range_ptr);
+  // The frame's fragment shaders trace against it.
+  MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+}
+
+}  // namespace ballistica::base
+
+#endif  // BA_ENABLE_VULKAN

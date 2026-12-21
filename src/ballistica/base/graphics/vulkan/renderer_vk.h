@@ -26,6 +26,20 @@ typedef struct VmaAllocation_T* VmaAllocation;
 
 namespace ballistica::base {
 
+/// A VkResult's name, for errors.
+auto VkResultName(VkResult r) -> const char*;
+
+/// Fatal error naming the call and result unless it returns VK_SUCCESS.
+#define BA_VK_CHECK(EXPR)                                                   \
+  do {                                                                      \
+    VkResult ba_vk_result_ = (EXPR);                                        \
+    if (ba_vk_result_ != VK_SUCCESS) {                                      \
+      FatalError(std::string("Vulkan call failed: ") + #EXPR + " -> "       \
+                 + VkResultName(ba_vk_result_) + " ("                       \
+                 + std::to_string(static_cast<int>(ba_vk_result_)) + ")."); \
+    }                                                                       \
+  } while (0)
+
 /// Renderer backed by Vulkan 1.3.
 ///
 /// Work in progress. Uses dynamic rendering (no render-pass or
@@ -257,12 +271,17 @@ class RendererVK : public Renderer {
   };
   /// The descriptor set after the texture slots: per-frame uniforms.
   static constexpr uint32_t kFrameSet = kSlotCount;
+  /// After that, with ray tracing on: the scene's acceleration
+  /// structure.
+  static constexpr uint32_t kRaySet = kSlotCount + 1;
 
   /// Values that change per pass rather than per draw, in a uniform
   /// buffer (see shaders/object.vert).
   struct FrameUniforms {
     float light_shadow_projection[16];
     float cam_pos[4];
+    /// Toward the light (ray-traced shadows).
+    float sun_dir[4];
   };
 
   /// Program features, baked into pipelines as fragment-shader
@@ -275,7 +294,11 @@ class RendererVK : public Renderer {
   static constexpr uint32_t kPostProcessEyes = 2;
   static constexpr uint32_t kColorizeMasked = 1;
   static constexpr uint32_t kFxMaskUV2 = 1;
-  static constexpr int kFeatureBits = 3;
+  /// Ray-traced shadows and ambient occlusion, for object draws in the
+  /// beauty pass when turned on (see ray_tracing_vk.cc).
+  static constexpr uint32_t kObjectRayShadows = 8;
+  static constexpr uint32_t kObjectRayAO = 16;
+  static constexpr int kFeatureBits = 5;
 
   struct Material {
     Program program{Program::kSimple};
@@ -322,6 +345,7 @@ class RendererVK : public Renderer {
     VmaAllocation allocation{};
     VkDescriptorPool pool{};
     VkDescriptorSet set{};
+    VkAccelerationStructureKHR acceleration_structure{};
   };
 
   // Setup and teardown.
@@ -362,6 +386,80 @@ class RendererVK : public Renderer {
   void DrawMesh_(VertexLayout layout, const BufferVK* vb0, const BufferVK* vb1,
                  const BufferVK* ib, VkIndexType index_type,
                  uint32_t element_count, bool lines);
+
+  // Ray tracing (optional, VK_KHR_ray_query; ray_tracing_vk.cc).
+  // BA_VULKAN_RT_SHADOWS=1 and BA_VULKAN_RT_AO=1 turn the two effects
+  // on. Opaque object draws in the beauty pass go into a top-level
+  // acceleration structure built each frame ahead of the frame's own
+  // commands; each mesh gets a bottom-level one, built once and again
+  // when its data changes.
+
+  /// A mesh's bottom-level acceleration structure.
+  struct RayMeshVK {
+    VkAccelerationStructureKHR blas{};
+    BufferVK buffer;
+    VkDeviceAddress address{};
+    /// The mesh data version it was built from.
+    uint64_t version{};
+    /// Rebuilds so far; meshes that keep changing get left out.
+    int rebuilds{};
+    bool left_out{};
+  };
+  /// What a bottom-level build reads: float3 positions at the start of
+  /// each vertex, and indices.
+  struct RayGeometryVK {
+    const BufferVK* positions{};
+    VkDeviceSize stride{};
+    uint32_t vertex_count{};
+    const BufferVK* indices{};
+    VkIndexType index_type{};
+    uint32_t index_count{};
+    uint64_t version{};
+  };
+  /// Per frame slot: the scene's top-level structure and what feeds it.
+  struct RayFrameVK {
+    BufferVK instances;
+    uint32_t capacity{};
+    uint32_t count{};
+    BufferVK tlas_buffer;
+    VkAccelerationStructureKHR tlas{};
+    BufferVK scratch;
+    VkDescriptorSet set{};
+  };
+  struct RayBuildVK {
+    VkAccelerationStructureKHR blas{};
+    VkAccelerationStructureGeometryKHR geometry{};
+    uint32_t primitive_count{};
+    VkDeviceSize scratch_size{};
+  };
+  /// Whether the device can and the user asked; fills in extensions and
+  /// features to enable.
+  auto WantRayTracing_(std::vector<const char*>* extensions) -> bool;
+  void CreateRayResources_();
+  void DestroyRayResources_();
+  /// Frame start: grow this slot's top-level structure if last frame
+  /// overflowed it, and bind it.
+  void BeginRayFrame_(VkCommandBuffer cmd);
+  /// After DrawMesh_: whether that draw goes into the scene.
+  auto RayDrawPending_() const -> bool { return ray_draw_pending_; }
+  void AddRayInstance_(RayMeshVK* mesh, const RayGeometryVK& geometry);
+  void DestroyRayMesh_(RayMeshVK* mesh);
+  /// Frame end: build what's queued, into the upload commands.
+  void BuildRayStructures_(VkCommandBuffer cmd);
+  /// Buffer usage for mesh data: with ray tracing on, it can also feed
+  /// acceleration structure builds.
+  auto MeshUsage_(VkBufferUsageFlags usage) const -> VkBufferUsageFlags {
+    return ray_tracing_ ? usage | kRayInputUsage : usage;
+  }
+  /// What a buffer read by acceleration structure builds needs.
+  static constexpr VkBufferUsageFlags kRayInputUsage =
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+      | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+  auto CreateDeviceBuffer_(VkDeviceSize size, VkBufferUsageFlags usage)
+      -> BufferVK;
+  auto BufferAddress_(const BufferVK& buffer) const -> VkDeviceAddress;
+  void ComputeSunDirection_(float* out) const;
+  void DestroyAccelerationStructure_(VkAccelerationStructureKHR handle);
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
                     VkFormat depth_format, uint32_t features) -> VkPipeline;
@@ -554,6 +652,19 @@ class RendererVK : public Renderer {
   VkShaderModule post_process_frag_{};
   VkShaderModule shield_vert_{};
   VkShaderModule shield_frag_{};
+
+  bool ray_tracing_{};
+  /// kObjectRayShadows and/or kObjectRayAO.
+  uint32_t ray_features_{};
+  bool ray_draw_pending_{};
+  float ray_model_world_[16]{};
+  VkDescriptorSetLayout ray_set_layout_{};
+  VkDescriptorPool ray_pool_{};
+  RayFrameVK ray_frames_[kFramesInFlight]{};
+  std::vector<RayBuildVK> ray_builds_;
+  /// Instances last frame wanted; slots grow to this.
+  uint32_t ray_instances_wanted_{};
+  VkDeviceSize ray_scratch_alignment_{1};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;

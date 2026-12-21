@@ -23,6 +23,7 @@ layout(push_constant) uniform PushConstants {
 layout(set = 5, binding = 0) uniform FrameUniforms {
   mat4 light_shadow_projection;
   vec4 cam_pos;
+  vec4 sun_dir;
 } frame;
 
 layout(location = 0) in vec3 in_position;
@@ -34,6 +35,10 @@ layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec4 v_screen;
 layout(location = 2) out vec4 v_light_shadow_uv;
 layout(location = 3) out vec3 v_reflect;
+#ifdef RAY_QUERY
+// World position, where rays start.
+layout(location = 4) out vec3 v_world;
+#endif
 
 void main() {
   vec4 position = vec4(in_position, 1.0);
@@ -42,6 +47,9 @@ void main() {
   // Projective screen coords in [0, w], for the vignette lookup.
   v_screen = vec4(0.5 * (gl_Position.xy + gl_Position.w), gl_Position.zw);
   vec4 world = pc.model_world * position;
+#ifdef RAY_QUERY
+  v_world = world.xyz;
+#endif
   v_light_shadow_uv = frame.light_shadow_projection * world;
   v_reflect = reflect(world.xyz - frame.cam_pos.xyz,
                       normalize(mat3(pc.model_world) * in_normal));

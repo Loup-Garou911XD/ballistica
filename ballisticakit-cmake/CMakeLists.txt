@@ -638,6 +638,7 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_tracing_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/shaders_spv.h

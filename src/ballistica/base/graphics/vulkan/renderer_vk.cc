@@ -126,7 +126,7 @@ auto DeviceHasFeatures(VkPhysicalDevice device, uint32_t api_version,
 // ---------------------------------------------------------------------------
 // Helpers.
 
-static auto VkResultName(VkResult r) -> const char* {
+auto VkResultName(VkResult r) -> const char* {
   switch (r) {
     case VK_SUCCESS:
       return "VK_SUCCESS";
@@ -166,16 +166,6 @@ static auto VkResultName(VkResult r) -> const char* {
       return "VK_ERROR_(other)";
   }
 }
-
-#define BA_VK_CHECK(EXPR)                                                   \
-  do {                                                                      \
-    VkResult ba_vk_result_ = (EXPR);                                        \
-    if (ba_vk_result_ != VK_SUCCESS) {                                      \
-      FatalError(std::string("Vulkan call failed: ") + #EXPR + " -> "       \
-                 + VkResultName(ba_vk_result_) + " ("                       \
-                 + std::to_string(static_cast<int>(ba_vk_result_)) + ")."); \
-    }                                                                       \
-  } while (0)
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL
 DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -704,9 +694,10 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
     if (verts.empty()) {
       return;
     }
-    vertices_ =
-        renderer->CreateBuffer(verts.size() * sizeof(verts[0]),
-                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, verts.data());
+    vertex_count_ = static_cast<uint32_t>(verts.size());
+    vertices_ = renderer->CreateBuffer(
+        verts.size() * sizeof(verts[0]),
+        renderer->MeshUsage_(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT), verts.data());
     switch (mesh.GetIndexSize()) {
       case 1:
         // Vulkan wants an extension for 8 bit indices; widen them.
@@ -725,6 +716,7 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
   }
 
   ~MeshAssetDataVK() override {
+    renderer_->DestroyRayMesh_(&ray_);
     renderer_->DestroyBufferDeferred(&vertices_);
     renderer_->DestroyBufferDeferred(&indices_);
   }
@@ -733,6 +725,18 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
     if (count_ > 0) {
       renderer_->DrawMesh_(VertexLayout::kObjectFull, &vertices_, nullptr,
                            &indices_, index_type_, count_, false);
+      if (renderer_->RayDrawPending_()) {
+        RayGeometryVK geometry;
+        geometry.positions = &vertices_;
+        geometry.stride = sizeof(VertexObjectFull);
+        geometry.vertex_count = vertex_count_;
+        geometry.indices = &indices_;
+        geometry.index_type = index_type_;
+        geometry.index_count = count_;
+        // Model data never changes.
+        geometry.version = 1;
+        renderer_->AddRayInstance_(&ray_, geometry);
+      }
     }
   }
 
@@ -741,16 +745,19 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
   void SetIndices_(const std::vector<T>& indices) {
     count_ = static_cast<uint32_t>(indices.size());
     index_type_ = sizeof(T) == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-    indices_ = renderer_->CreateBuffer(indices.size() * sizeof(T),
-                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                       indices.data());
+    indices_ = renderer_->CreateBuffer(
+        indices.size() * sizeof(T),
+        renderer_->MeshUsage_(VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
+        indices.data());
   }
 
   RendererVK* renderer_{};
   BufferVK vertices_;
   BufferVK indices_;
   uint32_t count_{};
+  uint32_t vertex_count_{};
   VkIndexType index_type_{VK_INDEX_TYPE_UINT16};
+  RayMeshVK ray_;
 };
 
 class RendererVK::MeshDataVK : public MeshRendererData {
@@ -759,6 +766,7 @@ class RendererVK::MeshDataVK : public MeshRendererData {
       : renderer_(renderer), layout_(layout) {}
 
   ~MeshDataVK() override {
+    renderer_->DestroyRayMesh_(&ray_);
     renderer_->DestroyDynamicBuffer_(&vertex_buffers_[0]);
     renderer_->DestroyDynamicBuffer_(&vertex_buffers_[1]);
     renderer_->DestroyDynamicBuffer_(&index_buffer_);
@@ -771,6 +779,8 @@ class RendererVK::MeshDataVK : public MeshRendererData {
       return;
     }
     vertex_states_[slot] = data->state;
+    vertex_counts_[slot] = static_cast<uint32_t>(data->elements.size());
+    data_version_++;
     renderer_->UpdateDynamicBuffer_(
         &vertex_buffers_[slot], data->elements.data(),
         data->elements.size() * sizeof(T), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -783,6 +793,7 @@ class RendererVK::MeshDataVK : public MeshRendererData {
     }
     index_state_ = data->state;
     index_count_ = static_cast<uint32_t>(data->elements.size());
+    data_version_++;
     index_type_ = sizeof(T) == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
     renderer_->UpdateDynamicBuffer_(&index_buffer_, data->elements.data(),
                                     data->elements.size() * sizeof(T),
@@ -810,6 +821,18 @@ class RendererVK::MeshDataVK : public MeshRendererData {
     renderer_->DrawMesh_(layout_, vertex_buffers_[0].buffer(),
                          split ? vertex_buffers_[1].buffer() : nullptr,
                          index_buffer_.buffer(), index_type_, count, lines);
+    if (renderer_->RayDrawPending_()) {
+      int slot = split ? 1 : 0;
+      RayGeometryVK geometry;
+      geometry.positions = vertex_buffers_[slot].buffer();
+      geometry.stride = PositionStride_();
+      geometry.vertex_count = vertex_counts_[slot];
+      geometry.indices = index_buffer_.buffer();
+      geometry.index_type = index_type_;
+      geometry.index_count = count;
+      geometry.version = (data_version_ << 32) | count;
+      renderer_->AddRayInstance_(&ray_, geometry);
+    }
   }
 
  private:
@@ -822,6 +845,29 @@ class RendererVK::MeshDataVK : public MeshRendererData {
   uint32_t index_count_{};
   uint32_t draw_count_{};
   VkIndexType index_type_{VK_INDEX_TYPE_UINT16};
+  uint32_t vertex_counts_[2]{};
+  /// Bumped whenever vertex or index data changes.
+  uint64_t data_version_{};
+  RayMeshVK ray_;
+
+  /// Bytes between positions (float3 at the start of each vertex) in
+  /// the buffer that has them; 0 for layouts objects never use.
+  auto PositionStride_() const -> VkDeviceSize {
+    switch (layout_) {
+      case VertexLayout::kObjectFull:
+        return sizeof(VertexObjectFull);
+      case VertexLayout::kSimpleFull:
+        return sizeof(VertexSimpleFull);
+      case VertexLayout::kDualTextureFull:
+        return sizeof(VertexDualTextureFull);
+      case VertexLayout::kSimpleSplit:
+        return sizeof(VertexSimpleSplitDynamic);
+      case VertexLayout::kObjectSplit:
+        return sizeof(VertexObjectSplitDynamic);
+      default:
+        return 0;
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -852,6 +898,9 @@ RendererVK::~RendererVK() {
   ReleaseViewData();
   screen_mesh_.reset();
   RunDeferredDeletes_(true);
+  if (ray_tracing_) {
+    DestroyRayResources_();
+  }
   for (auto& i : pipelines_) {
     vkDestroyPipeline(device_, i.second, nullptr);
   }
@@ -1152,6 +1201,22 @@ void RendererVK::CreateDevice_() {
   if (portability_subset_) {
     extensions.push_back("VK_KHR_portability_subset");
   }
+  // Optional ray tracing: its features hang off the 1.3 chain.
+  VkPhysicalDeviceRayQueryFeaturesKHR rq{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+  VkPhysicalDeviceAccelerationStructureFeaturesKHR as{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+  VkPhysicalDeviceVulkan12Features f12{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  ray_tracing_ = WantRayTracing_(&extensions);
+  if (ray_tracing_) {
+    rq.rayQuery = VK_TRUE;
+    as.accelerationStructure = VK_TRUE;
+    f12.bufferDeviceAddress = VK_TRUE;
+    f13.pNext = &f12;
+    f12.pNext = &as;
+    as.pNext = &rq;
+  }
   device_api_version_ = VK_MAKE_API_VERSION(
       0, 1, std::min(VK_API_VERSION_MINOR(api), core13_ ? 3u : 2u), 0);
 
@@ -1223,6 +1288,9 @@ void RendererVK::CreateAllocator_() {
   info.device = device_;
   info.instance = instance_;
   info.vulkanApiVersion = device_api_version_;
+  if (ray_tracing_) {
+    info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+  }
   BA_VK_CHECK(vmaCreateAllocator(&info, &allocator_));
 }
 
@@ -1346,13 +1414,18 @@ void RendererVK::CreatePipelineObjects_() {
   range.size = sizeof(PushConstants);
   // One single-texture set per texture slot, so any texture's own set
   // can go in any slot, then the per-frame uniforms.
-  VkDescriptorSetLayout set_layouts[kSlotCount + 1];
+  // With ray tracing on, the scene's acceleration structure after those.
+  VkDescriptorSetLayout set_layouts[kRaySet + 1];
   std::fill(std::begin(set_layouts), std::end(set_layouts),
             texture_set_layout_);
   set_layouts[kFrameSet] = frame_set_layout_;
+  if (ray_tracing_) {
+    CreateRayResources_();
+    set_layouts[kRaySet] = ray_set_layout_;
+  }
   VkPipelineLayoutCreateInfo pinfo{
       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-  pinfo.setLayoutCount = kSlotCount + 1;
+  pinfo.setLayoutCount = ray_tracing_ ? kRaySet + 1 : kFrameSet + 1;
   pinfo.pSetLayouts = set_layouts;
   pinfo.pushConstantRangeCount = 1;
   pinfo.pPushConstantRanges = &range;
@@ -1369,8 +1442,18 @@ void RendererVK::CreatePipelineObjects_() {
   };
   simple_vert_ = make_module(kVkShaderSimpleVert, sizeof(kVkShaderSimpleVert));
   simple_frag_ = make_module(kVkShaderSimpleFrag, sizeof(kVkShaderSimpleFrag));
-  object_vert_ = make_module(kVkShaderObjectVert, sizeof(kVkShaderObjectVert));
-  object_frag_ = make_module(kVkShaderObjectFrag, sizeof(kVkShaderObjectFrag));
+  if (ray_tracing_) {
+    // Builds with ray queries (SPIR-V 1.4 and up), for 1.3 devices only.
+    object_vert_ =
+        make_module(kVkShaderObjectRtVert, sizeof(kVkShaderObjectRtVert));
+    object_frag_ =
+        make_module(kVkShaderObjectRtFrag, sizeof(kVkShaderObjectRtFrag));
+  } else {
+    object_vert_ =
+        make_module(kVkShaderObjectVert, sizeof(kVkShaderObjectVert));
+    object_frag_ =
+        make_module(kVkShaderObjectFrag, sizeof(kVkShaderObjectFrag));
+  }
   colorize_frag_ =
       make_module(kVkShaderColorizeFrag, sizeof(kVkShaderColorizeFrag));
   fx_vert_ = make_module(kVkShaderFxVert, sizeof(kVkShaderFxVert));
@@ -1484,6 +1567,9 @@ void RendererVK::RunDeferredDeletes_(bool all) {
 }
 
 void RendererVK::Destroy_(const DeferredDelete& d) {
+  if (d.acceleration_structure != VK_NULL_HANDLE) {
+    DestroyAccelerationStructure_(d.acceleration_structure);
+  }
   if (d.view != VK_NULL_HANDLE) {
     vkDestroyImageView(device_, d.view, nullptr);
   }
@@ -1525,6 +1611,7 @@ auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 void RendererVK::UpdateDynamicBuffer_(DynamicBufferVK* buffer, const void* data,
                                       VkDeviceSize size,
                                       VkBufferUsageFlags usage) {
+  usage = MeshUsage_(usage);
   if (size == 0) {
     buffer->current = -1;
     return;
@@ -2034,6 +2121,9 @@ void RendererVK::BeginFrameIfNeeded_() {
                               timestamp_pool_, first);
     frame.timed = true;
   }
+  if (ray_tracing_) {
+    BeginRayFrame_(frame.cmd);
+  }
   frame.frame_number = frame_number_;
   cmd_ = frame.cmd;
   bound_pipeline_key_ = kNoPipeline;
@@ -2063,6 +2153,12 @@ void RendererVK::EndFrame_() {
                               static_cast<uint32_t>(frame_slot_ * 2 + 1));
   }
   BA_VK_CHECK(vkEndCommandBuffer(cmd_));
+
+  if (ray_tracing_) {
+    // Acceleration structures for what this frame drew, built ahead of
+    // the frame's commands in the same submit.
+    BuildRayStructures_(UploadCommands());
+  }
 
   // Uploads go first, in the same submit.
   VkCommandBufferSubmitInfo cinfos[2]{
@@ -2619,6 +2715,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                            const BufferVK* vb1, const BufferVK* ib,
                            VkIndexType index_type, uint32_t element_count,
                            bool lines) {
+  ray_draw_pending_ = false;
   if (material_.skip || element_count == 0) {
     return;
   }
@@ -2630,6 +2727,19 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   VkFormat depth_format = depth ? depth->format : VK_FORMAT_UNDEFINED;
   Program program = material_.program;
   uint32_t features = material_.features;
+  if (ray_tracing_ && program == Program::kObject && pass_ != nullptr
+      && pass_->type() == RenderPass::Type::kBeautyPass) {
+    features |= ray_features_;
+    // Opaque triangles go into the scene too (see MeshDataVK::Draw).
+    if (!lines && material_.blend == BlendMode::kNone) {
+      ray_draw_pending_ = true;
+      memcpy(ray_model_world_,
+             material_.world_space
+                 ? kMatrix44fIdentity.m
+                 : g_base->graphics_server->GetModelWorldMatrix().m,
+             sizeof(ray_model_world_));
+    }
+  }
   uint64_t key = PipelineKey(static_cast<int>(program), layout,
                              static_cast<int>(material_.blend), lines,
                              color_format, depth_format, features);
@@ -3093,6 +3203,9 @@ void RendererVK::BindFrameUniforms_() {
   u.cam_pos[1] = p.y;
   u.cam_pos[2] = p.z;
   u.cam_pos[3] = 1.0f;
+  if (ray_tracing_) {
+    ComputeSunDirection_(u.sun_dir);
+  }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {
     return;
   }
