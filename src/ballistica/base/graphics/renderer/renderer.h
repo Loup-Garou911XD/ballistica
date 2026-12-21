@@ -187,6 +187,10 @@ class Renderer {
     /// Pixels held by offscreen render targets right now (a running
     /// total, not a per-frame count).
     int64_t target_pixels{};
+    /// GPU time, for renderers that can measure it, and the frames it
+    /// covers (they arrive a frame or two late).
+    int64_t gpu_ns{};
+    int64_t gpu_frames{};
   };
   auto stats() -> Stats* { return &stats_; }
 

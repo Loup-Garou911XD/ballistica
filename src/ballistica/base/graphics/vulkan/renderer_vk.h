@@ -100,6 +100,7 @@ class RendererVK : public Renderer {
     VkBuffer buffer{};
     VmaAllocation allocation{};
     void* mapped{};
+    VkDeviceSize size{};
   };
 
   /// A GPU image with its allocation and the layout we last left it in.
@@ -182,7 +183,7 @@ class RendererVK : public Renderer {
       float colorize[3][4];
       /// Per-program flags; see the shaders.
       float params[4];
-      /// Reflection color (zero for none), with tint and ambient color.
+      /// Reflection color, with tint and ambient color.
       float reflect[4];
     };
     struct Fx {
@@ -214,7 +215,7 @@ class RendererVK : public Renderer {
     struct PostProcess {
       /// Depth-of-field ranges as depth-buffer values.
       float dof[4];
-      /// Distortion, higher quality, eyes.
+      /// x: distortion (the vertex shader's); the rest unused.
       float params[4];
       /// The world's depth range: start, span.
       float eye_depth[4];
@@ -264,8 +265,6 @@ class RendererVK : public Renderer {
     float cam_pos[4];
   };
 
-  /// What the current shading type asks for, as far as our programs
-  /// can deliver it.
   /// Program features, baked into pipelines as fragment-shader
   /// specialization constants (bit i is constant i) so unused texture
   /// reads compile away; GL builds a program per combination.
@@ -276,6 +275,7 @@ class RendererVK : public Renderer {
   static constexpr uint32_t kPostProcessEyes = 2;
   static constexpr uint32_t kColorizeMasked = 1;
   static constexpr uint32_t kFxMaskUV2 = 1;
+  static constexpr int kFeatureBits = 3;
 
   struct Material {
     Program program{Program::kSimple};
@@ -408,7 +408,9 @@ class RendererVK : public Renderer {
   void DestroyImageNow(ImageVK* image);
   /// Record a layout change for an image into a command buffer.
   void Transition(VkCommandBuffer cmd, ImageVK* image, VkImageLayout layout);
-  /// Run some commands on the GPU right away and wait for them.
+  /// Run some commands on the GPU right away and wait for them. This
+  /// stalls the GPU; only screenshot readback needs it (setup goes
+  /// through UploadCommands).
   void RunOneShot(const std::function<void(VkCommandBuffer)>& fn);
   /// A command buffer for setting up newly created images: it runs
   /// ahead of the next frame's commands, in the same submit, so nothing
@@ -469,7 +471,6 @@ class RendererVK : public Renderer {
   struct DynamicBufferVK {
     static constexpr int kMaxCopies = kFramesInFlight + 1;
     BufferVK copies[kMaxCopies];
-    VkDeviceSize capacity[kMaxCopies]{};
     /// Frame number each copy was last drawn from; 0 for never.
     uint64_t last_used[kMaxCopies]{};
     int count{};
@@ -497,13 +498,10 @@ class RendererVK : public Renderer {
   uint64_t completed_frame_number_{};
 
   // GPU timing under BA_RENDER_PROFILE: a begin and end timestamp per
-  // frame slot, summed and logged every 5 seconds.
+  // frame slot, added to stats() for the graphics server to log.
   void ReadGPUTimestamps_(FrameResources* frame);
   VkQueryPool timestamp_pool_{};
   uint64_t timestamp_mask_{};
-  double gpu_profile_ms_{};
-  int gpu_profile_frames_{};
-  double gpu_profile_window_start_{};
   bool have_swapchain_image_{};
   uint32_t swapchain_image_index_{};
   VkCommandPool command_pool_{};

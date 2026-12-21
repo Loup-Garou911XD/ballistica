@@ -254,6 +254,14 @@ void GraphicsServer::UpdateRenderProfile_(double preprocess_ms,
            static_cast<double>(stats->blits) / frames,
            static_cast<double>(stats->target_pixels));
   g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo, buffer);
+  if (stats->gpu_frames > 0) {
+    snprintf(buffer, sizeof(buffer), "render profile (gpu): per frame %.0fus",
+             1.0e-3 * static_cast<double>(stats->gpu_ns)
+                 / static_cast<double>(stats->gpu_frames));
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo, buffer);
+  }
+  stats->gpu_ns = 0;
+  stats->gpu_frames = 0;
   stats->draw_calls = 0;
   stats->target_begins = 0;
   stats->clears = 0;

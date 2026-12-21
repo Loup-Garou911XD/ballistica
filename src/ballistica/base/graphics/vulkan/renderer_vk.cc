@@ -1108,24 +1108,9 @@ void RendererVK::ReadGPUTimestamps_(FrameResources* frame) {
     return;
   }
   uint64_t ticks = (stamps[1] - stamps[0]) & timestamp_mask_;
-  gpu_profile_ms_ += static_cast<double>(ticks)
-                     * device_props_.limits.timestampPeriod * 1.0e-6;
-  gpu_profile_frames_++;
-  seconds_t now = g_core->AppTimeSeconds();
-  if (gpu_profile_window_start_ == 0.0) {
-    gpu_profile_window_start_ = now;
-  }
-  if (now - gpu_profile_window_start_ < 5.0) {
-    return;
-  }
-  char buffer[128];
-  snprintf(buffer, sizeof(buffer),
-           "render profile (vulkan gpu): %d frames; gpu per frame %.0fus",
-           gpu_profile_frames_, 1000.0 * gpu_profile_ms_ / gpu_profile_frames_);
-  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo, buffer);
-  gpu_profile_ms_ = 0.0;
-  gpu_profile_frames_ = 0;
-  gpu_profile_window_start_ = now;
+  stats()->gpu_ns += static_cast<int64_t>(
+      static_cast<double>(ticks) * device_props_.limits.timestampPeriod);
+  stats()->gpu_frames++;
 }
 
 void RendererVK::CreatePipelineObjects_() {
@@ -1344,6 +1329,7 @@ auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
   BufferVK out;
   VkBufferCreateInfo binfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   binfo.size = std::max<VkDeviceSize>(size, 4);
+  out.size = binfo.size;
   binfo.usage = usage;
   VmaAllocationCreateInfo ainfo{};
   ainfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -1390,16 +1376,17 @@ void RendererVK::UpdateDynamicBuffer_(DynamicBufferVK* buffer, const void* data,
       // frames in flight, but if it does, retire one rather than wait.
       pick = (buffer->current + 1) % DynamicBufferVK::kMaxCopies;
       DestroyBufferDeferred(&buffer->copies[pick]);
-      buffer->capacity[pick] = 0;
       buffer->last_used[pick] = 0;
     }
   }
-  if (buffer->capacity[pick] < size) {
-    // Grow with some headroom so slowly growing meshes settle quickly.
+  if (buffer->copies[pick].size < size) {
+    // Data set once (most meshes) gets exactly its size; data that
+    // changes gets headroom so slowly growing meshes settle quickly.
+    bool first = buffer->current < 0 && buffer->count == 1;
     DestroyBufferDeferred(&buffer->copies[pick]);
-    VkDeviceSize capacity = std::max<VkDeviceSize>(size + size / 2, 256);
+    VkDeviceSize capacity =
+        first ? size : std::max<VkDeviceSize>(size + size / 2, 256);
     buffer->copies[pick] = CreateBuffer(capacity, usage, nullptr);
-    buffer->capacity[pick] = capacity;
   }
   memcpy(buffer->copies[pick].mapped, data, size);
   vmaFlushAllocation(allocator_, buffer->copies[pick].allocation, 0, size);
@@ -2183,7 +2170,8 @@ void RendererVK::ScissorPop_() {
 // Pipelines and drawing.
 
 // Pipeline cache key: layout, blend, lines, program (3 bits) and the
-// color and depth formats (24 bits each, plenty for core formats).
+// color and depth formats (24 bits each, plenty for core formats) and
+// the feature bits (5 left).
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
                         VkFormat depth_format, uint32_t features) -> uint64_t {
@@ -2193,7 +2181,7 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          // Core format values; ours are all far below 2^24.
          | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 11)
          | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 35)
-         | (static_cast<uint64_t>(features & 0x7) << 59);
+         | (static_cast<uint64_t>(features) << 59);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -2409,15 +2397,17 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
   // Feature bits as the fragment shader's specialization constants 0
   // to 2 (booleans are 32-bit).
-  VkBool32 spec_values[3]{(features & 1u) != 0, (features & 2u) != 0,
-                          (features & 4u) != 0};
-  VkSpecializationMapEntry spec_entries[3]{};
-  for (uint32_t i = 0; i < 3; i++) {
+  assert(features < (1u << kFeatureBits));
+  VkBool32 spec_values[kFeatureBits]{};
+  VkSpecializationMapEntry spec_entries[kFeatureBits]{};
+  for (uint32_t i = 0; i < kFeatureBits; i++) {
+    spec_values[i] = (features >> i) & 1u;
     spec_entries[i] = {i, i * static_cast<uint32_t>(sizeof(VkBool32)),
                        sizeof(VkBool32)};
   }
   // Shaders without these constants ignore them.
-  VkSpecializationInfo spec{3, spec_entries, sizeof(spec_values), spec_values};
+  VkSpecializationInfo spec{kFeatureBits, spec_entries, sizeof(spec_values),
+                            spec_values};
   stages[1].pSpecializationInfo = &spec;
   stages[1].module = frag;
   stages[1].pName = "main";
@@ -3100,21 +3090,18 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       if (args->light_shadow_int >= 0) {
         m.sets[kLightShadowSlot] = LightShadowSet_(
             static_cast<LightShadowType>(ints[args->light_shadow_int]));
+        m.features |= kObjectLightShadow;
       }
       m.world_space =
           args->world_space_int >= 0 && ints[args->world_space_int] != 0;
-      // Premultiplied add terms, light/shadow on, transparent.
+      // Premultiplied add terms, transparent.
       o.params[0] = args->add_premult_int >= 0 && ints[args->add_premult_int];
-      o.params[1] = m.sets[kLightShadowSlot] != VK_NULL_HANDLE;
       o.params[2] = m.blend != BlendMode::kNone;
-      if (m.sets[kLightShadowSlot] != VK_NULL_HANDLE) {
-        m.features |= kObjectLightShadow;
-      }
       if (args->colorize_float >= 0) {
         m.features |= kObjectColorize;
       }
       // Reflections take on the tint and ambient color now, as GL's
-      // SetReflectionMult does; zero means none.
+      // SetReflectionMult does.
       m.sets[kReflectionSlot] = white_cube_set_;
       if (args->reflect_float >= 0) {
         for (int i = 0; i < 3; i++) {

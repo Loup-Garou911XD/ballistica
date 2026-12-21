@@ -13,7 +13,7 @@ layout(push_constant) uniform PushConstants {
   // y: unused (light/shadow is the kLightShadow constant).
   // z: 1 for transparent draws.
   vec4 params;
-  // Reflection color (zero for none).
+  // Reflection color (used when kReflect is on).
   vec4 reflect;
 } pc;
 
