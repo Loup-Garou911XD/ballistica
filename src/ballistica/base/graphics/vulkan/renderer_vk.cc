@@ -674,6 +674,7 @@ RendererVK::~RendererVK() {
     vkDestroySampler(device_, i.second, nullptr);
   }
   DestroyImageNow(&white_image_);
+  DestroyImageNow(&neutral_mask_image_);
   DestroySwapchain_();
   for (auto pool : descriptor_pools_) {
     vkDestroyDescriptorPool(device_, pool, nullptr);
@@ -682,6 +683,7 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, simple_frag_, nullptr);
   vkDestroyShaderModule(device_, object_vert_, nullptr);
   vkDestroyShaderModule(device_, object_frag_, nullptr);
+  vkDestroyShaderModule(device_, colorize_frag_, nullptr);
   vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
   for (auto& f : frames_) {
@@ -991,6 +993,8 @@ void RendererVK::CreatePipelineObjects_() {
   simple_frag_ = make_module(kVkShaderSimpleFrag, sizeof(kVkShaderSimpleFrag));
   object_vert_ = make_module(kVkShaderObjectVert, sizeof(kVkShaderObjectVert));
   object_frag_ = make_module(kVkShaderObjectFrag, sizeof(kVkShaderObjectFrag));
+  colorize_frag_ =
+      make_module(kVkShaderColorizeFrag, sizeof(kVkShaderColorizeFrag));
 }
 
 auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
@@ -1018,9 +1022,12 @@ auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
 void RendererVK::CreateDefaultTextures_() {
   uint8_t white[4]{255, 255, 255, 255};
   white_image_ = CreateRGBA8Image(1, 1, white);
-  white_set_ = AllocateTextureSet(
-      white_image_.view, GetSampler(TextureWrapping::kRepeat,
-                                    TextureWrapping::kRepeat, false, false));
+  VkSampler sampler = GetSampler(TextureWrapping::kRepeat,
+                                 TextureWrapping::kRepeat, false, false);
+  white_set_ = AllocateTextureSet(white_image_.view, sampler);
+  uint8_t red[4]{255, 0, 0, 255};
+  neutral_mask_image_ = CreateRGBA8Image(1, 1, red);
+  neutral_mask_set_ = AllocateTextureSet(neutral_mask_image_.view, sampler);
 }
 
 void RendererVK::ReportTextureCompressionTypes_() {
@@ -1815,8 +1822,9 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
   return static_cast<uint64_t>(layout) | (static_cast<uint64_t>(blend) << 4)
          | (static_cast<uint64_t>(lines) << 6)
          | (static_cast<uint64_t>(program) << 7)
-         | ((static_cast<uint64_t>(color_format) & 0xFFFFFFF) << 8)
-         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFFF) << 36);
+         // Core format values; ours are all far below 2^24.
+         | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 9)
+         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 33);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -1946,10 +1954,16 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
   bool object = program == Program::kObject;
   stages[0].module = object ? object_vert_ : simple_vert_;
+  VkShaderModule frag = simple_frag_;
+  if (program == Program::kObject) {
+    frag = object_frag_;
+  } else if (program == Program::kColorize) {
+    frag = colorize_frag_;
+  }
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = object ? object_frag_ : simple_frag_;
+  stages[1].module = frag;
   stages[1].pName = "main";
 
   VkPipelineRenderingCreateInfo rendering{
@@ -2021,17 +2035,22 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     dynamic_state_dirty_ = false;
   }
   bool object = program == Program::kObject;
-  auto or_white = [this](VkDescriptorSet set) {
-    return set != VK_NULL_HANDLE ? set : white_set_;
-  };
-  VkDescriptorSet sets[kSlotCount]{or_white(material_.texture_set)};
-  uint32_t set_count = 1;
+  VkDescriptorSet sets[kSlotCount];
+  std::copy_n(material_.sets, kSlotCount, sets);
   if (object) {
-    sets[kLightShadowSlot] = or_white(material_.light_shadow_set);
-    sets[kColorizeSlot] = or_white(material_.colorize_set);
     sets[kVignetteSlot] =
-        or_white(static_cast<RenderViewDataVK*>(view_data())->vignette_set);
+        static_cast<RenderViewDataVK*>(view_data())->vignette_set;
+  }
+  for (auto& set : sets) {
+    if (set == VK_NULL_HANDLE) {
+      set = white_set_;
+    }
+  }
+  uint32_t set_count = 1;
+  if (program == Program::kObject) {
     set_count = kSlotCount;
+  } else if (program == Program::kColorize) {
+    set_count = kColorizeSlot + 1;
   }
   for (uint32_t i = 0; i < set_count; i++) {
     if (sets[i] != bound_sets_[i]) {
@@ -2046,9 +2065,10 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
 
   // GL-style matrices; the vertex shader remaps depth for Vulkan.
   auto* gs = g_base->graphics_server;
-  PushConstants push;
+  PushConstants push{};
   memcpy(push.mvp, gs->GetModelViewProjectionMatrix().m, sizeof(push.mvp));
   memcpy(push.color, material_.color, sizeof(push.color));
+  bool full_push = program != Program::kSimple;
   if (object) {
     // Objects take on the view's tint (as in GL).
     for (int i = 0; i < 3; i++) {
@@ -2058,22 +2078,18 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     memcpy(push.light_shadow,
            material_.world_space ? ls.m : (gs->GetModelWorldMatrix() * ls).m,
            sizeof(push.light_shadow));
+  }
+  if (full_push) {
     for (int i = 0; i < 3; i++) {
       push.add[i] = material_.add[i];
-      for (int j = 0; j < 3; j++) {
-        push.colorize[i][j] = material_.colorize[i][j];
-      }
+      std::copy_n(material_.colorize[i], 3, push.colorize[i]);
       push.colorize[i][3] = 1.0f;
     }
-    push.add[3] = 0.0f;
-    push.params[0] = material_.add_premultiplied;
-    push.params[1] = material_.light_shadow_set != VK_NULL_HANDLE;
-    push.params[2] = material_.blend != BlendMode::kNone;
-    push.params[3] = 0.0f;
+    std::copy_n(material_.params, 4, push.params);
   }
   vkCmdPushConstants(cmd_, pipeline_layout_,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                     0, object ? sizeof(push) : kSimplePushSize, &push);
+                     0, full_push ? sizeof(push) : kSimplePushSize, &push);
 
   VkBuffer vbs[2]{vb0->buffer, vb1 ? vb1->buffer : VK_NULL_HANDLE};
   if (vbs[0] != bound_vertex_buffers_[0]
@@ -2148,7 +2164,7 @@ constexpr ShadingInfo kShadingInfo[] = {
   {0, 0, 1, 0, false, 0, false, false, TexSource::kFirst},  // SimpleTexture
   {0, 3, 1, 3, false, 0, false, false, TexSource::kFirst},  // SimpleTextureModulated
   {0, 12, 2, 3, false, 0, false, false, TexSource::kFirst}, // SimpleTextureModulatedColorized
-  {0, 16, 3, 3, false, 0, false, false, TexSource::kFirst}, // SimpleTextureModulatedColorizedMasked
+  {0, 16, 3, 4, false, 0, false, false, TexSource::kFirst}, // SimpleTextureModulatedColorizedMasked
   {1, 4, 1, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransparent
   {1, 5, 1, 4, true, 1, false, false, TexSource::kFirst},   // SimpleTextureModulatedTransFlatness
   {1, 4, 1, 4, true, 1, true, false, TexSource::kFirst},    // SimpleTextureModulatedTransparentDoubleSided
@@ -2188,38 +2204,54 @@ constexpr ShadingInfo kShadingInfo[] = {
 static_assert(std::size(kShadingInfo)
               == static_cast<size_t>(ShadingType::kCount));
 
-// Where object shading types keep the arguments the object program
-// uses, as indices into the ints and floats read for them (-1 for
-// none). A colorize mask, when there is one, is always texture 1. The
-// reflection color and cube map are read but unused for now.
-struct ObjectArgs {
+// Shading types drawn with the object or colorize program, and where
+// they keep the arguments those programs use, as indices into the ints
+// and floats read for them (-1 for none). A colorize mask, when there
+// is one, is always texture 1, and a mask (colorize program) texture 2.
+// The reflection color and cube map are read but unused for now.
+struct ProgramArgs {
+  RendererVK::Program program;
   int8_t light_shadow_int;
   int8_t world_space_int;
   int8_t add_premult_int;
+  /// Object: add color. Colorize: mask add multiplier.
   int8_t add_float;
   int8_t colorize_float;
+  bool mask;
 };
-constexpr auto GetObjectArgs(ShadingType t) -> std::optional<ObjectArgs> {
+constexpr auto GetProgramArgs(ShadingType t) -> std::optional<ProgramArgs> {
+  using P = RendererVK::Program;
   switch (t) {
       // clang-format off
-    //                                                  ls  ws addp add colorize
-    case ShadingType::kObject:                              return {{-1, -1, -1, -1, -1}};
-    case ShadingType::kObjectTransparent:                   return {{-1, -1, 1, -1, -1}};
-    case ShadingType::kObjectLightShadow:                   return {{0, 1, -1, -1, -1}};
-    case ShadingType::kObjectLightShadowFacingRatio:        return {{0, -1, -1, -1, -1}};
+    //                                                                ls  ws addp add colorize mask
+    case ShadingType::kSimpleTextureModulatedColorized:
+                                                     return {{P::kColorize, -1, -1, -1, -1, 3, false}};
+    case ShadingType::kSimpleTextureModulatedColorizedMasked:
+                                                     return {{P::kColorize, -1, -1, -1, 13, 4, true}};
+    case ShadingType::kSimpleTextureModulatedTransparentColorized:
+                                                     return {{P::kColorize, -1, -1, -1, -1, 4, false}};
+    case ShadingType::kSimpleTextureModulatedTransparentColorizedMasked:
+                                                     return {{P::kColorize, -1, -1, -1, 13, 4, true}};
+    case ShadingType::kObject:                       return {{P::kObject, -1, -1, -1, -1, -1, false}};
+    case ShadingType::kObjectTransparent:            return {{P::kObject, -1, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectLightShadow:            return {{P::kObject, 0, 1, -1, -1, -1, false}};
+    case ShadingType::kObjectLightShadowFacingRatio: return {{P::kObject, 0, -1, -1, -1, -1, false}};
     case ShadingType::kObjectLightShadowTransparent:
     case ShadingType::kObjectLightShadowFacingRatioTransparent:
-                                                            return {{2, -1, 1, -1, -1}};
-    case ShadingType::kObjectReflect:                       return {{-1, 0, -1, -1, -1}};
-    case ShadingType::kObjectReflectTransparent:            return {{-1, -1, 1, -1, -1}};
-    case ShadingType::kObjectReflectAddTransparent:         return {{-1, -1, 1, 4, -1}};
+                                                     return {{P::kObject, 2, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectReflect:                return {{P::kObject, -1, 0, -1, -1, -1, false}};
+    case ShadingType::kObjectReflectTransparent:     return {{P::kObject, -1, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectReflectAddTransparent:  return {{P::kObject, -1, -1, 1, 4, -1, false}};
     case ShadingType::kObjectReflectLightShadow:
-    case ShadingType::kObjectReflectLightShadowDoubleSided: return {{0, 1, -1, -1, -1}};
-    case ShadingType::kObjectReflectLightShadowTransparent: return {{2, -1, 1, -1, -1}};
-    case ShadingType::kObjectReflectLightShadowColorized:   return {{0, -1, -1, -1, 6}};
-    case ShadingType::kObjectReflectLightShadowAdd:         return {{0, -1, -1, 3, -1}};
+    case ShadingType::kObjectReflectLightShadowDoubleSided:
+                                                     return {{P::kObject, 0, 1, -1, -1, -1, false}};
+    case ShadingType::kObjectReflectLightShadowTransparent:
+                                                     return {{P::kObject, 2, -1, 1, -1, -1, false}};
+    case ShadingType::kObjectReflectLightShadowColorized:
+                                                     return {{P::kObject, 0, -1, -1, -1, 6, false}};
+    case ShadingType::kObjectReflectLightShadowAdd:  return {{P::kObject, 0, -1, -1, 3, -1, false}};
     case ShadingType::kObjectReflectLightShadowAddColorized:
-                                                            return {{0, -1, -1, 3, 9}};
+                                                     return {{P::kObject, 0, -1, -1, 3, 9, false}};
     // clang-format on
     default:
       return std::nullopt;
@@ -2272,24 +2304,24 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
   }
   switch (info.tex) {
     case TexSource::kNone:
-      m.texture_set = white_set_;
+      m.sets[kColorSlot] = white_set_;
       break;
     case TexSource::kFirst:
-      m.texture_set = TextureSet_(textures[0]);
+      m.sets[kColorSlot] = TextureSet_(textures[0]);
       break;
     case TexSource::kCamera:
-      m.texture_set = has_camera_render_target()
-                          ? RenderTargetSet_(camera_render_target())
-                          : white_set_;
+      m.sets[kColorSlot] = has_camera_render_target()
+                               ? RenderTargetSet_(camera_render_target())
+                               : white_set_;
       break;
     case TexSource::kSpecial: {
       auto source = static_cast<SpecialComponent::Source>(ints[0]);
       switch (source) {
         case SpecialComponent::Source::kLightBuffer:
-          m.texture_set = RenderTargetSet_(light_render_target());
+          m.sets[kColorSlot] = RenderTargetSet_(light_render_target());
           break;
         case SpecialComponent::Source::kLightShadowBuffer:
-          m.texture_set = RenderTargetSet_(light_shadow_render_target());
+          m.sets[kColorSlot] = RenderTargetSet_(light_shadow_render_target());
           break;
         default:
           m.skip = true;
@@ -2298,17 +2330,8 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       break;
     }
   }
-  if (auto args = GetObjectArgs(shading)) {
-    m.program = Program::kObject;
-    if (args->light_shadow_int >= 0) {
-      m.light_shadow_set = LightShadowSet_(
-          static_cast<LightShadowType>(ints[args->light_shadow_int]));
-    }
-    m.world_space =
-        args->world_space_int >= 0 && ints[args->world_space_int] != 0;
-    if (args->add_premult_int >= 0) {
-      m.add_premultiplied = ints[args->add_premult_int] ? 1.0f : 0.0f;
-    }
+  if (auto args = GetProgramArgs(shading)) {
+    m.program = args->program;
     if (args->add_float >= 0) {
       std::copy_n(floats + args->add_float, 3, m.add);
     }
@@ -2316,7 +2339,30 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       for (int i = 0; i < 3; i++) {
         std::copy_n(floats + args->colorize_float + 3 * i, 3, m.colorize[i]);
       }
-      m.colorize_set = TextureSet_(textures[1]);
+      m.sets[kColorizeSlot] = TextureSet_(textures[1]);
+    }
+    if (args->program == Program::kObject) {
+      if (args->light_shadow_int >= 0) {
+        m.sets[kLightShadowSlot] = LightShadowSet_(
+            static_cast<LightShadowType>(ints[args->light_shadow_int]));
+      }
+      m.world_space =
+          args->world_space_int >= 0 && ints[args->world_space_int] != 0;
+      // Premultiplied add terms, light/shadow on, transparent.
+      m.params[0] = args->add_premult_int >= 0 && ints[args->add_premult_int];
+      m.params[1] = m.sets[kLightShadowSlot] != VK_NULL_HANDLE;
+      m.params[2] = m.blend != BlendMode::kNone;
+    } else {
+      // Colorize. GL's masked programs fade the mask's additive terms and
+      // scale a straight mask by hand only under premultiplied blending.
+      bool premult = m.blend == BlendMode::kPremult;
+      if (args->mask) {
+        m.sets[kMaskSlot] = TextureSet_(textures[2]);
+        m.params[0] = premult;
+        m.params[1] = premult && textures[2] && !textures[2]->premultiplied();
+      } else {
+        m.sets[kMaskSlot] = neutral_mask_set_;
+      }
     }
   }
   bool cull_changed = m.double_sided != material_.double_sided;

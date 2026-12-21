@@ -1,0 +1,49 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Colorized, optionally masked, textured fragments: GL's ProgramSimpleGL
+// with SHD_TEXTURE | SHD_MODULATE | SHD_COLORIZE (and SHD_MASKED).
+// Draws go through simple.vert. Without a mask, RendererVK binds an
+// opaque red one, which leaves the color untouched.
+
+#version 450
+
+// Keep in step with RendererVK::PushConstants (light_shadow is the
+// object program's and unused here).
+layout(push_constant) uniform PushConstants {
+  mat4 mvp;
+  vec4 color;
+  mat4 light_shadow;
+  // Multiplies the mask's additive (green and blue) terms.
+  vec4 mask_add_mult;
+  vec4 colorize[3];
+  // x: 1 if the color texture is premultiplied and blended that way.
+  // y: 1 if the mask is straight-alpha in a premultiplied draw.
+  vec4 params;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D color_tex;
+layout(set = 1, binding = 0) uniform sampler2D mask_tex;
+layout(set = 2, binding = 0) uniform sampler2D colorize_tex;
+
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 out_color;
+
+void main() {
+  vec3 cz = texture(colorize_tex, v_uv).rgb;
+  vec4 mask = texture(mask_tex, v_uv);
+  // A straight mask in a premultiplied draw scales its own color
+  // contribution by its alpha (straight blending used to do that).
+  float mask_mult = mix(1.0, mask.a, pc.params.y);
+  vec4 c = pc.color * texture(color_tex, v_uv)
+           * (vec4(1.0 - cz.r) + pc.colorize[0] * cz.r)
+           * (vec4(1.0 - cz.g) + pc.colorize[1] * cz.g)
+           * (vec4(1.0 - cz.b) + pc.colorize[2] * cz.b);
+  // The mask's green and blue add frame tint and highlight with no
+  // alpha; under premultiplied blending they must fade with the color's
+  // alpha by hand.
+  out_color = c * vec4(vec3(mask.r) * mask_mult, mask.a)
+              + vec4((vec3(mask.g) * pc.colorize[0].rgb + vec3(mask.b))
+                         * mask_mult * mix(1.0, pc.color.a, pc.params.x)
+                         * pc.mask_add_mult.rgb,
+                     0.0);
+}

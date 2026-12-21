@@ -11,7 +11,9 @@ presents through a swapchain, and draws the UI and gameplay.
 
 Milestone 2 (real shaders) is in progress. Done so far: the object
 program, with lights and shadows, colorize, add color and vignette, for
-every object shading type. Reflections still need cube maps.
+every object shading type (reflections still need cube maps), and the
+colorize program for the colorized and colorized-masked simple types
+(tinted UI images such as character icons).
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -148,9 +150,12 @@ shows all of it.
 
 ### Shader programs
 
-- Two programs so far: `simple` (color times texture) and `object`
-  (GL's `ProgramObjectGL` minus reflections). Sources are in
-  `shaders/`.
+- Three programs so far: `simple` (color times texture), `object`
+  (GL's `ProgramObjectGL` minus reflections) and `colorize` (GL's
+  simple program with colorize and an optional mask; vertex stage
+  shared with `simple`). Sources are in `shaders/`.
+- The colorize program always applies a mask; colorized types without
+  one get an opaque red 1x1 mask, which leaves the color untouched.
 - GL builds a separate program for each feature combination. The
   Vulkan object program is a single program instead: a feature a draw
   doesn't use gets a neutral input. Colorize gets a white mask with
@@ -158,8 +163,8 @@ shows all of it.
   lookup (a texture can't hold exactly the neutral 0.5). This keeps
   the pipeline count down for the cost of a couple of extra texture
   reads per object draw.
-- Textures go in one descriptor set per slot (color, light/shadow,
-  colorize, vignette), all with the same one-sampler layout. Every
+- Textures go in one descriptor set per slot (color, light/shadow or
+  mask, colorize, vignette), all with the same one-sampler layout. Every
   texture and render target already owns such a set, so any of them
   can be bound in any slot with no per-draw descriptor writes.
 - Per-draw values go in push constants: MVP, color, the light/shadow
@@ -234,9 +239,9 @@ Seen on GL too while testing, so not treated as renderer bugs:
 ## Next milestones
 
 2. Port the real shaders. Done: object lighting and shadows (with
-   colorize and add). Remaining, roughly in order of visual impact:
-   colorize and masked variants of the simple shaders, glow, flatness
-   and layered-mask text; reflections (cube-map upload); shield and
+   colorize and add), colorize and masked simple shaders. Remaining,
+   roughly in order of visual impact: glow, flatness, shadow and
+   layered-mask text; reflections (cube-map upload); shield and
    smoke; camera-buffer blur and post-process.
    Also consider moving the backend-independent transform and scissor
    command handling (now duplicated in `RendererGL` and `RendererVK`)

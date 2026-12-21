@@ -71,6 +71,9 @@ class RendererVK : public Renderer {
 
   /// Where vertex data for a draw comes from. Each of our mesh types
   /// stores its vertices in one of these arrangements.
+  /// Our shader programs.
+  enum class Program : uint8_t { kSimple, kObject, kColorize };
+
   enum class VertexLayout : uint8_t {
     kObjectFull,
     kSimpleFull,
@@ -154,28 +157,29 @@ class RendererVK : public Renderer {
  private:
   enum class BlendMode : uint8_t { kNone, kAlpha, kPremult };
 
-  /// Our shader programs.
-  enum class Program : uint8_t { kSimple, kObject };
-
   /// What our shaders take as push constants (see shaders/*.vert). The
   /// simple program uses only the part before light_shadow.
   struct PushConstants {
     float mvp[16];
     float color[4];
-    /// Object program from here on: model space to light/shadow buffer.
+    /// Object and colorize programs from here on.
+    /// Object: model space to light/shadow buffer.
     float light_shadow[16];
+    /// Object: add color. Colorize: mask add multiplier.
     float add[4];
     float colorize[3][4];
-    /// Premultiplied add terms, light/shadow on, transparent.
+    /// Per-program flags; see the shaders.
     float params[4];
   };
   static constexpr uint32_t kSimplePushSize =
       offsetof(PushConstants, light_shadow);
 
-  /// Texture slots (descriptor set numbers) of the object program.
+  /// Texture slots (descriptor set numbers). Slot 1 is the object
+  /// program's light/shadow buffer and the colorize program's mask.
   enum TextureSlot : uint8_t {
     kColorSlot,
     kLightShadowSlot,
+    kMaskSlot = kLightShadowSlot,
     kColorizeSlot,
     kVignetteSlot,
     kSlotCount
@@ -191,15 +195,14 @@ class RendererVK : public Renderer {
     /// shaders we don't have yet).
     bool skip{};
     float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    VkDescriptorSet texture_set{};
-    // Object program only.
-    /// Null for no lights and shadows.
-    VkDescriptorSet light_shadow_set{};
-    VkDescriptorSet colorize_set{};
+    /// Per texture slot; null binds white. The vignette is filled in at
+    /// draw time.
+    VkDescriptorSet sets[kSlotCount]{};
+    // Object and colorize programs only.
     bool world_space{};
-    float add_premultiplied{};
     float add[3]{};
     float colorize[3][3]{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+    float params[4]{};
   };
 
   struct FrameResources {
@@ -359,10 +362,14 @@ class RendererVK : public Renderer {
   VkShaderModule simple_frag_{};
   VkShaderModule object_vert_{};
   VkShaderModule object_frag_{};
+  VkShaderModule colorize_frag_{};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;
   VkDescriptorSet white_set_{};
+  /// Opaque red: a mask that changes nothing.
+  ImageVK neutral_mask_image_;
+  VkDescriptorSet neutral_mask_set_{};
 
   // Current drawing state.
   /// The target we're drawing into right now.
