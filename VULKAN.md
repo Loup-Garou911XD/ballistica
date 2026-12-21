@@ -11,12 +11,18 @@ presents through a swapchain, and draws the UI and gameplay.
 
 Milestone 2 (real shaders) is done: the object program, with lights
 and shadows, colorize, add color, reflections and vignette, for every
-object shading type, and every simple shading type: colorize and masks, text shadows, flatness,
-text glow, glow, uv2 fade and layered masks. Sprites (including the
+object shading type, and every simple shading type: colorize and
+masks, text shadows, flatness, text glow, glow, uv2 fade and layered
+masks. Sprites (including the
 light and shadow blobs in the light buffers) and smoke draw too. High
 and Higher quality work: the camera buffer, its blur chain,
 post-processing (depth of field, distortion, eyes), shields, and
 overlay sprites and smoke.
+
+Milestone 3 (performance) is in progress. Done so far: GPU frame
+timing, precise image barriers, reusable dynamic mesh buffers, and
+texture and render-target setup batched into each frame's submit
+instead of waiting on the GPU. See "Performance" below for numbers.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -27,6 +33,8 @@ errors:
   reflections (the menu stage matches GL's brightness to within 0.01).
 - Fullscreen toggle and window resizes (swapchain recreation).
 - Automation screenshots (PNG, JPG, sequences), window size get/set.
+- Synchronization validation (see "Testing" below) on both GPUs, menu
+  and gameplay: no hazards.
 
 ## Using it
 
@@ -43,6 +51,7 @@ Run-time environment variables:
 | `BA_VULKAN_VALIDATION=0/1` | Validation layer; defaults on in debug builds when installed. |
 | `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
+| `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
 
 Graphics log output (device choice, texture compression, validation
 messages) goes to the `ba.gfx` logger; `BA_LOG_LEVELS="ba.gfx=DEBUG"`
@@ -104,8 +113,7 @@ shows all of it.
   image-available semaphore. Render-finished semaphores are per
   swapchain image. Resources freed mid-frame go on a deferred-delete
   queue: plain records of the handles to destroy, kept in frame order
-  so finished ones pop off the front (no per-delete allocations, which
-  matters since dynamic meshes re-upload every frame).
+  so finished ones pop off the front (no per-delete allocations).
 - Within a frame, the bound pipeline, descriptor set and vertex and
   index buffers are tracked so repeated draws skip rebinding.
 - The swapchain is rebuilt when it is out of date or the window size
@@ -239,6 +247,72 @@ shows all of it.
   `RendererGL::StandardPostProcessSetup_`, including the
   `BA_DISABLE_DOF` switch.
 
+### Performance
+
+Measured with release builds (`make cmake-build
+CMAKE_BUILD_TYPE=Release`), vsync off and no fps cap, on the menu and
+in the bot stress test with shields and blasts, at Higher quality.
+Things to know before comparing numbers:
+
+- Debug builds turn the validation layer on by default, which halves
+  the frame rate. Set `BA_VULKAN_VALIDATION=0` for any timing.
+- On hybrid laptops GL and Vulkan may not be on the same GPU. Here GL
+  defaults to the Intel iGPU (Mesa) while Vulkan picks the NVIDIA dGPU;
+  `__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia` moves GL
+  to NVIDIA and `BA_VULKAN_DEVICE` moves Vulkan.
+- On a Wayland desktop, Mesa's Intel Vulkan driver presenting through
+  XWayland (`SDL_VIDEO_DRIVER=x11`) caps at about 512 fps with drops to
+  10. `vkcube` behaves the same (about 280 fps under xcb on the Intel
+  GPU, 2300 on NVIDIA), so it's the driver's X11 path, not this
+  renderer. Use native Wayland for Intel numbers.
+- On Intel, the engine's "preprocess" CPU figure includes the start of
+  the frame (the light and shadow passes begin it), and so the wait for
+  the GPU; the kernel spins briefly in that wait, which counts as CPU
+  time. It's GPU-bound waiting, not CPU work.
+
+Changes, with what they bought (GPU time per frame from
+`BA_RENDER_PROFILE`; gameplay varies a lot between runs, so those
+figures are averages of alternating runs):
+
+- Image barriers name the stages and accesses of the old and new
+  layouts instead of waiting on all commands. Gameplay GPU time: Intel
+  622 to 540us, NVIDIA 283 to 239us; menu on NVIDIA 210 to 142us.
+  Checked with synchronization validation.
+- Dynamic mesh data (text, sprites, particles, UI) used to get a new
+  buffer per update, 17,000 to 34,000 allocations a second in gameplay.
+  Each dynamic buffer now keeps up to one copy more than the frames in
+  flight and writes the next update into a copy the GPU has finished
+  with, growing it only when the data outgrows it. Gameplay now
+  allocates a few dozen buffers a second, mostly while loading.
+- Texture uploads, mip generation and render-target setup used to run
+  as one-shot submits that waited on the GPU: about 175 at startup
+  (about 100ms) and 6 to 9 when a game starts (a hitch of 1 to 6ms). They
+  now record into a per-frame upload command buffer that goes first in
+  that frame's submit, so nothing waits. Only screenshots still use a
+  one-shot, since they need the pixels back. The upload buffer is only
+  for resources the frame hasn't touched yet, because it runs before
+  everything the frame records.
+
+Looked at and left alone:
+
+- Device-local mesh buffers with staging: VMA already places the
+  static mesh buffers in device-local, host-visible memory on both
+  GPUs here (NVIDIA through its BAR window), so staging would only add
+  copies. Revisit on platforms where that memory is missing or small.
+- A pipeline cache: about ten pipelines get created in all, about 1ms
+  together, and the NVIDIA driver keeps its own disk cache.
+
+Where things stand, menu, release build (fps):
+
+| GPU | GL | Vulkan |
+| --- | --- | --- |
+| NVIDIA RTX 3050 Laptop (X11) | about 3,000 | about 4,450 |
+| Intel Iris Xe (Wayland) | about 2,650 | about 2,200 |
+
+Intel is GPU-bound at about 400us per frame. Vulkan begins rendering 9
+times a frame where GL binds a framebuffer 5 times; extra passes and
+their load and store operations are the next thing to look at there.
+
 ### Automation screenshots
 
 - Renderers get a `ReadBackFrame` virtual on `Renderer`, called by
@@ -259,6 +333,16 @@ shows all of it.
   stash for the grabbed frame and a re-queue for requests that arrived
   mid-frame (the cause of early `bad_viewport` failures). Reading the
   backing target removed all of that.
+
+### Testing
+
+- Validation runs in debug builds by default. For synchronization
+  validation set `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`, and
+  `VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true` so
+  that reads through descriptors (sampled render targets) are checked
+  too. `VK_LAYER_ENABLES` did nothing with layer 1.4.370. Its messages
+  say "hazard detected" and carry no `SYNC-HAZARD` tag, so search for
+  that. Prove it's on by breaking one barrier on purpose first.
 
 ### Automation opt-in: local only, keep out of PRs
 
@@ -302,8 +386,10 @@ Seen on GL too while testing, so not treated as renderer bugs:
    consider moving the backend-independent transform and scissor
    command handling (now duplicated in `RendererGL` and `RendererVK`)
    into `Renderer`.
-3. Performance: device-local mesh buffers with staging, fewer
-   one-shot submits for texture uploads, pipeline cache.
+3. Performance (in progress). Done: GPU timing, precise barriers,
+   reusable dynamic buffers, batched uploads. Next: the extra render
+   passes on Intel (9 begins a frame against GL's 5) and their load and
+   store operations.
 4. Platforms: Windows, Android, and MoltenVK on Apple.
 5. Optional ray tracing (`VK_KHR_ray_query` and acceleration
    structures) once parity is reached.

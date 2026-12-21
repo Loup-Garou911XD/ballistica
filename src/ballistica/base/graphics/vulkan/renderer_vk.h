@@ -293,6 +293,10 @@ class RendererVK : public Renderer {
     BufferVK uniforms;
     VkDescriptorSet uniform_set{};
     VkDeviceSize uniform_used{};
+    /// Whether this frame's command buffer wrote GPU timestamps.
+    bool timed{};
+    /// Uploads for this frame, submitted just ahead of `cmd`.
+    VkCommandBuffer upload_cmd{};
   };
 
   /// Something the GPU may still be using, to destroy once the frame
@@ -377,10 +381,6 @@ class RendererVK : public Renderer {
   /// one the CPU reads from rather than writes to.
   auto CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
                     const void* data, bool readback = false) -> BufferVK;
-  /// Swap `buffer` for one holding `data` (none if `size` is 0), freeing
-  /// the old one once the GPU is done with it.
-  void ReplaceBuffer(BufferVK* buffer, const void* data, VkDeviceSize size,
-                     VkBufferUsageFlags usage);
   void DestroyBufferDeferred(BufferVK* buffer);
   void DestroyBufferNow(BufferVK* buffer);
   /// Six layers make a cube map.
@@ -395,6 +395,11 @@ class RendererVK : public Renderer {
   void Transition(VkCommandBuffer cmd, ImageVK* image, VkImageLayout layout);
   /// Run some commands on the GPU right away and wait for them.
   void RunOneShot(const std::function<void(VkCommandBuffer)>& fn);
+  /// A command buffer for setting up newly created images: it runs
+  /// ahead of the next frame's commands, in the same submit, so nothing
+  /// waits on it. Only for resources no recorded frame has touched yet,
+  /// since it runs before everything that frame records.
+  auto UploadCommands() -> VkCommandBuffer;
   auto AllocateTextureSet(VkImageView view, VkSampler sampler)
       -> VkDescriptorSet;
   void FreeTextureSetDeferred(VkDescriptorSet set);
@@ -441,6 +446,33 @@ class RendererVK : public Renderer {
 
   // Frames.
   static constexpr int kFramesInFlight = 2;
+
+  /// A buffer the CPU rewrites from time to time (dynamic mesh data).
+  /// Keeps up to one copy more than there are frames in flight, so an
+  /// update never touches a copy the GPU may still be reading, and
+  /// reuses those copies rather than allocating per update.
+  struct DynamicBufferVK {
+    static constexpr int kMaxCopies = kFramesInFlight + 1;
+    BufferVK copies[kMaxCopies];
+    VkDeviceSize capacity[kMaxCopies]{};
+    /// Frame number each copy was last drawn from; 0 for never.
+    uint64_t last_used[kMaxCopies]{};
+    int count{};
+    /// The copy holding the latest data, or -1 for none (empty data).
+    int current{-1};
+    auto buffer() -> BufferVK* {
+      return current < 0 ? nullptr : &copies[current];
+    }
+  };
+  void UpdateDynamicBuffer_(DynamicBufferVK* buffer, const void* data,
+                            VkDeviceSize size, VkBufferUsageFlags usage);
+  void DestroyDynamicBuffer_(DynamicBufferVK* buffer);
+  /// Note that the current frame draws from the current copy.
+  void MarkDynamicBufferUsed_(DynamicBufferVK* buffer) {
+    if (buffer->current >= 0) {
+      buffer->last_used[buffer->current] = frame_number_;
+    }
+  }
   /// Room for a few hundred FrameUniforms changes a frame; they change
   /// per pass, not per draw.
   static constexpr VkDeviceSize kFrameUniformBytes = 64 * 1024;
@@ -448,11 +480,25 @@ class RendererVK : public Renderer {
   int frame_slot_{};
   uint64_t frame_number_{1};
   uint64_t completed_frame_number_{};
+
+  // GPU timing under BA_RENDER_PROFILE: a begin and end timestamp per
+  // frame slot, summed and logged every 5 seconds.
+  void ReadGPUTimestamps_(FrameResources* frame);
+  VkQueryPool timestamp_pool_{};
+  uint64_t timestamp_mask_{};
+  double gpu_profile_ms_{};
+  int gpu_profile_frames_{};
+  double gpu_profile_window_start_{};
   bool have_swapchain_image_{};
   uint32_t swapchain_image_index_{};
   VkCommandPool command_pool_{};
   /// This frame's command buffer; null between frames.
   VkCommandBuffer cmd_{};
+  /// This frame's upload commands, while recording.
+  VkCommandBuffer upload_cmd_{};
+  /// Whether we've waited on the current frame slot's previous use.
+  bool slot_ready_{};
+  void WaitForFrameSlot_();
   /// In frame order, so the finished ones are always at the front.
   std::deque<DeferredDelete> deferred_deletes_;
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -107,17 +108,62 @@ DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
   return VK_FALSE;
 }
 
-/// Record a layout change for part of an image. Coarse but always
-/// correct: waits on everything before, blocks everything after. Good
-/// enough until we profile.
+/// The stages and accesses that use an image in a given layout, for
+/// barriers. Only fragment shaders sample images.
+static void LayoutUse(VkImageLayout layout, VkPipelineStageFlags2* stages,
+                      VkAccessFlags2* access) {
+  switch (layout) {
+    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+      *stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+      *access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      return;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      *stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      *access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      return;
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+      *stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      *access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      return;
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+      *stages = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      *access = VK_ACCESS_2_TRANSFER_READ_BIT;
+      return;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      *stages = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      *access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      return;
+    case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+      // Presentation waits on a semaphore, not on this barrier.
+      *stages = VK_PIPELINE_STAGE_2_NONE;
+      *access = VK_ACCESS_2_NONE;
+      return;
+    default:
+      *stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      *access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      return;
+  }
+}
+
+/// Record a layout change for part of an image, waiting only on the
+/// work that used it in the old layout.
 static void ImageBarrier(VkCommandBuffer cmd, VkImage image,
                          const VkImageSubresourceRange& range,
                          VkImageLayout from, VkImageLayout to) {
   VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-  b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-  b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+  LayoutUse(to, &b.dstStageMask, &b.dstAccessMask);
+  if (from == VK_IMAGE_LAYOUT_UNDEFINED) {
+    // Nothing to wait for or flush, but chain through the stages that
+    // come next so the transition still follows any semaphore wait
+    // (an acquired swapchain image) on those stages.
+    b.srcStageMask = b.dstStageMask;
+    b.srcAccessMask = VK_ACCESS_2_NONE;
+  } else {
+    LayoutUse(from, &b.srcStageMask, &b.srcAccessMask);
+  }
   b.oldLayout = from;
   b.newLayout = to;
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -290,17 +336,16 @@ class RendererVK::RenderTargetVK : public RenderTarget {
     // Keep offscreen color (and depth that gets sampled) readable
     // whenever we're not drawing to it (see RendererVK::MakeReadable_),
     // starting now.
-    renderer->RunOneShot([this, renderer](VkCommandBuffer cmd) {
-      renderer->Transition(cmd, &color_,
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-      if (depth_) {
-        renderer->Transition(
-            cmd, &depth_image_,
-            depth_set_ != VK_NULL_HANDLE
-                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-      }
-    });
+    VkCommandBuffer cmd = renderer->UploadCommands();
+    renderer->Transition(cmd, &color_,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (depth_) {
+      renderer->Transition(
+          cmd, &depth_image_,
+          depth_set_ != VK_NULL_HANDLE
+              ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+              : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
     set_ = renderer->AllocateTextureSet(
         color_.view,
         renderer->GetSampler(TextureWrapping::kClamp, TextureWrapping::kClamp,
@@ -496,19 +541,18 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
     vmaFlushAllocation(renderer_->allocator(), staging.allocation, 0,
                        VK_WHOLE_SIZE);
 
-    renderer_->RunOneShot([&](VkCommandBuffer cmd) {
-      renderer_->Transition(cmd, &image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-      vkCmdCopyBufferToImage(cmd, staging.buffer, image_.image,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             static_cast<uint32_t>(copies.size()),
-                             copies.data());
-      if (generate_mips && mips > 1) {
-        GenerateMips_(cmd, width, height, mips);
-      } else {
-        renderer_->Transition(cmd, &image_,
-                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-      }
-    });
+    VkCommandBuffer cmd = renderer_->UploadCommands();
+    renderer_->Transition(cmd, &image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cmd, staging.buffer, image_.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(copies.size()), copies.data());
+    if (generate_mips && mips > 1) {
+      GenerateMips_(cmd, width, height, mips);
+    } else {
+      renderer_->Transition(cmd, &image_,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    // Freed once the frame these uploads go out with is done.
     renderer_->DestroyBufferDeferred(&staging);
 
     bool quality_mips =
@@ -628,9 +672,9 @@ class RendererVK::MeshDataVK : public MeshRendererData {
       : renderer_(renderer), layout_(layout) {}
 
   ~MeshDataVK() override {
-    renderer_->DestroyBufferDeferred(&vertex_buffers_[0]);
-    renderer_->DestroyBufferDeferred(&vertex_buffers_[1]);
-    renderer_->DestroyBufferDeferred(&index_buffer_);
+    renderer_->DestroyDynamicBuffer_(&vertex_buffers_[0]);
+    renderer_->DestroyDynamicBuffer_(&vertex_buffers_[1]);
+    renderer_->DestroyDynamicBuffer_(&index_buffer_);
   }
 
   template <typename T>
@@ -640,9 +684,9 @@ class RendererVK::MeshDataVK : public MeshRendererData {
       return;
     }
     vertex_states_[slot] = data->state;
-    renderer_->ReplaceBuffer(&vertex_buffers_[slot], data->elements.data(),
-                             data->elements.size() * sizeof(T),
-                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    renderer_->UpdateDynamicBuffer_(
+        &vertex_buffers_[slot], data->elements.data(),
+        data->elements.size() * sizeof(T), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
   }
 
   template <typename T>
@@ -653,34 +697,39 @@ class RendererVK::MeshDataVK : public MeshRendererData {
     index_state_ = data->state;
     index_count_ = static_cast<uint32_t>(data->elements.size());
     index_type_ = sizeof(T) == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-    renderer_->ReplaceBuffer(&index_buffer_, data->elements.data(),
-                             data->elements.size() * sizeof(T),
-                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    renderer_->UpdateDynamicBuffer_(&index_buffer_, data->elements.data(),
+                                    data->elements.size() * sizeof(T),
+                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
   }
 
   void SetIndexDrawCount(uint32_t count) { draw_count_ = count; }
 
   void Draw(bool lines) {
-    if (index_buffer_.buffer == VK_NULL_HANDLE
-        || vertex_buffers_[0].buffer == VK_NULL_HANDLE) {
+    if (index_buffer_.buffer() == nullptr
+        || vertex_buffers_[0].buffer() == nullptr) {
       return;
     }
     bool split = layout_ == VertexLayout::kSimpleSplit
                  || layout_ == VertexLayout::kObjectSplit;
-    if (split && vertex_buffers_[1].buffer == VK_NULL_HANDLE) {
+    if (split && vertex_buffers_[1].buffer() == nullptr) {
       return;
     }
+    renderer_->MarkDynamicBufferUsed_(&vertex_buffers_[0]);
+    renderer_->MarkDynamicBufferUsed_(&index_buffer_);
+    if (split) {
+      renderer_->MarkDynamicBufferUsed_(&vertex_buffers_[1]);
+    }
     uint32_t count = draw_count_ != 0 ? draw_count_ : index_count_;
-    renderer_->DrawMesh_(layout_, &vertex_buffers_[0],
-                         split ? &vertex_buffers_[1] : nullptr, &index_buffer_,
-                         index_type_, count, lines);
+    renderer_->DrawMesh_(layout_, vertex_buffers_[0].buffer(),
+                         split ? vertex_buffers_[1].buffer() : nullptr,
+                         index_buffer_.buffer(), index_type_, count, lines);
   }
 
  private:
   RendererVK* renderer_{};
   VertexLayout layout_{};
-  BufferVK vertex_buffers_[2];
-  BufferVK index_buffer_;
+  DynamicBufferVK vertex_buffers_[2];
+  DynamicBufferVK index_buffer_;
   uint32_t vertex_states_[2]{};
   uint32_t index_state_{};
   uint32_t index_count_{};
@@ -751,6 +800,9 @@ RendererVK::~RendererVK() {
   vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
   vkDestroyDescriptorSetLayout(device_, frame_set_layout_, nullptr);
   vkDestroyDescriptorPool(device_, frame_pool_, nullptr);
+  if (timestamp_pool_ != VK_NULL_HANDLE) {
+    vkDestroyQueryPool(device_, timestamp_pool_, nullptr);
+  }
   for (auto& f : frames_) {
     DestroyBufferNow(&f.uniforms);
     vkDestroyFence(device_, f.fence, nullptr);
@@ -1010,6 +1062,7 @@ void RendererVK::CreateFrameResources_() {
     ainfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ainfo.commandBufferCount = 1;
     BA_VK_CHECK(vkAllocateCommandBuffers(device_, &ainfo, &f.cmd));
+    BA_VK_CHECK(vkAllocateCommandBuffers(device_, &ainfo, &f.upload_cmd));
     VkFenceCreateInfo finfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     finfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     BA_VK_CHECK(vkCreateFence(device_, &finfo, nullptr, &f.fence));
@@ -1017,6 +1070,59 @@ void RendererVK::CreateFrameResources_() {
     BA_VK_CHECK(
         vkCreateSemaphore(device_, &sinfo, nullptr, &f.image_available));
   }
+
+  // GPU frame timing for BA_RENDER_PROFILE, if the queue can do it.
+  uint32_t family_count{};
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
+                                           nullptr);
+  std::vector<VkQueueFamilyProperties> families(family_count);
+  vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
+                                           families.data());
+  uint32_t valid_bits = families[queue_family_].timestampValidBits;
+  if (g_core->platform->GetEnv("BA_RENDER_PROFILE") && valid_bits > 0
+      && device_props_.limits.timestampPeriod > 0.0f) {
+    timestamp_mask_ =
+        valid_bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << valid_bits) - 1;
+    VkQueryPoolCreateInfo qinfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qinfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qinfo.queryCount = 2 * kFramesInFlight;
+    BA_VK_CHECK(vkCreateQueryPool(device_, &qinfo, nullptr, &timestamp_pool_));
+  }
+}
+
+void RendererVK::ReadGPUTimestamps_(FrameResources* frame) {
+  if (!frame->timed) {
+    return;
+  }
+  frame->timed = false;
+  auto slot = static_cast<uint32_t>(frame - frames_);
+  uint64_t stamps[2]{};
+  // The frame's fence has signaled, so the results are there.
+  if (vkGetQueryPoolResults(device_, timestamp_pool_, slot * 2, 2,
+                            sizeof(stamps), stamps, sizeof(stamps[0]),
+                            VK_QUERY_RESULT_64_BIT)
+      != VK_SUCCESS) {
+    return;
+  }
+  uint64_t ticks = (stamps[1] - stamps[0]) & timestamp_mask_;
+  gpu_profile_ms_ += static_cast<double>(ticks)
+                     * device_props_.limits.timestampPeriod * 1.0e-6;
+  gpu_profile_frames_++;
+  seconds_t now = g_core->AppTimeSeconds();
+  if (gpu_profile_window_start_ == 0.0) {
+    gpu_profile_window_start_ = now;
+  }
+  if (now - gpu_profile_window_start_ < 5.0) {
+    return;
+  }
+  char buffer[128];
+  snprintf(buffer, sizeof(buffer),
+           "render profile (vulkan gpu): %d frames; gpu per frame %.0fus",
+           gpu_profile_frames_, 1000.0 * gpu_profile_ms_ / gpu_profile_frames_);
+  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo, buffer);
+  gpu_profile_ms_ = 0.0;
+  gpu_profile_frames_ = 0;
+  gpu_profile_window_start_ = now;
 }
 
 void RendererVK::CreatePipelineObjects_() {
@@ -1138,17 +1244,16 @@ auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
   }
   BufferVK staging = CreateBuffer(
       pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels.data());
-  RunOneShot([&](VkCommandBuffer cmd) {
-    Transition(cmd, &image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy c{};
-    c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    c.imageSubresource.layerCount = layers;
-    c.imageExtent = {width, height, 1};
-    vkCmdCopyBufferToImage(cmd, staging.buffer, image.image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-    Transition(cmd, &image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-  });
-  DestroyBufferNow(&staging);
+  VkCommandBuffer cmd = UploadCommands();
+  Transition(cmd, &image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VkBufferImageCopy c{};
+  c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  c.imageSubresource.layerCount = layers;
+  c.imageExtent = {width, height, 1};
+  vkCmdCopyBufferToImage(cmd, staging.buffer, image.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+  Transition(cmd, &image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  DestroyBufferDeferred(&staging);
   return image;
 }
 
@@ -1254,12 +1359,55 @@ auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
   return out;
 }
 
-void RendererVK::ReplaceBuffer(BufferVK* buffer, const void* data,
-                               VkDeviceSize size, VkBufferUsageFlags usage) {
-  DestroyBufferDeferred(buffer);
-  if (size > 0) {
-    *buffer = CreateBuffer(size, usage, data);
+void RendererVK::UpdateDynamicBuffer_(DynamicBufferVK* buffer, const void* data,
+                                      VkDeviceSize size,
+                                      VkBufferUsageFlags usage) {
+  if (size == 0) {
+    buffer->current = -1;
+    return;
   }
+  // Write into a copy the GPU is done with, preferring the current one.
+  auto done = [this, buffer](int i) {
+    return buffer->last_used[i] <= completed_frame_number_;
+  };
+  int pick = -1;
+  if (buffer->current >= 0 && done(buffer->current)) {
+    pick = buffer->current;
+  }
+  for (int i = 0; pick < 0 && i < buffer->count; i++) {
+    if (done(i)) {
+      pick = i;
+    }
+  }
+  if (pick < 0) {
+    if (buffer->count < DynamicBufferVK::kMaxCopies) {
+      pick = buffer->count++;
+    } else {
+      // Every copy in flight; shouldn't happen with one more copy than
+      // frames in flight, but if it does, retire one rather than wait.
+      pick = (buffer->current + 1) % DynamicBufferVK::kMaxCopies;
+      DestroyBufferDeferred(&buffer->copies[pick]);
+      buffer->capacity[pick] = 0;
+      buffer->last_used[pick] = 0;
+    }
+  }
+  if (buffer->capacity[pick] < size) {
+    // Grow with some headroom so slowly growing meshes settle quickly.
+    DestroyBufferDeferred(&buffer->copies[pick]);
+    VkDeviceSize capacity = std::max<VkDeviceSize>(size + size / 2, 256);
+    buffer->copies[pick] = CreateBuffer(capacity, usage, nullptr);
+    buffer->capacity[pick] = capacity;
+  }
+  memcpy(buffer->copies[pick].mapped, data, size);
+  vmaFlushAllocation(allocator_, buffer->copies[pick].allocation, 0, size);
+  buffer->current = pick;
+}
+
+void RendererVK::DestroyDynamicBuffer_(DynamicBufferVK* buffer) {
+  for (auto& copy : buffer->copies) {
+    DestroyBufferDeferred(&copy);
+  }
+  *buffer = DynamicBufferVK{};
 }
 
 void RendererVK::DestroyBufferDeferred(BufferVK* buffer) {
@@ -1634,15 +1782,40 @@ void RendererVK::DestroySwapchain_() {
 // ---------------------------------------------------------------------------
 // Frames.
 
-void RendererVK::BeginFrameIfNeeded_() {
-  if (cmd_ != VK_NULL_HANDLE) {
+void RendererVK::WaitForFrameSlot_() {
+  if (slot_ready_) {
     return;
   }
   FrameResources& frame = frames_[frame_slot_];
   BA_VK_CHECK(vkWaitForFences(device_, 1, &frame.fence, VK_TRUE, UINT64_MAX));
   completed_frame_number_ =
       std::max(completed_frame_number_, frame.frame_number);
+  ReadGPUTimestamps_(&frame);
   RunDeferredDeletes_(false);
+  slot_ready_ = true;
+}
+
+auto RendererVK::UploadCommands() -> VkCommandBuffer {
+  if (upload_cmd_ == VK_NULL_HANDLE) {
+    // The slot's upload buffer was last submitted kFramesInFlight frames
+    // ago; make sure that's done before reusing it.
+    WaitForFrameSlot_();
+    FrameResources& frame = frames_[frame_slot_];
+    BA_VK_CHECK(vkResetCommandBuffer(frame.upload_cmd, 0));
+    VkCommandBufferBeginInfo binfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    BA_VK_CHECK(vkBeginCommandBuffer(frame.upload_cmd, &binfo));
+    upload_cmd_ = frame.upload_cmd;
+  }
+  return upload_cmd_;
+}
+
+void RendererVK::BeginFrameIfNeeded_() {
+  if (cmd_ != VK_NULL_HANDLE) {
+    return;
+  }
+  FrameResources& frame = frames_[frame_slot_];
+  WaitForFrameSlot_();
 
   // Rebuild the swapchain if it's out of date or the window changed
   // size on us. Compare against the size we last built for rather than
@@ -1688,6 +1861,13 @@ void RendererVK::BeginFrameIfNeeded_() {
   VkCommandBufferBeginInfo binfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   BA_VK_CHECK(vkBeginCommandBuffer(frame.cmd, &binfo));
+  if (timestamp_pool_ != VK_NULL_HANDLE) {
+    auto first = static_cast<uint32_t>(frame_slot_ * 2);
+    vkCmdResetQueryPool(frame.cmd, timestamp_pool_, first, 2);
+    vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                         timestamp_pool_, first);
+    frame.timed = true;
+  }
   frame.frame_number = frame_number_;
   cmd_ = frame.cmd;
   bound_pipeline_key_ = kNoPipeline;
@@ -1710,10 +1890,24 @@ void RendererVK::EndFrame_() {
     Transition(cmd_, &swapchain_images_[swapchain_image_index_],
                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   }
+  if (frame.timed) {
+    vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                         timestamp_pool_,
+                         static_cast<uint32_t>(frame_slot_ * 2 + 1));
+  }
   BA_VK_CHECK(vkEndCommandBuffer(cmd_));
 
-  VkCommandBufferSubmitInfo cinfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-  cinfo.commandBuffer = cmd_;
+  // Uploads go first, in the same submit.
+  VkCommandBufferSubmitInfo cinfos[2]{
+      {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO},
+      {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
+  uint32_t cmd_count = 0;
+  if (upload_cmd_ != VK_NULL_HANDLE) {
+    BA_VK_CHECK(vkEndCommandBuffer(upload_cmd_));
+    cinfos[cmd_count++].commandBuffer = upload_cmd_;
+    upload_cmd_ = VK_NULL_HANDLE;
+  }
+  cinfos[cmd_count++].commandBuffer = cmd_;
   VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
   wait.semaphore = frame.image_available;
   wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1723,8 +1917,8 @@ void RendererVK::EndFrame_() {
     signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
   }
   VkSubmitInfo2 sinfo{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-  sinfo.commandBufferInfoCount = 1;
-  sinfo.pCommandBufferInfos = &cinfo;
+  sinfo.commandBufferInfoCount = cmd_count;
+  sinfo.pCommandBufferInfos = cinfos;
   if (have_swapchain_image_) {
     sinfo.waitSemaphoreInfoCount = 1;
     sinfo.pWaitSemaphoreInfos = &wait;
@@ -1754,6 +1948,7 @@ void RendererVK::EndFrame_() {
   cmd_ = VK_NULL_HANDLE;
   frame_number_++;
   frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
+  slot_ready_ = false;
 }
 
 void RendererVK::RenderFrameDefEnd() { EndFrame_(); }
