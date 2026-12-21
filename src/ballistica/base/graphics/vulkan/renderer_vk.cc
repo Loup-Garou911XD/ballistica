@@ -379,7 +379,7 @@ class RendererVK::RenderTargetVK : public RenderTarget {
       rgba[0] = rgba[1] = rgba[2] = 0.0f;
       rgba[3] = 1.0f;
     }
-    renderer_->BeginRendering_(this, clear, rgba, depth_ && clear_depth);
+    renderer_->BeginRendering_(this, true, clear, rgba, depth_ && clear_depth);
   }
 
   auto is_screen() const -> bool { return type_ == Type::kScreen; }
@@ -409,6 +409,9 @@ class RendererVK::RenderTargetVK : public RenderTarget {
   auto set() const -> VkDescriptorSet { return set_; }
   /// For sampling depth; null unless asked for.
   auto depth_set() const -> VkDescriptorSet { return depth_set_; }
+  /// Whether the last pass on this target dropped its depth instead of
+  /// storing it (nothing samples it).
+  bool depth_discarded{};
 
  private:
   RendererVK* renderer_{};
@@ -1883,6 +1886,7 @@ void RendererVK::EndFrame_() {
   if (cmd_ == VK_NULL_HANDLE) {
     return;
   }
+
   EndRendering_();
   FrameResources& frame = frames_[frame_slot_];
 
@@ -1998,8 +2002,9 @@ auto RendererVK::ReadBackFrame(std::vector<uint8_t>* rgba, int* width,
 // ---------------------------------------------------------------------------
 // Rendering scopes.
 
-void RendererVK::BeginRendering_(RenderTargetVK* target, bool clear_color,
-                                 const float* clear_rgba, bool clear_depth) {
+void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
+                                 bool clear_color, const float* clear_rgba,
+                                 bool clear_depth) {
   BeginFrameIfNeeded_();
   EndRendering_();
   current_target_ = target;
@@ -2015,8 +2020,16 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool clear_color,
       VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
   color_att.imageView = color->view;
   color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  color_att.loadOp =
-      clear_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+  // A new pass without a clear means the engine will cover the whole
+  // target, so the old contents don't matter; not loading them saves
+  // a full read of the image (a big deal on integrated GPUs).
+  if (clear_color) {
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  } else if (fresh) {
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  } else {
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  }
   color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   if (clear_color) {
     memcpy(color_att.clearValue.color.float32, clear_rgba, sizeof(float) * 4);
@@ -2028,9 +2041,16 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool clear_color,
     Transition(cmd_, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     depth_att.imageView = depth->view;
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    // Depth nobody samples doesn't need writing back to memory. If such
+    // a target gets resumed later, start its depth over rather than
+    // load whatever was left.
+    bool reload_depth = !clear_depth && !target->depth_discarded;
     depth_att.loadOp =
-        clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        reload_depth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    bool keep_depth = target->depth_set() != VK_NULL_HANDLE;
+    depth_att.storeOp = keep_depth ? VK_ATTACHMENT_STORE_OP_STORE
+                                   : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    target->depth_discarded = !keep_depth;
     depth_att.clearValue.depthStencil = {1.0f, 0};
   }
   if (clear_color || clear_depth) {
@@ -2085,7 +2105,7 @@ auto RendererVK::EnsureRenderingTo_(RenderTargetVK* target) -> bool {
     return true;
   }
   // Pick back up where we left off on this target.
-  BeginRendering_(target, false, nullptr, false);
+  BeginRendering_(target, false, false, nullptr, false);
   return rendering_active_;
 }
 
@@ -2166,13 +2186,14 @@ void RendererVK::ScissorPop_() {
 // color and depth formats (24 bits each, plenty for core formats).
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
-                        VkFormat depth_format) -> uint64_t {
+                        VkFormat depth_format, uint32_t features) -> uint64_t {
   return static_cast<uint64_t>(layout) | (static_cast<uint64_t>(blend) << 4)
          | (static_cast<uint64_t>(lines) << 6)
          | (static_cast<uint64_t>(program) << 7)
          // Core format values; ours are all far below 2^24.
          | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 11)
-         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 35);
+         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 35)
+         | (static_cast<uint64_t>(features & 0x7) << 59);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -2189,8 +2210,8 @@ static void SingleBinding(
 
 auto RendererVK::GetPipeline_(uint64_t key, Program program,
                               VertexLayout layout, BlendMode blend, bool lines,
-                              VkFormat color_format, VkFormat depth_format)
-    -> VkPipeline {
+                              VkFormat color_format, VkFormat depth_format,
+                              uint32_t features) -> VkPipeline {
   auto i = pipelines_.find(key);
   if (i != pipelines_.end()) {
     return i->second;
@@ -2386,6 +2407,18 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  // Feature bits as the fragment shader's specialization constants 0
+  // to 2 (booleans are 32-bit).
+  VkBool32 spec_values[3]{(features & 1u) != 0, (features & 2u) != 0,
+                          (features & 4u) != 0};
+  VkSpecializationMapEntry spec_entries[3]{};
+  for (uint32_t i = 0; i < 3; i++) {
+    spec_entries[i] = {i, i * static_cast<uint32_t>(sizeof(VkBool32)),
+                       sizeof(VkBool32)};
+  }
+  // Shaders without these constants ignore them.
+  VkSpecializationInfo spec{3, spec_entries, sizeof(spec_values), spec_values};
+  stages[1].pSpecializationInfo = &spec;
   stages[1].module = frag;
   stages[1].pName = "main";
 
@@ -2430,13 +2463,14 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   ImageVK* depth = current_target_->depth_image();
   VkFormat depth_format = depth ? depth->format : VK_FORMAT_UNDEFINED;
   Program program = material_.program;
+  uint32_t features = material_.features;
   uint64_t key = PipelineKey(static_cast<int>(program), layout,
                              static_cast<int>(material_.blend), lines,
-                             color_format, depth_format);
+                             color_format, depth_format, features);
   if (key != bound_pipeline_key_) {
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                       GetPipeline_(key, program, layout, material_.blend, lines,
-                                   color_format, depth_format));
+                                   color_format, depth_format, features));
     bound_pipeline_key_ = key;
   }
   if (dynamic_state_dirty_) {
@@ -2790,6 +2824,7 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
     }
     fx.mode[0] = 1.0f;
     m->sets[kMaskSlot] = TextureSet_(textures[1]);
+    m->features |= kFxMaskUV2;
   };
   switch (shading) {
     case ShadingType::kSimpleTextureModulatedTransFlatness:
@@ -2806,6 +2841,7 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       break;
     case ShadingType::kSimpleTextureModulatedTransparentGlowMaskUV2:
       m->sets[kMaskSlot] = TextureSet_(textures[1]);
+      m->features |= kFxMaskUV2;
       [[fallthrough]];
     case ShadingType::kSimpleTextureModulatedTransparentGlow:
       m->program = Program::kFx;
@@ -2938,8 +2974,12 @@ void RendererVK::ReadPostProcessArgs_(ShadingType shading, float distort,
   m->sets[kBlurMoreSlot] = RenderTargetSet_(blur.back().get());
   auto& p = m->extra.post_process;
   p.params[0] = distort;
-  p.params[1] = g_base->graphics_server->quality() >= GraphicsQuality::kHigher;
-  p.params[2] = shading == ShadingType::kPostProcessEyes;
+  if (g_base->graphics_server->quality() >= GraphicsQuality::kHigher) {
+    m->features |= kPostProcessHigher;
+  }
+  if (shading == ShadingType::kPostProcessEyes) {
+    m->features |= kPostProcessEyes;
+  }
   p.eye_depth[0] = kBackingDepth3;
   p.eye_depth[1] = kBackingDepth4 - kBackingDepth3;
 
@@ -3067,6 +3107,12 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       o.params[0] = args->add_premult_int >= 0 && ints[args->add_premult_int];
       o.params[1] = m.sets[kLightShadowSlot] != VK_NULL_HANDLE;
       o.params[2] = m.blend != BlendMode::kNone;
+      if (m.sets[kLightShadowSlot] != VK_NULL_HANDLE) {
+        m.features |= kObjectLightShadow;
+      }
+      if (args->colorize_float >= 0) {
+        m.features |= kObjectColorize;
+      }
       // Reflections take on the tint and ambient color now, as GL's
       // SetReflectionMult does; zero means none.
       m.sets[kReflectionSlot] = white_cube_set_;
@@ -3076,6 +3122,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
                          * ambient_color().v[i];
         }
         m.sets[kReflectionSlot] = CubeTextureSet_(textures[info.textures - 1]);
+        m.features |= kObjectReflect;
       }
     } else {
       // Colorize. GL's masked programs fade the mask's additive terms and
@@ -3083,6 +3130,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       bool premult = m.blend == BlendMode::kPremult;
       if (args->mask) {
         m.sets[kMaskSlot] = TextureSet_(textures[2]);
+        m.features |= kColorizeMasked;
         o.params[0] = premult;
         o.params[1] = premult && textures[2] && !textures[2]->premultiplied();
       } else {

@@ -10,12 +10,18 @@ layout(push_constant) uniform PushConstants {
   vec4 add;
   vec4 colorize[3];
   // x: 1 if color and texture are premultiplied (transparent draws).
-  // y: 1 to apply the light/shadow buffer.
+  // y: unused (light/shadow is the kLightShadow constant).
   // z: 1 for transparent draws.
   vec4 params;
   // Reflection color (zero for none).
   vec4 reflect;
 } pc;
+
+// Set per pipeline (RendererVK::kObjectReflect and so on), so the parts
+// a draw doesn't use compile away, texture reads included.
+layout(constant_id = 0) const bool kReflect = true;
+layout(constant_id = 1) const bool kLightShadow = true;
+layout(constant_id = 2) const bool kColorize = true;
 
 layout(set = 0, binding = 0) uniform sampler2D color_tex;
 layout(set = 1, binding = 0) uniform sampler2D light_shadow_tex;
@@ -37,15 +43,16 @@ void main() {
   // must be too.
   float add_k = mix(1.0, pc.color.a * texel.a, pc.params.x);
 
-  // Colorize masks; with white colorize colors these are no-ops.
-  vec3 mask = texture(colorize_tex, v_uv).rgb;
-  vec4 c = pc.color * texel
-           * (vec4(1.0 - mask.r) + pc.colorize[0] * mask.r)
-           * (vec4(1.0 - mask.g) + pc.colorize[1] * mask.g)
-           * (vec4(1.0 - mask.b) + pc.colorize[2] * mask.b);
+  vec4 c = pc.color * texel;
+  if (kColorize) {
+    vec3 mask = texture(colorize_tex, v_uv).rgb;
+    c *= (vec4(1.0 - mask.r) + pc.colorize[0] * mask.r)
+         * (vec4(1.0 - mask.g) + pc.colorize[1] * mask.g)
+         * (vec4(1.0 - mask.b) + pc.colorize[2] * mask.b);
+  }
 
   // Lights and shadows: 0.5 in the buffer is neutral.
-  if (pc.params.y != 0.0) {
+  if (kLightShadow) {
     vec4 ls = textureProj(light_shadow_tex, v_light_shadow_uv);
     if (pc.params.z != 0.0) {
       c = c * vec4(2.0 * ls.rgb, 1.0) + vec4((ls.rgb - 0.5) * add_k, 0.0);
@@ -54,8 +61,10 @@ void main() {
     }
   }
 
-  c += vec4(pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
-            0.0);
+  if (kReflect) {
+    c += vec4(pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
+              0.0);
+  }
   c += vec4(pc.add.rgb * add_k, 0.0);
   c -= vec4(textureProj(vignette_tex, v_screen).rgb * add_k, 0.0);
   out_color = c;

@@ -25,12 +25,16 @@ layout(set = 0, binding = 0) uniform sampler2D color_tex;
 layout(set = 1, binding = 0) uniform sampler2D mask_tex;
 layout(set = 2, binding = 0) uniform sampler2D colorize_tex;
 
+// Set per pipeline (RendererVK::kColorizeMasked).
+layout(constant_id = 0) const bool kMasked = true;
+
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
 void main() {
   vec3 cz = texture(colorize_tex, v_uv).rgb;
-  vec4 mask = texture(mask_tex, v_uv);
+  // No mask is the neutral one: all red, opaque.
+  vec4 mask = kMasked ? texture(mask_tex, v_uv) : vec4(1.0, 0.0, 0.0, 1.0);
   // A straight mask in a premultiplied draw scales its own color
   // contribution by its alpha (straight blending used to do that).
   float mask_mult = mix(1.0, mask.a, pc.params.y);

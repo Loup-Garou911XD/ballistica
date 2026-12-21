@@ -3,6 +3,10 @@
 #version 450
 
 // Keep in step with RendererVK's texture slots.
+// Set per pipeline (RendererVK::kPostProcessHigher and so on).
+layout(constant_id = 0) const bool kHigher = true;
+layout(constant_id = 1) const bool kEyes = true;
+
 layout(set = 0, binding = 0) uniform sampler2D color_tex;
 layout(set = 1, binding = 0) uniform sampler2D depth_tex;
 layout(set = 2, binding = 0) uniform sampler2D blurred_tex;
@@ -28,15 +32,14 @@ void main() {
   vec4 color = textureProj(color_tex, v_screen);
   float blur = smoothstep(pc.dof.z, pc.dof.w, depth) + 1.0
                - smoothstep(pc.dof.x, pc.dof.y, depth);
-  bool eyes = pc.params.z != 0.0;
-  if (pc.params.y != 0.0 || eyes) {
+  if (kHigher || kEyes) {
     vec4 blurred = textureProj(blurred_tex, v_screen);
     vec4 blurred_more = 0.4 * textureProj(blurred_more_tex, v_screen);
     vec4 diff = blurred - color;
     diff = sign(diff) * max(vec4(0.0), abs(diff) - 0.12);
     out_color = 0.55 * blurred_more
                 + (0.62 + blurred_more) * mix(color - diff, blurred, blur);
-    if (eyes) {
+    if (kEyes) {
       vec4 slight_blurred = textureProj(slight_blurred_tex, v_screen);
       vec4 diff_eye = blurred - color;
       diff_eye = sign(diff_eye) * max(vec4(0.0), abs(diff_eye) - 0.06);

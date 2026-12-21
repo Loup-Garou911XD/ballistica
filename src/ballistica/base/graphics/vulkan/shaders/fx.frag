@@ -24,6 +24,9 @@ layout(push_constant) uniform PushConstants {
   vec4 mode;
 } pc;
 
+// Set per pipeline (RendererVK::kFxMaskUV2).
+layout(constant_id = 0) const bool kMaskUV2 = true;
+
 layout(set = 0, binding = 0) uniform sampler2D color_tex;
 layout(set = 1, binding = 0) uniform sampler2D mask_uv2_tex;
 
@@ -34,7 +37,7 @@ layout(location = 2) in vec2 v_shadow_uv[3];
 layout(location = 0) out vec4 out_color;
 
 void main() {
-  float mask_uv2 = texture(mask_uv2_tex, v_uv2).a;
+  float mask_uv2 = kMaskUV2 ? texture(mask_uv2_tex, v_uv2).a : 1.0;
 
   // Glow: a blurred, premultiplied, additive copy (alpha 0).
   if (pc.mode.z != 0.0) {

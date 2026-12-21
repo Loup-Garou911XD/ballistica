@@ -19,10 +19,11 @@ and Higher quality work: the camera buffer, its blur chain,
 post-processing (depth of field, distortion, eyes), shields, and
 overlay sprites and smoke.
 
-Milestone 3 (performance) is in progress. Done so far: GPU frame
-timing, precise image barriers, reusable dynamic mesh buffers, and
-texture and render-target setup batched into each frame's submit
-instead of waiting on the GPU. See "Performance" below for numbers.
+Milestone 3 (performance) is done: GPU frame timing, precise image
+barriers, reusable dynamic mesh buffers, uploads batched into each
+frame's submit, specialization constants in place of run-time feature
+switches, and attachment load and store ops that skip needless memory
+traffic. See "Performance" below for numbers.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -293,6 +294,27 @@ figures are averages of alternating runs):
   for resources the frame hasn't touched yet, because it runs before
   everything the frame records.
 
+- Specialization constants (below) also cover the colorize program's
+  mask and the fx program's uv2 mask: unmasked draws skip the read.
+- The object program used to be one shader for every feature
+  combination: it always sampled the colorize mask and the reflection
+  cube map, and branched on light/shadow at run time, on the theory
+  that a few extra texture reads were cheaper than more pipelines.
+  On Intel that theory failed badly: per-draw GPU timing showed the
+  sky taking 101us against GL's 42us. Reflection, light/shadow and
+  colorize are now specialization constants (`Material::features`,
+  part of the pipeline key), so each pipeline compiles only what it
+  uses, the way GL builds a program per combination. The post-process
+  program does the same for its Higher-quality and eyes paths. Intel
+  menu: camera pass 160 to 87us, 2,180 to 2,630 fps. This adds only a
+  handful of pipelines.
+- A pass the engine starts without a clear will cover the whole
+  target, so its color load is `DONT_CARE` rather than `LOAD`, and
+  depth nothing samples is not stored (`DONT_CARE`). A resumed pass
+  still loads, and if a target whose depth was dropped gets resumed,
+  its depth restarts from a clear. This measured as a wash on both
+  desktop GPUs here but saves real bandwidth on tiled mobile GPUs.
+
 Looked at and left alone:
 
 - Device-local mesh buffers with staging: VMA already places the
@@ -302,16 +324,37 @@ Looked at and left alone:
 - A pipeline cache: about ten pipelines get created in all, about 1ms
   together, and the NVIDIA driver keeps its own disk cache.
 
-Where things stand, menu, release build (fps):
+Where things stand, release builds, fps, same GPU for both renderers
+(gameplay is the average of three alternating stress-test runs; the
+replay is a recorded game played back, which is repeatable):
 
-| GPU | GL | Vulkan |
-| --- | --- | --- |
-| NVIDIA RTX 3050 Laptop (X11) | about 3,000 | about 4,450 |
-| Intel Iris Xe (Wayland) | about 2,650 | about 2,200 |
+| Scene | GPU | GL | Vulkan | |
+| --- | --- | --- | --- | --- |
+| Menu | NVIDIA RTX 3050 Laptop (X11) | 3,018 | 4,487 | +49% |
+| Gameplay | NVIDIA | 2,413 | 4,054 | +68% |
+| Menu | Intel Iris Xe (Wayland) | 2,646 | 2,773 | +5% |
+| Replay | Intel | 3,116 | 3,015 | -3% |
+| Gameplay | Intel | 2,219 | 2,161 | -3% (runs vary by 30%) |
 
-Intel is GPU-bound at about 400us per frame. Vulkan begins rendering 9
-times a frame where GL binds a framebuffer 5 times; extra passes and
-their load and store operations are the next thing to look at there.
+On NVIDIA, Vulkan is well ahead and its render thread does under half
+of GL's CPU work. On Intel the two are level: the GPU still idles a
+little between frames, and three frames in flight closed the replay gap
+(3,155 fps) but would add a frame of input lag whenever the GPU is the
+bottleneck, so it stays at two. Mesa's Vulkan driver also spends a bit
+more CPU per draw recording commands than its GL driver does.
+
+Profiling tools that worked:
+
+- `BA_RENDER_PROFILE=1` for CPU and whole-frame GPU time.
+- Mesa's `INTEL_MEASURE=renderpass,file=out.csv,start=20000,count=200`
+  gives per-draw GPU times from both the Vulkan (anv) and GL (iris)
+  drivers on Intel, which makes draw-by-draw comparisons with GL
+  possible. That's how the object shader cost turned up.
+- `gdb` stack sampling (`thread apply all bt` on a timer) for CPU when
+  `perf` isn't installed.
+- Counting begins: Vulkan's "target begins" also counts the blur steps
+  and resumed passes, which GL's count leaves out; both do the same
+  passes.
 
 ### Automation screenshots
 
@@ -386,10 +429,10 @@ Seen on GL too while testing, so not treated as renderer bugs:
    consider moving the backend-independent transform and scissor
    command handling (now duplicated in `RendererGL` and `RendererVK`)
    into `Renderer`.
-3. Performance (in progress). Done: GPU timing, precise barriers,
-   reusable dynamic buffers, batched uploads. Next: the extra render
-   passes on Intel (9 begins a frame against GL's 5) and their load and
-   store operations.
+3. Performance: done. GPU timing, precise barriers, reusable dynamic
+   buffers, batched uploads, specialization constants, attachment
+   load and store ops. Vulkan leads GL by half or more on NVIDIA and is
+   level with it on Intel.
 4. Platforms: Windows, Android, and MoltenVK on Apple.
 5. Optional ray tracing (`VK_KHR_ray_query` and acceleration
    structures) once parity is reached.

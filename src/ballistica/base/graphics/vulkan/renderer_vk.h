@@ -266,6 +266,17 @@ class RendererVK : public Renderer {
 
   /// What the current shading type asks for, as far as our programs
   /// can deliver it.
+  /// Program features, baked into pipelines as fragment-shader
+  /// specialization constants (bit i is constant i) so unused texture
+  /// reads compile away; GL builds a program per combination.
+  static constexpr uint32_t kObjectReflect = 1;
+  static constexpr uint32_t kObjectLightShadow = 2;
+  static constexpr uint32_t kObjectColorize = 4;
+  static constexpr uint32_t kPostProcessHigher = 1;
+  static constexpr uint32_t kPostProcessEyes = 2;
+  static constexpr uint32_t kColorizeMasked = 1;
+  static constexpr uint32_t kFxMaskUV2 = 1;
+
   struct Material {
     Program program{Program::kSimple};
     BlendMode blend{BlendMode::kNone};
@@ -279,6 +290,8 @@ class RendererVK : public Renderer {
     VkDescriptorSet sets[kSlotCount]{};
     /// Object program: positions are already in world space.
     bool world_space{};
+    /// Which optional parts the program uses (kObjectReflect and so on).
+    uint32_t features{};
     /// The program's push constants past color. For the object program
     /// the light/shadow matrix is filled in at draw time.
     PushConstants::Extra extra{};
@@ -333,7 +346,9 @@ class RendererVK : public Renderer {
   void Destroy_(const DeferredDelete& d);
 
   // Rendering scopes.
-  void BeginRendering_(RenderTargetVK* target, bool clear_color,
+  /// Start drawing into `target`. `fresh` is a new pass the engine asked
+  /// for (DrawBegin); otherwise we're resuming one that got interrupted.
+  void BeginRendering_(RenderTargetVK* target, bool fresh, bool clear_color,
                        const float* clear_rgba, bool clear_depth);
   void EndRendering_();
   /// Make sure we're drawing into this target; returns false if we
@@ -348,7 +363,7 @@ class RendererVK : public Renderer {
                  uint32_t element_count, bool lines);
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
-                    VkFormat depth_format) -> VkPipeline;
+                    VkFormat depth_format, uint32_t features) -> VkPipeline;
   auto TextureSet_(const TextureAsset* t) -> VkDescriptorSet;
   /// The light/shadow buffer objects sample; null for none.
   auto LightShadowSet_(LightShadowType type) -> VkDescriptorSet;
