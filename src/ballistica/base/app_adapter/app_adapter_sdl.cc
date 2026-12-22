@@ -313,11 +313,70 @@ auto AppAdapterSDL::CreateHardwareCursor_() -> SDL_Cursor* {
   return cursor;
 }
 
+#if BA_ENABLE_VULKAN
+namespace {
+
+auto RayTracingFromAppConfig() -> RendererVK::RayTracingSettings {
+  auto* config = g_base->app_config;
+  RendererVK::RayTracingSettings out;
+  out.shadows = config->Resolve(AppConfig::BoolID::kRayTracedShadows);
+  out.ao = config->Resolve(AppConfig::BoolID::kRayTracedAO);
+  out.shadow_strength =
+      config->Resolve(AppConfig::FloatID::kRayTracedShadowStrength);
+  out.ao_strength = config->Resolve(AppConfig::FloatID::kRayTracedAOStrength);
+  out.ao_radius = config->Resolve(AppConfig::FloatID::kRayTracedAORadius);
+  std::string quality =
+      config->Resolve(AppConfig::StringID::kRayTracedAOQuality);
+  out.ao_rays = quality == "Low" ? 3 : quality == "High" ? 12 : 6;
+  return out;
+}
+
+/// Whether to make a Vulkan window: BA_RENDERER if set, else the
+/// 'Renderer' setting, falling back to OpenGL (with a warning) when
+/// Vulkan can't run here, so a setting can't leave the game unable to
+/// start.
+auto WantVulkan(const std::string& renderer_setting) -> bool {
+  if (auto env = g_core->platform->GetEnv("BA_RENDERER")) {
+    return *env == "vulkan";
+  }
+  if (renderer_setting != "Vulkan") {
+    return false;
+  }
+  bool ok{};
+  std::string why;
+  if (SDL_Vulkan_LoadLibrary(nullptr)) {
+    ok = RendererVK::CanRun(reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                                SDL_Vulkan_GetVkGetInstanceProcAddr()),
+                            &why);
+    // (The window loads it again for itself.)
+    SDL_Vulkan_UnloadLibrary();
+  } else {
+    why = SDL_GetError();
+  }
+  if (!ok) {
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kWarning,
+        "Vulkan is not available here (" + why + "); using OpenGL.");
+  }
+  return ok;
+}
+
+}  // namespace
+#endif  // BA_ENABLE_VULKAN
+
 /// Our particular flavor of graphics settings.
 struct AppAdapterSDL::GraphicsSettings_ : public GraphicsSettings {
   bool fullscreen = g_base->app_config->Resolve(AppConfig::BoolID::kFullscreen);
   VSyncRequest vsync = g_base->graphics->VSyncFromAppConfig();
   int max_fps = g_base->app_config->Resolve(AppConfig::IntID::kMaxFPS);
+#if BA_ENABLE_VULKAN
+  // Renderer and GPU only matter when the window is made.
+  std::string renderer =
+      g_base->app_config->Resolve(AppConfig::StringID::kRenderer);
+  std::string vulkan_device =
+      g_base->app_config->Resolve(AppConfig::StringID::kVulkanDevice);
+  RendererVK::RayTracingSettings ray_tracing = RayTracingFromAppConfig();
+#endif
 };
 
 auto AppAdapterSDL::GetGraphicsSettings() -> GraphicsSettings* {
@@ -386,8 +445,9 @@ void AppAdapterSDL::ApplyGraphicsSettings(
   if (use_vulkan_) {
 #if BA_ENABLE_VULKAN
     // No GL swap interval here; it's the swapchain's present mode.
-    vsync_actually_enabled_ =
-        static_cast<RendererVK*>(graphics_server->renderer())->SetVSync(vsync);
+    auto* renderer = static_cast<RendererVK*>(graphics_server->renderer());
+    vsync_actually_enabled_ = renderer->SetVSync(vsync);
+    renderer->SetRayTracingSettings(settings->ray_tracing);
 #endif
     vsync_ = vsync;
   } else if (vsync != vsync_) {
@@ -1378,9 +1438,7 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
     offscreen = OffscreenGLWindows::Requested();
 #endif
 #if BA_ENABLE_VULKAN
-    if (auto renderer_env = g_core->platform->GetEnv("BA_RENDERER")) {
-      use_vulkan_ = (*renderer_env == "vulkan") && !offscreen;
-    }
+    use_vulkan_ = !offscreen && WantVulkan(settings->renderer);
 #endif
     SDL_WindowFlags flags =
         SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE;
@@ -1524,6 +1582,9 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
           }
           return surface;
         };
+        if (settings->vulkan_device != "Auto") {
+          provider.device_name = settings->vulkan_device;
+        }
         gs->set_renderer(new RendererVK(std::move(provider)));
       } else {
         gs->set_renderer(new RendererGL());

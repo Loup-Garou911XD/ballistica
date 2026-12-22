@@ -7,6 +7,8 @@ page is authored here, its controls keep their values in typed page
 state mirroring the config, and each change is a typed local action
 that writes the config.
 
+The renderer rows only show where they apply (see _renderer_rows()).
+
 Fullscreen is the odd one out: it can change behind the page's back (a
 hotkey, the OS window controls), so the controller polls it (see
 :meth:`GraphicsSettingsController.poll_page_state`). Its native calls
@@ -30,6 +32,17 @@ from bacommon.langstr import LangStrSpecValue
 import bauiv1 as bui
 from bauiv1lib import _commonassets
 from bauiv1lib import _classicassets
+from bauiv1lib.settings._graphicsrenderer import (
+    RendererChoice,
+    AOQuality,
+    RAY_STRENGTH_INCREMENT,
+    RAY_RADIUS_INCREMENT,
+    DEVICE_AUTO,
+    renderer_label,
+    ao_quality_label,
+    device_choices,
+    snap_ray_value,
+)
 from bauiv1lib.docui import TypedDocUIController
 
 if TYPE_CHECKING:
@@ -169,6 +182,17 @@ class GraphicsState(DocUIState, state_id='settings.graphics'):
     #: (Android only).
     thermal_throttling: Annotated[bool, IOAttrs('tt')] = True
 
+    renderer: Annotated[RendererChoice, IOAttrs('rn')] = RendererChoice.AUTO
+
+    #: 'Auto' or a GPU name (see device_choices()).
+    vulkan_device: Annotated[str, IOAttrs('vd')] = DEVICE_AUTO
+    ray_shadows: Annotated[bool, IOAttrs('rts')] = False
+    ray_shadow_strength: Annotated[float, IOAttrs('rtss')] = 0.4
+    ray_ao: Annotated[bool, IOAttrs('rta')] = False
+    ray_ao_strength: Annotated[float, IOAttrs('rtas')] = 0.7
+    ray_ao_radius: Annotated[float, IOAttrs('rtar')] = 1.0
+    ray_ao_quality: Annotated[AOQuality, IOAttrs('rtaq')] = AOQuality.MEDIUM
+
 
 #: Config key for each state field that is a plain config mirror (its
 #: wire value is its config value). Built from typed field lookups so a
@@ -179,6 +203,16 @@ _CONFIG_KEYS: dict[str, str] = {
     GraphicsState.key(lambda s: s.msaa): 'MSAA',
     GraphicsState.key(lambda s: s.show_fps): 'Show FPS',
     GraphicsState.key(lambda s: s.thermal_throttling): 'Thermal Throttling',
+    GraphicsState.key(lambda s: s.renderer): 'Renderer',
+    GraphicsState.key(lambda s: s.vulkan_device): 'Vulkan Device',
+    GraphicsState.key(lambda s: s.ray_shadows): 'Ray Traced Shadows',
+    GraphicsState.key(
+        lambda s: s.ray_shadow_strength
+    ): 'Ray Traced Shadow Strength',
+    GraphicsState.key(lambda s: s.ray_ao): 'Ray Traced AO',
+    GraphicsState.key(lambda s: s.ray_ao_strength): 'Ray Traced AO Strength',
+    GraphicsState.key(lambda s: s.ray_ao_radius): 'Ray Traced AO Radius',
+    GraphicsState.key(lambda s: s.ray_ao_quality): 'Ray Traced AO Quality',
 }
 
 
@@ -260,6 +294,7 @@ class GraphicsSettingsController(
         # Likewise logic-thread-only, and fixed for a given renderer.
         # Empty where MSAA isn't user-configurable (no row then).
         self._msaa_sample_counts = bui.get_msaa_sample_counts()
+        self._renderer_info = bui.get_renderer_info()
 
     @override
     @classmethod
@@ -395,6 +430,33 @@ class GraphicsSettingsController(
                 float(config.resolve('Custom Screen Insets'))
             ),
             thermal_throttling=bool(config.resolve('Thermal Throttling')),
+            renderer=_enum_from_config(
+                RendererChoice, 'Renderer', RendererChoice.AUTO
+            ),
+            vulkan_device=str(config.resolve('Vulkan Device')),
+            ray_shadows=bool(config.resolve('Ray Traced Shadows')),
+            ray_shadow_strength=snap_ray_value(
+                config.resolve('Ray Traced Shadow Strength'),
+                0.0,
+                1.0,
+                RAY_STRENGTH_INCREMENT,
+            ),
+            ray_ao=bool(config.resolve('Ray Traced AO')),
+            ray_ao_strength=snap_ray_value(
+                config.resolve('Ray Traced AO Strength'),
+                0.0,
+                1.0,
+                RAY_STRENGTH_INCREMENT,
+            ),
+            ray_ao_radius=snap_ray_value(
+                config.resolve('Ray Traced AO Radius'),
+                0.25,
+                2.0,
+                RAY_RADIUS_INCREMENT,
+            ),
+            ray_ao_quality=_enum_from_config(
+                AOQuality, 'Ray Traced AO Quality', AOQuality.MEDIUM
+            ),
         )
 
         rows: list[dui2.Row] = []
@@ -515,6 +577,7 @@ class GraphicsSettingsController(
                     disabled=state.screen_insets is ScreenInsets.AUTO,
                 ),
             ]
+        rows += self._renderer_rows(state, apply)
         # The thermal frame-rate back-off only exists on Android.
         assert bui.app.classic is not None
         if bui.app.classic.platform == 'android':
@@ -535,6 +598,118 @@ class GraphicsSettingsController(
                 center_vertically=True,
             )
         )
+
+    def _renderer_rows(
+        self, state: GraphicsState, apply: dui2.Local
+    ) -> list[dui2.Row]:
+        """Rows for the renderer and its Vulkan features.
+
+        The renderer choice shows in builds with Vulkan support, the
+        rest while running on Vulkan. Labels are plain English until the
+        asset package has strings for them.
+        """
+        info = self._renderer_info
+        backend: str = info['backend']
+        device: str = info['device']
+        if not info['renderer_choice']:
+            return []
+        gstate = GraphicsState
+        lit = LangStrSpecValue.literal
+        next_launch = lit('Takes effect the next time the game starts.')
+        rows: list[dui2.Row] = [
+            gstate.choice_row(
+                lambda s: s.renderer,
+                choice_label=renderer_label,
+                label=lit('Renderer'),
+                footnote=lit(
+                    f'Now using {backend}.'
+                    ' Takes effect the next time the game starts.'
+                ),
+                on_change=apply,
+            )
+        ]
+        if backend != 'Vulkan':
+            return rows
+
+        devices: list[str] = info['devices']
+        if len(devices) > 1:
+            choices = device_choices(devices)
+            if state.vulkan_device not in {c[0] for c in choices}:
+                state.vulkan_device = DEVICE_AUTO
+            rows.append(
+                gstate.choice_row(
+                    lambda s: s.vulkan_device,
+                    choices=choices,
+                    label=lit('GPU'),
+                    footnote=next_launch,
+                    on_change=apply,
+                )
+            )
+
+        # Shown but greyed out where the GPU can't do it, so players
+        # know it exists.
+        unsupported = not info['ray_tracing']
+        unsupported_note = (
+            lit(f'{device} has no ray tracing support.')
+            if unsupported
+            else None
+        )
+        rows += [
+            gstate.checkbox_row(
+                lambda s: s.ray_shadows,
+                label=lit('Ray-Traced Shadows'),
+                footnote=unsupported_note,
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.slider_row(
+                lambda s: s.ray_shadow_strength,
+                min_value=0.0,
+                max_value=1.0,
+                increment=RAY_STRENGTH_INCREMENT,
+                as_percent=True,
+                label=lit('Shadow Strength'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.checkbox_row(
+                lambda s: s.ray_ao,
+                label=lit('Ray-Traced Ambient Occlusion'),
+                footnote=lit(
+                    'Darkens corners and contact points. Costs more'
+                    ' than shadows.'
+                ),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.slider_row(
+                lambda s: s.ray_ao_strength,
+                min_value=0.0,
+                max_value=1.0,
+                increment=RAY_STRENGTH_INCREMENT,
+                as_percent=True,
+                label=lit('Occlusion Strength'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.slider_row(
+                lambda s: s.ray_ao_radius,
+                min_value=0.25,
+                max_value=2.0,
+                increment=RAY_RADIUS_INCREMENT,
+                label=lit('Occlusion Radius'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.choice_row(
+                lambda s: s.ray_ao_quality,
+                choice_label=ao_quality_label,
+                label=lit('Occlusion Quality'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+        ]
+        return rows
 
 
 def _enum_from_config[E: Enum](enumtype: type[E], key: str, fallback: E) -> E:

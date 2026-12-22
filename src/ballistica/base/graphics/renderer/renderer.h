@@ -112,6 +112,18 @@ class Renderer {
   /// this hardware, ascending. Only valid once loaded.
   virtual auto GetMSAASampleCounts() -> std::vector<int> = 0;
 
+  /// The graphics API in use, as the 'Renderer' setting names it
+  /// ('OpenGL' or 'Vulkan').
+  virtual auto GetBackendName() -> std::string = 0;
+
+  /// GPUs the user can choose between for the next launch, and the one in
+  /// use; empty where there's no choice. Only valid once loaded.
+  virtual auto GetDeviceNames() -> std::vector<std::string> { return {}; }
+  virtual auto GetDeviceName() -> std::string { return {}; }
+
+  /// Whether ray-traced effects can be turned on.
+  virtual auto SupportsRayTracing() -> bool { return false; }
+
   /// Read back the frame just drawn for a screenshot: RGBA, top row
   /// first, with `content_only` set if the image holds just the content
   /// region. Called after the frame is submitted. Returns false to leave

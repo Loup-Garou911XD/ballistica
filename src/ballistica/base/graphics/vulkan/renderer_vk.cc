@@ -912,7 +912,7 @@ RendererVK::RendererVK(SurfaceProvider surface_provider) {
   if (surface_ == VK_NULL_HANDLE) {
     FatalError("Unable to create a Vulkan surface for the window.");
   }
-  PickPhysicalDevice_();
+  PickPhysicalDevice_(surface_provider.device_name);
   CreateDevice_();
 #if BA_ENABLE_AUTOMATION
   // Captures read the backing target, which GraphicsServer::ApplySettings
@@ -997,6 +997,67 @@ RendererVK::~RendererVK() {
     }
   }
   vkDestroyInstance(instance_, nullptr);
+}
+
+auto RendererVK::CanRun(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+                        std::string* why) -> bool {
+  std::string missing;
+  if (!LoadVulkanLoaderFunctions(get_instance_proc_addr, &missing)) {
+    *why = "no usable loader (missing " + missing + ")";
+    return false;
+  }
+  uint32_t count{};
+  vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+  std::vector<VkExtensionProperties> props(count);
+  vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data());
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.apiVersion = VK_API_VERSION_1_3;
+  VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  info.pApplicationInfo = &app;
+  // (See CreateInstance_.)
+  const char* portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+  if (HasExtension(props, portability)) {
+    info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    info.enabledExtensionCount = 1;
+    info.ppEnabledExtensionNames = &portability;
+  }
+  VkInstance instance{};
+  VkResult result = vkCreateInstance(&info, nullptr, &instance);
+  if (result != VK_SUCCESS) {
+    *why = "vkCreateInstance failed (" + std::to_string(result) + ")";
+    return false;
+  }
+  bool usable{};
+  // Without surface extensions their functions are missing; only the
+  // device queries matter here.
+  LoadVulkanInstanceFunctions(instance, &missing);
+  if (vkDestroyInstance == nullptr || vkEnumeratePhysicalDevices == nullptr
+      || vkGetPhysicalDeviceProperties == nullptr
+      || vkEnumerateDeviceExtensionProperties == nullptr) {
+    *why = "the loader lacks device queries";
+  } else if (vkGetPhysicalDeviceFeatures2 == nullptr) {
+    *why = "the loader is older than Vulkan 1.1";
+  } else {
+    *why = "no device with Vulkan 1.1 and the features we need";
+    vkEnumeratePhysicalDevices(instance, &count, nullptr);
+    std::vector<VkPhysicalDevice> devices(count);
+    vkEnumeratePhysicalDevices(instance, &count, devices.data());
+    for (auto device : devices) {
+      VkPhysicalDeviceProperties dprops;
+      vkGetPhysicalDeviceProperties(device, &dprops);
+      bool core13{};
+      if (dprops.apiVersion >= VK_API_VERSION_1_1
+          && HasExtension(DeviceExtensions(device),
+                          VK_KHR_SWAPCHAIN_EXTENSION_NAME)
+          && DeviceHasFeatures(device, dprops.apiVersion, true, &core13)) {
+        usable = true;
+      }
+    }
+  }
+  if (vkDestroyInstance != nullptr) {
+    vkDestroyInstance(instance, nullptr);
+  }
+  return usable;
 }
 
 void RendererVK::CreateInstance_(const SurfaceProvider& provider) {
@@ -1116,13 +1177,14 @@ void RendererVK::CreateInstance_(const SurfaceProvider& provider) {
   }
 }
 
-void RendererVK::PickPhysicalDevice_() {
+void RendererVK::PickPhysicalDevice_(const std::string& preferred) {
   uint32_t count{};
   vkEnumeratePhysicalDevices(instance_, &count, nullptr);
   std::vector<VkPhysicalDevice> devices(count);
   vkEnumeratePhysicalDevices(instance_, &count, devices.data());
 
-  // BA_VULKAN_DEVICE=<index> picks a device outright.
+  // BA_VULKAN_DEVICE=<index> picks a device outright; otherwise the
+  // preferred one wins if usable.
   int forced = -1;
   if (auto env = g_core->platform->GetEnv("BA_VULKAN_DEVICE")) {
     forced = static_cast<int>(strtol(env->c_str(), nullptr, 10));
@@ -1172,11 +1234,15 @@ void RendererVK::PickPhysicalDevice_() {
         || props.limits.maxBoundDescriptorSets < kSlotCount + 1) {
       continue;
     }
+    device_names_.emplace_back(props.deviceName);
     int score = 1;
     if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
       score = 3;
     } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
       score = 2;
+    }
+    if (!preferred.empty() && preferred == props.deviceName) {
+      score = 50;
     }
     if (static_cast<int>(i) == forced) {
       score = 100;
@@ -2867,7 +2933,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   uint32_t features = material_.features;
   // Only the main view's world goes into the scene (texture views have
   // their own worlds around the origin), and not its mirrored copy.
-  if (ray_tracing_ && program == Program::kObject && pass_ != nullptr
+  if (ray_features_ != 0 && program == Program::kObject && pass_ != nullptr
       && pass_->type() == RenderPass::Type::kBeautyPass
       && view_data() == main_view_data() && !drawing_reflection()) {
     features |= ray_features_;
@@ -3344,8 +3410,12 @@ void RendererVK::BindFrameUniforms_() {
   u.cam_pos[1] = p.y;
   u.cam_pos[2] = p.z;
   u.cam_pos[3] = 1.0f;
-  if (ray_tracing_) {
+  if (ray_features_ != 0) {
     ComputeSunDirection_(u.sun_dir);
+    u.ray_params[0] = 1.0f - ray_settings_.shadow_strength;
+    u.ray_params[1] = ray_settings_.ao_strength;
+    u.ray_params[2] = ray_settings_.ao_radius;
+    u.ray_params[3] = static_cast<float>(ray_settings_.ao_rays);
   }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {
     return;

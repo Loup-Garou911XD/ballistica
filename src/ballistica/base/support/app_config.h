@@ -32,6 +32,9 @@ class AppConfig {
     kCustomScreenInsets,
     kDevConsoleButtonSize,
     kDevConsoleButtonOpacity,
+    kRayTracedShadowStrength,
+    kRayTracedAOStrength,
+    kRayTracedAORadius,
     kLast  // Sentinel.
   };
 
@@ -56,6 +59,9 @@ class AppConfig {
     kDevConsoleButtonStyle,
     kDevConsoleButtonAnchor,
     kMSAA,
+    kRenderer,
+    kVulkanDevice,
+    kRayTracedAOQuality,
     kLast  // Sentinel.
   };
 
@@ -88,6 +94,8 @@ class AppConfig {
     kHighlightPotentialTokenPurchases,
     kUseNativePythonREPL,
     kDisableXInput,
+    kRayTracedShadows,
+    kRayTracedAO,
     kLast  // Sentinel.
   };
 

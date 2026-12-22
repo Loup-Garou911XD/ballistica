@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "ballistica/base/app_adapter/app_adapter.h"
 #include "ballistica/base/graphics/graphics_server.h"
 #include "ballistica/base/graphics/vulkan/renderer_vk.h"
 #include "ballistica/core/core.h"
@@ -44,9 +46,13 @@ const char* const kRayExtensions[] = {
 /// scene rather than rebuilt every frame.
 constexpr int kMaxRayRebuilds = 8;
 
-auto EnvOn(const char* name) -> bool {
+/// An environment variable's on/off override, if it's set.
+auto EnvToggle(const char* name) -> std::optional<bool> {
   auto env = g_core->platform->GetEnv(name);
-  return env && *env != "0";
+  if (!env) {
+    return std::nullopt;
+  }
+  return *env != "0";
 }
 
 auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
@@ -70,16 +76,15 @@ void MemoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage,
 }  // namespace
 
 auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
-  uint32_t features = (EnvOn("BA_VULKAN_RT_SHADOWS") ? kObjectRayShadows : 0)
-                      | (EnvOn("BA_VULKAN_RT_AO") ? kObjectRayAO : 0);
-  if (features == 0) {
-    return false;
-  }
   auto fail = [](const char* why) {
-    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
-                         std::string("Vulkan ray tracing off: ") + why);
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
+                         std::string("Vulkan ray tracing unavailable: ") + why);
     return false;
   };
+  // BA_VULKAN_RAY_TRACING=0 skips it all (against driver trouble).
+  if (EnvToggle("BA_VULKAN_RAY_TRACING") == false) {
+    return fail("turned off by BA_VULKAN_RAY_TRACING=0.");
+  }
   if (!core13_) {
     return fail("needs a Vulkan 1.3 device.");
   }
@@ -126,13 +131,37 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
 
   extensions->insert(extensions->end(), std::begin(kRayExtensions),
                      std::end(kRayExtensions));
-  ray_features_ = features;
-  g_core->logging->Log(
-      LogName::kBaGraphics, LogLevel::kInfo,
-      std::string("Vulkan ray tracing on:")
-          + (features & kObjectRayShadows ? " shadows" : "")
-          + (features & kObjectRayAO ? " ambient-occlusion" : "") + ".");
+  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
+                       "Vulkan ray tracing available.");
   return true;
+}
+
+void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
+  assert(g_base->app_adapter->InGraphicsContext());
+  ray_settings_ = settings;
+  static const auto shadows_env = EnvToggle("BA_VULKAN_RT_SHADOWS");
+  static const auto ao_env = EnvToggle("BA_VULKAN_RT_AO");
+  ray_settings_.shadows = shadows_env.value_or(settings.shadows);
+  ray_settings_.ao = ao_env.value_or(settings.ao);
+  ray_settings_.shadow_strength =
+      std::clamp(settings.shadow_strength, 0.0f, 1.0f);
+  ray_settings_.ao_strength = std::clamp(settings.ao_strength, 0.0f, 1.0f);
+  ray_settings_.ao_radius = std::clamp(settings.ao_radius, 0.1f, 4.0f);
+  ray_settings_.ao_rays = std::clamp(settings.ao_rays, 1, 16);
+  uint32_t features = 0;
+  if (ray_tracing_) {
+    features = (ray_settings_.shadows ? kObjectRayShadows : 0)
+               | (ray_settings_.ao ? kObjectRayAO : 0);
+  }
+  if (features != ray_features_) {
+    ray_features_ = features;
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kInfo,
+        std::string("Vulkan ray-traced effects:")
+            + (features & kObjectRayShadows ? " shadows" : "")
+            + (features & kObjectRayAO ? " ambient-occlusion" : "")
+            + (features == 0 ? " none" : "") + ".");
+  }
 }
 
 auto RendererVK::CreateDeviceBuffer_(VkDeviceSize size,

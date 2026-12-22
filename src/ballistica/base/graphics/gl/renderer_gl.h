@@ -146,6 +146,7 @@ class RendererGL : public Renderer {
   auto GetAutoGraphicsQuality() -> GraphicsQuality override;
   auto GetAutoTextureQuality() -> TextureQuality override;
   auto GetMSAASampleCounts() -> std::vector<int> override;
+  auto GetBackendName() -> std::string override { return "OpenGL"; }
 
 #if BA_PLATFORM_ANDROID
   std::string GetAutoAndroidRes() override;

@@ -197,6 +197,16 @@ void AppConfig::SetupEntries_() {
   float_entries_[FloatID::kDevConsoleButtonOpacity] =
       FloatEntry("Dev Console Button Opacity", 1.0f);
 
+  // Vulkan ray tracing (see the 'Ray Traced Shadows' and 'Ray Traced AO'
+  // bools): how much full shadow darkens (0-1), how much full occlusion
+  // darkens (0-1), and how far occlusion rays look (world units).
+  float_entries_[FloatID::kRayTracedShadowStrength] =
+      FloatEntry("Ray Traced Shadow Strength", 0.4f);
+  float_entries_[FloatID::kRayTracedAOStrength] =
+      FloatEntry("Ray Traced AO Strength", 0.7f);
+  float_entries_[FloatID::kRayTracedAORadius] =
+      FloatEntry("Ray Traced AO Radius", 1.0f);
+
   optional_float_entries_[OptionalFloatID::kIdleExitMinutes] =
       OptionalFloatEntry("Idle Exit Minutes", std::optional<float>());
   // Custom dev-console button center (virtual-screen coords; set by
@@ -219,6 +229,21 @@ void AppConfig::SetupEntries_() {
   // 'Auto', 'Off', or a sample count such as '4'. See
   // Graphics::MSAAFromAppConfig().
   string_entries_[StringID::kMSAA] = StringEntry("MSAA", "Auto");
+
+  // 'Auto', 'OpenGL' or 'Vulkan' (Auto is OpenGL for now). Read once,
+  // when the window is made; BA_RENDERER overrides it. Builds without
+  // Vulkan always use OpenGL.
+  string_entries_[StringID::kRenderer] = StringEntry("Renderer", "Auto");
+
+  // 'Auto' or a Vulkan device name; read at launch. BA_VULKAN_DEVICE
+  // overrides it.
+  string_entries_[StringID::kVulkanDevice] =
+      StringEntry("Vulkan Device", "Auto");
+
+  // 'Low', 'Medium' or 'High': rays per pixel for ray-traced ambient
+  // occlusion.
+  string_entries_[StringID::kRayTracedAOQuality] =
+      StringEntry("Ray Traced AO Quality", "Medium");
   string_entries_[StringID::kVRHeadRelativeAudio] =
       StringEntry("VR Head Relative Audio", "Auto");
   string_entries_[StringID::kMacControllerSubsystem] =
@@ -303,6 +328,12 @@ void AppConfig::SetupEntries_() {
   // here anyway so it shows up in builtin-keys, resolve(), etc. Keep this
   // default synced with the one there.
   bool_entries_[BoolID::kDisableXInput] = BoolEntry("Disable XInput", false);
+
+  // Vulkan ray-traced effects, on devices with ray queries.
+  // BA_VULKAN_RT_SHADOWS and BA_VULKAN_RT_AO override them.
+  bool_entries_[BoolID::kRayTracedShadows] =
+      BoolEntry("Ray Traced Shadows", false);
+  bool_entries_[BoolID::kRayTracedAO] = BoolEntry("Ray Traced AO", false);
 
   // Now add everything to our name map and make sure all is kosher.
   CompleteMap_(float_entries_);

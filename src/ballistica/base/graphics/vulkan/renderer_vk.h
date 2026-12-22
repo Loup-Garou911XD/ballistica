@@ -68,14 +68,44 @@ class RendererVK : public Renderer {
     /// The Vulkan loader's entry point (the window system loads it), or
     /// null if there's no loader.
     PFN_vkGetInstanceProcAddr get_instance_proc_addr{};
+    /// Name of the GPU to use if it's usable ('Vulkan Device' setting);
+    /// empty to pick the best one.
+    std::string device_name;
+  };
+
+  /// The ray-traced effects and how they look (see the 'Ray Traced ...'
+  /// settings in AppConfig).
+  struct RayTracingSettings {
+    bool shadows{};
+    bool ao{};
+    /// How much full shadow and full occlusion darken (0-1).
+    float shadow_strength{0.4f};
+    float ao_strength{0.7f};
+    /// How far occlusion rays look, in world units.
+    float ao_radius{1.0f};
+    int ao_rays{6};
   };
 
   explicit RendererVK(SurfaceProvider surface_provider);
+
+  /// Whether this loader has a device we could probably run on (Vulkan
+  /// 1.1 or newer with the features we need), checked with a throwaway
+  /// instance before committing to a Vulkan window. Can't tell whether
+  /// the device presents to the window, which needs the window. Sets
+  /// `why` when not.
+  static auto CanRun(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+                     std::string* why) -> bool;
+
   ~RendererVK() override;
 
   /// Pick the swapchain present mode for a vsync setting; takes effect
   /// on the next frame. Returns whether vsync is on.
   auto SetVSync(VSync vsync) -> bool;
+
+  /// Takes effect on the next frame. Effects the device can't do stay
+  /// off, and BA_VULKAN_RT_SHADOWS and BA_VULKAN_RT_AO override the
+  /// toggles.
+  void SetRayTracingSettings(const RayTracingSettings& settings);
 
   void Load() override;
   void Unload() override;
@@ -84,6 +114,14 @@ class RendererVK : public Renderer {
   auto GetAutoGraphicsQuality() -> GraphicsQuality override;
   auto GetAutoTextureQuality() -> TextureQuality override;
   auto GetMSAASampleCounts() -> std::vector<int> override;
+  auto GetBackendName() -> std::string override { return "Vulkan"; }
+  auto GetDeviceNames() -> std::vector<std::string> override {
+    return device_names_;
+  }
+  auto GetDeviceName() -> std::string override {
+    return device_props_.deviceName;
+  }
+  auto SupportsRayTracing() -> bool override { return ray_tracing_; }
 
   /// Where vertex data for a draw comes from. Each of our mesh types
   /// stores its vertices in one of these arrangements.
@@ -287,6 +325,9 @@ class RendererVK : public Renderer {
     float cam_pos[4];
     /// Toward the light (ray-traced shadows).
     float sun_dir[4];
+    /// Shadow multiplier, occlusion strength, occlusion radius and
+    /// occlusion ray count (see RayTracingSettings).
+    float ray_params[4];
   };
 
   /// Program features, baked into pipelines as fragment-shader
@@ -362,7 +403,7 @@ class RendererVK : public Renderer {
 
   // Setup and teardown.
   void CreateInstance_(const SurfaceProvider& provider);
-  void PickPhysicalDevice_();
+  void PickPhysicalDevice_(const std::string& preferred);
   void CreateDevice_();
   void LoadEntryPoints_();
   void CreateAllocator_();
@@ -677,9 +718,14 @@ class RendererVK : public Renderer {
   VkShaderModule shield_vert_{};
   VkShaderModule shield_frag_{};
 
+  /// Whether the device does ray queries (and we set them up); the
+  /// effects in use are ray_features_.
   bool ray_tracing_{};
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
+  RayTracingSettings ray_settings_;
+  /// Devices PickPhysicalDevice_ found usable, by name.
+  std::vector<std::string> device_names_;
   bool ray_draw_pending_{};
   float ray_model_world_[16]{};
   VkDescriptorSetLayout ray_set_layout_{};

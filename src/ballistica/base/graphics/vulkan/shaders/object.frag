@@ -38,18 +38,13 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   vec4 cam_pos;
   // Toward the light.
   vec4 sun_dir;
+  // Shadow multiplier, occlusion strength, occlusion radius (world
+  // units; a character is a bit over one), occlusion rays per pixel.
+  vec4 ray_params;
 } frame;
 
 layout(set = 6, binding = 0) uniform accelerationStructureEXT scene;
 layout(location = 4) in vec3 v_world;
-
-// How dark full shadow and full occlusion get (multipliers).
-const float kRayShadowDarkness = 0.6;
-const float kRayAOStrength = 0.7;
-// Ambient occlusion: rays per pixel and how far they look (world units;
-// a character is a bit over one).
-const int kRayAORays = 6;
-const float kRayAORadius = 1.0;
 
 // Distance to the first opaque hit, or -1 for none.
 float TraceHit(vec3 origin, vec3 dir, float t_max) {
@@ -85,7 +80,7 @@ float RayLight() {
   vec3 origin = v_world + n * (0.01 + 0.002 * length(to_cam));
   float k = 1.0;
   if (kRayShadows && TraceHit(origin, frame.sun_dir.xyz, 100.0) >= 0.0) {
-    k *= kRayShadowDarkness;
+    k *= frame.ray_params.x;
   }
   if (kRayAO) {
     // Cosine-weighted directions around the normal, a nearer hit
@@ -95,19 +90,21 @@ float RayLight() {
     vec3 b = cross(n, t);
     float spin = PixelNoise(gl_FragCoord.xy);
     float jitter = PixelNoise(gl_FragCoord.yx + 17.0);
+    int rays = int(frame.ray_params.w);
+    float radius = frame.ray_params.z;
     float occlusion = 0.0;
-    for (int i = 0; i < kRayAORays; i++) {
-      float u = (float(i) + jitter) / float(kRayAORays);
+    for (int i = 0; i < rays; i++) {
+      float u = (float(i) + jitter) / float(rays);
       float phi = 6.2831853 * fract(float(i) * 0.618034 + spin);
       float r = sqrt(u);
       vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
                            + n * sqrt(1.0 - u));
-      float hit = TraceHit(origin, dir, kRayAORadius);
+      float hit = TraceHit(origin, dir, radius);
       if (hit >= 0.0) {
-        occlusion += 1.0 - hit / kRayAORadius;
+        occlusion += 1.0 - hit / radius;
       }
     }
-    k *= 1.0 - kRayAOStrength * occlusion / float(kRayAORays);
+    k *= 1.0 - frame.ray_params.y * occlusion / float(rays);
   }
   return k;
 }

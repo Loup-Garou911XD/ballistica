@@ -59,15 +59,17 @@ succeeds; `ON` makes a missing SDK a configure error. Skipped for
 Windows Visual Studio build takes `/p:BallisticaVulkan=true` instead
 (see "Platforms").
 
-Run-time environment variables:
+Players choose these in Settings > Graphics (see "Graphics settings"
+below). Environment variables override the settings, for testing:
 
 | Variable | Meaning |
 | --- | --- |
-| `BA_RENDERER=vulkan` | Use the Vulkan renderer (otherwise GL). |
+| `BA_RENDERER=vulkan` | Use the Vulkan renderer; any other value means GL. Overrides the Renderer setting. |
 | `BA_VULKAN_VALIDATION=0/1` | Validation layer; defaults on in debug builds when installed. |
-| `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice. |
-| `BA_VULKAN_RT_SHADOWS=1` | Ray-traced shadows (needs ray query support; RTX and similar). |
-| `BA_VULKAN_RT_AO=1` | Ray-traced ambient occlusion. Works alone or with the shadows. |
+| `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice or the GPU setting. |
+| `BA_VULKAN_RT_SHADOWS=0/1` | Ray-traced shadows on or off, over the setting (needs ray query support; RTX and similar). |
+| `BA_VULKAN_RT_AO=0/1` | Ray-traced ambient occlusion on or off, over the setting. |
+| `BA_VULKAN_RAY_TRACING=0` | Don't set up ray tracing at all, even on capable devices. |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
 | `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
@@ -98,9 +100,15 @@ shows all of it.
 
 ### Renderer selection
 
-- GL stays the default. Vulkan needs both the build flag and
-  `BA_RENDERER=vulkan`, so nothing changes for anyone who doesn't ask
-  for it.
+- GL stays the default ('Auto' means GL for now). Vulkan needs the
+  build flag and either the Renderer setting or `BA_RENDERER=vulkan`,
+  so nothing changes for anyone who doesn't ask for it.
+- When the setting (not the variable) asks for Vulkan, the adapter
+  first checks with a throwaway instance (`RendererVK::CanRun`) that
+  the loader loads and some device has Vulkan 1.1 and our features,
+  and uses GL with a warning saying why if not. A setting therefore
+  can't leave the game unable to start; the variable still fails
+  loudly, as a test should.
 - The SDL adapter creates the window with `SDL_WINDOW_VULKAN` instead
   of `SDL_WINDOW_OPENGL`, skips GL context creation, and hands the
   renderer a `SurfaceProvider` (instance extensions plus a
@@ -556,28 +564,77 @@ suboptimal recreates the swapchain, which would then happen every
 frame. Which extent to use depends on how the device reports it, so
 this wants a device to test on.
 
+## Graphics settings
+
+Settings > Graphics has rows for the renderer and its features, stored
+in the app config like the other graphics settings:
+
+| Row | Config key | Values | Takes effect |
+| --- | --- | --- | --- |
+| Renderer | `Renderer` | Auto, OpenGL, Vulkan | next launch |
+| GPU | `Vulkan Device` | Auto or a device name | next launch |
+| Ray-Traced Shadows | `Ray Traced Shadows` | on/off | at once |
+| Shadow Strength | `Ray Traced Shadow Strength` | 0 to 1 | at once |
+| Ray-Traced Ambient Occlusion | `Ray Traced AO` | on/off | at once |
+| Occlusion Strength | `Ray Traced AO Strength` | 0 to 1 | at once |
+| Occlusion Radius | `Ray Traced AO Radius` | 0.25 to 2 | at once |
+| Occlusion Quality | `Ray Traced AO Quality` | Low, Medium, High | at once |
+
+- The Renderer row shows in builds with Vulkan support; the rest only
+  while running on Vulkan, the GPU row only with more than one usable
+  device, and the ray tracing rows greyed out (with a note) on devices
+  without ray queries. MSAA, vsync and max fps were already shared
+  with GL.
+- The page learns what to show from `get_renderer_info()` (backend,
+  usable device names, the device in use, ray tracing support), which
+  reads the `GraphicsClientContext` the renderer fills in through new
+  `Renderer` virtuals (`GetBackendName`, `GetDeviceNames`,
+  `GetDeviceName`, `SupportsRayTracing`).
+- GPUs are stored by name rather than index, so a reordered device
+  list doesn't switch them; a name that's no longer usable falls back
+  to the automatic choice.
+- The SDL adapter's `GraphicsSettings_` carries the values; it applies
+  the ray tracing ones to `RendererVK::SetRayTracingSettings` on every
+  settings change, and reads the renderer and GPU only when making
+  the window.
+- Labels are plain English: the game's strings come from a generated
+  asset package, which would need new entries for translations.
+- The renderer enums and label helpers live in
+  `bauiv1lib/settings/_graphicsrenderer.py`, keeping `graphics.py`
+  under the module length limit.
+
 ## Ray tracing
 
 Two optional effects for object draws in the beauty pass (the world;
 not the background, overlays or UI), traced from the object fragment
 shader with ray queries:
 
-- Shadows (`BA_VULKAN_RT_SHADOWS=1`): one ray toward the light. The
-  direction is the light/shadow pass's own light (pitched 80 degrees,
-  nearly overhead, or the view's light pitch and heading), so the new
-  shadows fall the same way as the engine's soft blob shadows rather
-  than fighting them. Full shadow multiplies by 0.6.
-- Ambient occlusion (`BA_VULKAN_RT_AO=1`): six cosine-weighted rays
-  within one world unit (a character is a bit over one), nearer hits
-  occluding more, at most 70% darker. The ray pattern is fixed per
+- Shadows: one ray toward the light. The direction is the
+  light/shadow pass's own light (pitched 80 degrees, nearly overhead,
+  or the view's light pitch and heading), so the new shadows fall the
+  same way as the engine's soft blob shadows rather than fighting
+  them. Full shadow darkens by the shadow strength (40% by default).
+- Ambient occlusion: cosine-weighted rays (3, 6 or 12 for Low, Medium
+  or High quality; Medium by default) within the occlusion radius
+  (one world unit by default; a character is a bit over one), nearer
+  hits occluding more, darkening by at most the occlusion strength
+  (70% by default). The ray pattern is fixed per
   pixel (interleaved gradient noise) so its slight grain doesn't
   crawl; there's no temporal accumulation or denoiser.
 
 How it works:
 
 - Needs a Vulkan 1.3 device with `VK_KHR_acceleration_structure`,
-  `VK_KHR_ray_query` and buffer device addresses. Otherwise it logs a
-  warning and stays off (Intel Iris Xe here has no ray tracing).
+  `VK_KHR_ray_query` and buffer device addresses (Intel Iris Xe here
+  has none). On such devices it's always set up, so the effects can be
+  switched while playing: the toggles only change which feature bits
+  object pipelines get and whether draws go into the scene. With both
+  off, each frame builds an empty top-level structure; no measurable
+  cost (RTX 3050, release, replay: about 3,480 fps set up against
+  3,220 with `BA_VULKAN_RAY_TRACING=0`, within the noise).
+- Strengths, radius and ray count go to the shader in the per-pass
+  uniform block (`ray_params`), so changing them needs no new
+  pipelines either.
 - Only the main view's beauty pass goes into the scene: texture views
   (character previews in the UI) have their own worlds around the
   origin, and the mirrored copy drawn for reflective floors would
@@ -617,8 +674,7 @@ Verified: validation and synchronization validation clean with both
 on, in the menu and gameplay; shadows land under walkways and bridges
 and characters cast them; occlusion darkens wall corners and crevices.
 
-Possible later work: settings in the graphics menu instead of
-environment variables, and compacting bottom-level structures.
+Possible later work: compacting bottom-level structures.
 
 ### Ideas for more ray-traced effects
 

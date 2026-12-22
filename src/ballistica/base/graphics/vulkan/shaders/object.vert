@@ -24,6 +24,7 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   mat4 light_shadow_projection;
   vec4 cam_pos;
   vec4 sun_dir;
+  vec4 ray_params;
 } frame;
 
 // See RendererVK::kObjectFacingRatio.

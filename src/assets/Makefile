@@ -613,6 +613,7 @@ SCRIPT_TARGETS_PY_PUBLIC = \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/sendinfo.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/serverdialog.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/__init__.py \
+  $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/_graphicsrenderer.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/advanced.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/allsettingsdocui.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/audio.py \

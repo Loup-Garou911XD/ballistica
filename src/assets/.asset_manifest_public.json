@@ -516,6 +516,7 @@
  "ba_data/python/bauiv1lib/sendinfo.py",
  "ba_data/python/bauiv1lib/serverdialog.py",
  "ba_data/python/bauiv1lib/settings/__init__.py",
+ "ba_data/python/bauiv1lib/settings/_graphicsrenderer.py",
  "ba_data/python/bauiv1lib/settings/advanced.py",
  "ba_data/python/bauiv1lib/settings/allsettingsdocui.py",
  "ba_data/python/bauiv1lib/settings/audio.py",
