@@ -2195,9 +2195,46 @@ void RendererVK::CreateSwapchain_() {
 
   VkPresentModeKHR mode = PresentModeFor_(vsync_);
 
-  uint32_t image_count = caps.minImageCount + 1;
+  // Mailbox only runs ahead of the display with an image to spare: a
+  // compositor can hold two (one shown, one queued for the next
+  // refresh), and with just one more left to draw into, frames wait on
+  // the refresh as if vsynced (seen at 120 fps on GNOME Wayland).
+  uint32_t image_count =
+      caps.minImageCount + (mode == VK_PRESENT_MODE_MAILBOX_KHR ? 2 : 1);
   if (caps.maxImageCount > 0) {
     image_count = std::min(image_count, caps.maxImageCount);
+  }
+  if (g_core->logging->LogLevelEnabled(LogName::kBaGraphics,
+                                       LogLevel::kDebug)) {
+    uint32_t mode_count{};
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_,
+                                              &mode_count, nullptr);
+    std::vector<VkPresentModeKHR> modes(mode_count);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_,
+                                              &mode_count, modes.data());
+    auto name = [](VkPresentModeKHR m) -> std::string {
+      switch (m) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR:
+          return "immediate";
+        case VK_PRESENT_MODE_MAILBOX_KHR:
+          return "mailbox";
+        case VK_PRESENT_MODE_FIFO_KHR:
+          return "fifo";
+        case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+          return "fifo relaxed";
+        default:
+          return std::to_string(static_cast<int>(m));
+      }
+    };
+    std::string offered;
+    for (auto m : modes) {
+      offered += (offered.empty() ? "" : ", ") + name(m);
+    }
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
+                         "Swapchain: " + std::to_string(extent.width) + "x"
+                             + std::to_string(extent.height) + ", " + name(mode)
+                             + ", " + std::to_string(image_count)
+                             + " images (offered: " + offered + ").");
   }
 
   VkSwapchainKHR old = swapchain_;
