@@ -1,10 +1,10 @@
 // Released under the MIT License. See LICENSE for details.
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #ifdef RAY_QUERY
 // The ray-traced build (RendererVK::ray_tracing_); see ray_tracing_vk.cc.
 #extension GL_EXT_ray_query : require
-#extension GL_GOOGLE_include_directive : require
 // RendererVK::kRaySet.
 #define RAY_HIT_SET 6
 #include "ray_hit.glsl"
@@ -13,6 +13,7 @@
 // With the reflection targets (see ray_reflections_vk.cc).
 #include "reflect_surface.glsl"
 #endif
+#include "object_material.glsl"
 
 // Keep in step with RendererVK::PushConstants.
 layout(push_constant) uniform PushConstants {
@@ -258,32 +259,20 @@ vec4 ReadHistory() {
 // For the history-length debug view.
 float g_history_frames = 0.0;
 
-// Keep in step with LightGPU in ray_lights_vk.cc.
-struct Light {
-  // Position and blob size (light reaches half of that).
-  vec4 pos_size;
-  // Color in light/shadow texture units, and where shadow rays stop
-  // short of the center.
-  vec4 color_core;
-  // x: brightness on objects relative to terrain.
-  vec4 extra;
-};
+// The frame's lights (see LightTerm).
 layout(std430, set = 5, binding = 3) readonly buffer Lights {
   Light lights[];
 };
 
-// What the frame's lights add to the light/shadow texture value here:
-// the blob texture's falloff (fit to within about 0.01) over horizontal
-// distance, as the blobs had it (over 3D distance, lights hovering a
-// little off the ground lost most of their light), times how squarely
-// the surface faces each light compared with flat ground (wrapped, so
-// surfaces side-on keep some and the far side goes dark). Opaque draws trace a ray toward each of
-// their strongest lights, stopping its core short of the center, and
-// lose the light of those blocked: hard shadows, no history.
+// What the frame's lights add to the light/shadow texture value here
+// (see LightTerm). Opaque draws trace a ray toward each of their
+// strongest lights, stopping its core short of the center, and lose the
+// light of those blocked: hard shadows, no history.
 const int kShadowedLights = 4;
 vec3 FrameLights(vec3 n) {
   vec3 sum = vec3(0.0);
   int count = int(frame.lights.x);
+  int flags = int(pc.params.y);
   // The strongest few terms so far, by luminance.
   vec3 top_term[kShadowedLights];
   float top_lum[kShadowedLights];
@@ -293,30 +282,11 @@ vec3 FrameLights(vec3 n) {
     top_light[k] = -1;
   }
   for (int i = 0; i < count; i++) {
-    Light light = lights[i];
-    vec3 to_light = light.pos_size.xyz - v_world;
-    float reach = 0.5 * light.pos_size.w;
-    float t = length(to_light.xz) / reach;
-    float d = length(to_light);
-    if (t >= 1.0 || d < 1e-4) {
+    vec3 term;
+    if (!LightTerm(lights[i], v_world, n, (flags & 4) == 0, (flags & 1) != 0,
+                   term)) {
       continue;
     }
-    float t2 = t * t;
-    float falloff = 0.94 * exp(-3.4 * t) * (1.0 - t2 * t2);
-    int flags = int(pc.params.y);
-    // Relative to flat ground's, so ground gets just what the blob gave
-    // it and facing only darkens what turns away. Within the core (a
-    // light inside its carrier, like the Chosen One's or a shield's) it
-    // fades out: the light glows on the carrier as the blob did.
-    vec3 l = to_light / d;
-    float facing =
-        (flags & 4) != 0
-            ? 1.0
-            : min(max(dot(n, l) + 0.5, 0.0) / max(l.y + 0.5, 0.05), 1.0);
-    float core = light.color_core.w;
-    facing = mix(1.0, facing, smoothstep(0.5 * core, core, d));
-    float scale = (flags & 1) != 0 ? light.extra.x : 1.0;
-    vec3 term = light.color_core.rgb * (falloff * facing * scale);
     sum += term;
     // Keep it if it beats the weakest kept one.
     float lum = dot(term, vec3(0.299, 0.587, 0.114));
@@ -450,10 +420,7 @@ void main() {
   out_reflect_surface = vec4(0.0);
 #endif
   vec4 texel = texture(color_tex, v_uv);
-  // What terms added after the base color scale by: premultiplied
-  // draws have a base color already scaled by alpha, so those terms
-  // must be too.
-  float add_k = mix(1.0, pc.color.a * texel.a, pc.params.x);
+  float add_k = ObjectAddScale(pc.color.a * texel.a, pc.params.x);
 
   vec4 c = pc.color * texel;
   if (kFacingRatio) {
@@ -462,9 +429,8 @@ void main() {
   }
   if (kColorize) {
     vec3 mask = texture(colorize_tex, v_uv).rgb;
-    c *= (vec4(1.0 - mask.r) + pc.colorize[0] * mask.r)
-         * (vec4(1.0 - mask.g) + pc.colorize[1] * mask.g)
-         * (vec4(1.0 - mask.b) + pc.colorize[2] * mask.b);
+    c = ObjectColorize(c, mask, pc.colorize[0], pc.colorize[1],
+                       pc.colorize[2]);
   }
 
   // Lights and shadows: 0.5 in the buffer is neutral.
@@ -484,7 +450,7 @@ void main() {
     if (pc.params.z != 0.0) {
       c = c * vec4(2.0 * ls.rgb, 1.0) + vec4((ls.rgb - 0.5) * add_k, 0.0);
     } else {
-      c = c * (2.0 * ls) + (ls - 0.5);
+      c = ObjectLit(c, ls);
     }
   }
 
@@ -527,12 +493,13 @@ void main() {
                                textureQueryLod(reflection_tex, v_reflect).y),
                length(to_frag));
     } else {
-      c += vec4(
-          pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
-          0.0);
+      c += vec4(ObjectReflection(pc.reflect.rgb,
+                                 texture(reflection_tex, v_reflect).rgb, add_k),
+                0.0);
     }
 #else
-    c += vec4(pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
+    c += vec4(ObjectReflection(pc.reflect.rgb,
+                               texture(reflection_tex, v_reflect).rgb, add_k),
               0.0);
 #endif
   }

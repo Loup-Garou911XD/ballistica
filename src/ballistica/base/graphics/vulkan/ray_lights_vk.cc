@@ -22,7 +22,7 @@ namespace ballistica::base {
 namespace {
 
 /// One light as the shader reads it (std430; keep in step with
-/// object.frag's Light).
+/// object_material.glsl's Light).
 struct LightGPU {
   float pos_size[4];
   float color_core[4];

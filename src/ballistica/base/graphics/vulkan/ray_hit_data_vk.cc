@@ -327,6 +327,9 @@ void RendererVK::FillRayInstanceRow_(const RayGeometryVK& geometry, bool moving,
     }
     if (m.features & kObjectLightShadow) {
       flags |= kRayInstanceLightShadow;
+      if (o.params[1] != 0.0f) {
+        flags |= kRayInstanceObjectLight;
+      }
     }
   }
   if (geometry.has_normals) {

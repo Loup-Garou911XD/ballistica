@@ -11,13 +11,22 @@
 // zeros. As a backstop, the trace also compares the surface's distance
 // with the depth buffer. Once the camera's opaque passes are done
 // (CameraOpaqueDone), a ray tracing pipeline (shaders/reflect.rgen,
-// .rmiss, .rchit) traces one ray per reflecting pixel and writes weight
-// times the result into reflect_add_, less how far below black the
+// .rmiss, .rchit) traces one ray per reflecting pixel and writes what it
+// adds to the color into reflect_add_, less how far below black the
 // draw's own color came out (the color target clamped that away). A
-// full-screen draw adds that to the color, before the transparent
+// full-screen draw puts that into the color, before the transparent
 // passes. Under MSAA the trace reads sample 0 of the targets and depth.
-// Rays that hit something show its texture times its color; those that
-// miss show the pixel's own cube map, as the draw would have.
+//
+// Rays that miss show the pixel's own cube map, times the weight, just as
+// the draw would have added it. Rays that hit something show it as the
+// scene does: its full material (shaders/object_material.glsl, shared
+// with object draws), the ray traced lights, and the sun's shadow, from
+// one more ray. Those replace part of the surface's color instead of
+// adding to it: reflect_add_'s alpha holds how much (0 for misses), from
+// the reflection type and the viewing angle (HitStrength in
+// reflect.rgen). The weights were made for mostly black cube maps, and
+// adding a whole lit scene by them turned surfaces white.
+//
 // Each frame either traces or samples cube maps everywhere: draws skip
 // their cube map only in a scope that has the targets, and every such
 // scope is traced. See
@@ -54,12 +63,15 @@ struct ReflectTracePush {
   float cam_pos[4];
   float viewport[4];
   float params[4];
+  float sun[4];
+  float tint[4];
 };
 
 /// reflect.rgen's flags (params.z).
 constexpr int kTraceMiss = 1;
 constexpr int kTraceDebugWeight = 2;
 constexpr int kTraceDebugResult = 4;
+constexpr int kTraceShadowAll = 8;
 
 /// The debug flags the environment and the debug view ask for.
 auto TraceDebugFlags(int debug_view) -> int {
@@ -268,7 +280,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   VkSampler sampler = GetSampler(TextureWrapping::kClamp,
                                  TextureWrapping::kClamp, false, false);
   VkDescriptorImageInfo infos[4];
-  VkWriteDescriptorSet writes[4];
+  VkWriteDescriptorSet writes[5];
   for (uint32_t i = 0; i < 4; i++) {
     bool storage = i == 3;
     infos[i] = {storage ? VK_NULL_HANDLE : sampler, views[i],
@@ -283,7 +295,15 @@ void RendererVK::TraceReflections_(ImageVK* depth,
                                    : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[i].pImageInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
+  VkDescriptorBufferInfo lights{frames_[frame_slot_].lights.buffer, 0,
+                                VK_WHOLE_SIZE};
+  writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  writes[4].dstSet = set;
+  writes[4].dstBinding = 4;
+  writes[4].descriptorCount = 1;
+  writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[4].pBufferInfo = &lights;
+  vkUpdateDescriptorSets(device_, 5, writes, 0, nullptr);
 
   // The targets and depth, from what drew them to the trace; the result
   // image, from last frame's combine to the trace. (Single-sample depth
@@ -327,12 +347,22 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.viewport[3] = viewport.height();
   push.params[0] = reflect_depth_min_;
   push.params[1] = reflect_depth_max_ - reflect_depth_min_;
-  push.params[2] = static_cast<float>(TraceDebugFlags(debug_view_));
+  push.params[2] = static_cast<float>(
+      TraceDebugFlags(debug_view_)
+      | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0));
   // One pixel's height at distance 1: the projection's y scale is the
   // length of clip y's row.
   const float* vp = reflect_view_proj_.m;
   float y_scale = std::sqrt(vp[1] * vp[1] + vp[5] * vp[5] + vp[9] * vp[9]);
   push.params[3] = 2.0f / std::max(1.0f, y_scale * viewport.height());
+  // Not from the frame uniforms, which only have the sun while object
+  // draws trace rays too.
+  ComputeSunDirection_(push.sun);
+  push.sun[3] = 1.0f - ray_settings_.shadow_strength;
+  for (int i = 0; i < 3; i++) {
+    push.tint[i] = tint().v[i] * ambient_color().v[i];
+  }
+  push.tint[3] = lights_active_ ? static_cast<float>(light_count_) : 0.0f;
   vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
                      sizeof(push), &push);
   const VkStridedDeviceAddressRegionKHR* regions =
@@ -421,14 +451,15 @@ auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
   ms.rasterizationSamples = samples;
   VkPipelineDepthStencilStateCreateInfo ds{
       VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-  // Added onto color only (alpha and history stay as they are).
+  // Over color only (alpha and history stay as they are), dimming it by
+  // the source's alpha.
   VkPipelineColorBlendAttachmentState atts[2]{};
   atts[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
                            | VK_COLOR_COMPONENT_B_BIT;
   if (!overwrite) {
     atts[0].blendEnable = VK_TRUE;
     atts[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-    atts[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    atts[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     atts[0].colorBlendOp = VK_BLEND_OP_ADD;
     atts[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     atts[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -494,30 +525,33 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
     return false;
   }
 
-  // Set 0: the weight, surface and depth to read, and the result to
-  // write; set 1: the scene (the ray set); set 2: the bindless textures.
-  VkDescriptorSetLayoutBinding bindings[4]{};
-  for (uint32_t b = 0; b < 4; b++) {
+  // Set 0: the weight, surface and depth to read, the result to write,
+  // and the frame's lights; set 1: the scene (the ray set); set 2: the
+  // bindless textures.
+  VkDescriptorSetLayoutBinding bindings[5]{};
+  for (uint32_t b = 0; b < 5; b++) {
     bindings[b].binding = b;
     bindings[b].descriptorType =
-        b == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-               : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b == 4   ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        : b == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                 : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     bindings[b].descriptorCount = 1;
     bindings[b].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
   }
   VkDescriptorSetLayoutCreateInfo linfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  linfo.bindingCount = 4;
+  linfo.bindingCount = 5;
   linfo.pBindings = bindings;
   BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
                                           &reflect_set_layout_));
-  VkDescriptorPoolSize psizes[2]{
+  VkDescriptorPoolSize psizes[3]{
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kFramesInFlight},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFramesInFlight}};
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight}};
   VkDescriptorPoolCreateInfo poolinfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolinfo.maxSets = kFramesInFlight;
-  poolinfo.poolSizeCount = 2;
+  poolinfo.poolSizeCount = 3;
   poolinfo.pPoolSizes = psizes;
   BA_VK_CHECK(
       vkCreateDescriptorPool(device_, &poolinfo, nullptr, &reflect_pool_));
@@ -598,7 +632,7 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
     info.pStages = stages;
     info.groupCount = kGroups;
     info.pGroups = groups;
-    // The sun shadow ray for a hit comes from ray generation later, so
+    // The sun shadow ray for a hit is a ray query in ray generation, so
     // shaders never trace from a hit.
     info.maxPipelineRayRecursionDepth = 1;
     info.layout = reflect_layout_;

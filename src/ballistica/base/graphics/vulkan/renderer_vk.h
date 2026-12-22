@@ -598,6 +598,8 @@ class RendererVK : public Renderer {
   static constexpr uint32_t kRayInstanceLightShadow = 4;
   static constexpr uint32_t kRayInstanceHasNormals = 8;
   static constexpr uint32_t kRayInstanceHasUVs = 16;
+  /// Takes the object light texture (lights are dimmer on objects).
+  static constexpr uint32_t kRayInstanceObjectLight = 32;
   static constexpr uint32_t kRayProgramObject = 0;
   static constexpr uint32_t kRayProgramSimple = 1;
   static constexpr uint32_t kRayProgramOther = 2;
@@ -732,7 +734,7 @@ class RendererVK : public Renderer {
   /// camera target's, drawn through `viewport`), outside rendering.
   void TraceReflections_(ImageVK* depth, VkSampleCountFlagBits samples,
                          const Rect& viewport);
-  /// Add reflect_add_ to the color of the camera target's rendering
+  /// Blend reflect_add_ into the color of the camera target's rendering
   /// scope, which must be active.
   void CombineReflections_(VkFormat color_format, VkFormat depth_format,
                            VkSampleCountFlagBits samples);
@@ -1031,8 +1033,9 @@ class RendererVK : public Renderer {
   ImageVK reflect_surface_;
   /// Smoothed results (rgb, frames in a), ping-ponged; not read yet.
   ImageVK reflect_history_[2];
-  /// Weight times the traced result, less the surface's deficit, which
-  /// the combine adds.
+  /// What the traced reflections add to the color (rgb), and how much of
+  /// the color itself they take away (a; 0 where rays missed), for the
+  /// combine.
   ImageVK reflect_add_;
   /// reflect_add_ in a texture set, for the combine.
   VkDescriptorSet reflect_add_set_{};

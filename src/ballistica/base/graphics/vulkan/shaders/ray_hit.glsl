@@ -49,6 +49,7 @@ const uint kInstancePremultiplied = 2u;
 const uint kInstanceLightShadow = 4u;
 const uint kInstanceHasNormals = 8u;
 const uint kInstanceHasUVs = 16u;
+const uint kInstanceObjectLight = 32u;
 
 // The scene's instance table, by instance custom index.
 layout(std430, set = RAY_HIT_SET, binding = 1) readonly buffer RayInstances {
@@ -130,7 +131,9 @@ vec3 HitNormal(uint row, uint prim, vec2 bary) {
   uint verts[3] = uint[3](v0, v1, v2);
   vec3 n = vec3(0.0);
   for (uint c = 0u; c < 3u; c++) {
-    uint at = (verts[c] * instances[row].position_stride + instances[row].normal_offset) / 4u;
+    uint at = (verts[c] * instances[row].position_stride
+               + instances[row].normal_offset)
+              / 4u;
     uint xy = words.w[at];
     uint z = words.w[at + 1u];
     vec3 vn = vec3(Low16(xy), High16(xy), Low16(z)) / 32767.0;

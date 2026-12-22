@@ -4,14 +4,18 @@
 // target (see ray_reflections_vk.cc). Reads the weight and surface
 // targets the opaque object draws wrote (reflect_surface.glsl) and the
 // depth buffer (sample 0 of each under MSAA, built with MULTISAMPLE),
-// traces toward the mirror direction, takes the hit's color or shades
-// misses with the pixel's own cube map, and writes weight times that,
-// less the surface's deficit, for the combine.
+// traces toward the mirror direction, lights what the ray hit or shades
+// misses with the pixel's own cube map, and writes what that adds to the
+// pixel and how much it dims it, for the combine.
 
 #version 460
 #extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
+#define RAY_HIT_SET 1
+#include "ray_hit.glsl"
+#include "object_material.glsl"
 #include "reflect_payload.glsl"
 #include "reflect_surface.glsl"
 
@@ -26,11 +30,19 @@ layout(push_constant) uniform Push {
   // z: flags (kFlag* below). w: how much a pixel widens per unit of
   // distance from the camera.
   vec4 params;
+  // Toward the sun; w: what its shadow multiplies colors by.
+  vec4 sun;
+  // The view's tint times its ambient color, which weights carry; w: how
+  // many ray traced lights.
+  vec4 tint;
 } pc;
 
 const int kFlagMiss = 1;
 const int kFlagDebugWeight = 2;
 const int kFlagDebugResult = 4;
+// The sun's shadow falls on every hit, not just those that take the light
+// textures (ray traced shadows are on, which do the same).
+const int kFlagShadowAll = 8;
 
 #ifdef MULTISAMPLE
 layout(set = 0, binding = 0) uniform sampler2DMS weight_tex;
@@ -43,9 +55,14 @@ layout(set = 0, binding = 1) uniform sampler2D surface_tex;
 layout(set = 0, binding = 2) uniform sampler2D depth_tex;
 #define FETCH(tex, p) texelFetch(tex, p, 0)
 #endif
-// Weight times the reflected color, less the deficit, per pixel; the
-// combine adds it.
+// Per pixel, what the reflection adds (rgb) and the share of the
+// surface's own color it takes away (a: a hit's strength, 0 for misses);
+// see the combine.
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D add_img;
+// The frame's lights (see LightTerm).
+layout(std430, set = 0, binding = 4) readonly buffer Lights {
+  Light lights[];
+};
 
 layout(set = 1, binding = 0) uniform accelerationStructureEXT scene;
 
@@ -55,17 +72,98 @@ layout(set = 2, binding = 1) uniform samplerCube cubes[];
 layout(location = 0) rayPayloadEXT ReflectPayload payload;
 
 // How much the surface's normal turns over one pixel. The smaller step
-// of each pair counts, so edges where something else begins don't.
+// of each pair counts, so edges where something else begins don't;
+// neighbors off the screen or without a reflecting surface don't either.
 float NormalStep(ivec2 p, vec3 n) {
-  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  ivec2 size = ivec2(gl_LaunchSizeEXT.xy);
   float widest = 0.0;
   for (int axis = 0; axis < 2; axis++) {
     ivec2 d = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
-    vec3 a = SurfaceNormal(FETCH(surface_tex, max(p - d, ivec2(0)))) - n;
-    vec3 b = SurfaceNormal(FETCH(surface_tex, min(p + d, last))) - n;
-    widest = max(widest, min(dot(a, a), dot(b, b)));
+    float least = -1.0;
+    for (int side = -1; side <= 1; side += 2) {
+      ivec2 q = p + side * d;
+      if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+        continue;
+      }
+      vec4 surface = FETCH(surface_tex, q);
+      if (surface.w == 0.0) {
+        continue;
+      }
+      vec3 turn = SurfaceNormal(surface) - n;
+      float step2 = dot(turn, turn);
+      least = least < 0.0 ? step2 : min(least, step2);
+    }
+    widest = max(widest, least);
   }
   return sqrt(widest);
+}
+
+// How much of its color a surface facing the viewer reflects, by
+// reflection type (see reflect_surface.glsl), where its reflection color
+// is white. Cube maps are mostly black with a few highlights, so weights
+// made for them would drown surfaces in a whole scene's worth of light.
+const float kFaceOnStrength[8] =
+    float[8](0.0, 0.1, 0.2, 0.1, 0.2, 0.25, 0.3, 0.0);
+
+// How strongly a surface reflects what a ray hit, per channel: as its
+// type does face-on, more toward grazing angles (Schlick's Fresnel),
+// times its reflection color. `weight` has the view's tint and ambient
+// color in that, which the hit's color already has, so they come off.
+vec3 HitStrength(vec4 weight, float n_dot_v) {
+  float f0 = kFaceOnStrength[ReflectType(weight)];
+  float away = 1.0 - clamp(n_dot_v, 0.0, 1.0);
+  float away2 = away * away;
+  float f = f0 + (1.0 - f0) * away2 * away2 * away;
+  return clamp(f * weight.rgb / max(pc.tint.rgb, vec3(1e-3)), 0.0, 1.0);
+}
+
+// Whether the sun is blocked from a hit's surface. Notes in the payload if
+// what blocks it moved, as that shadow will too.
+bool SunBlocked(vec3 origin) {
+  rayQueryEXT q;
+  rayQueryInitializeEXT(
+      q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0xFF,
+      origin, 0.0, pc.sun.xyz, 100.0);
+  while (rayQueryProceedEXT(q)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(q, true)
+      != gl_RayQueryCommittedIntersectionTriangleEXT) {
+    return false;
+  }
+  uint row = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+  if ((instances[row].flags & kInstanceMoving) != 0u) {
+    payload.flags |= kReflectHitMoving;
+  }
+  return true;
+}
+
+// The payload's hit at `at` as the scene shows it: the frame's ray traced
+// lights (without their shadows) and the sun's shadow on its material.
+// The frame's ambient light is the light textures' neutral value. Those
+// textures aren't read here, so blob shadows and lights don't show.
+// `far` is how far the light traveled from there to the camera.
+vec3 LitHit(vec3 at, float far) {
+  vec3 color = payload.color;
+  bool light_shadow = (payload.flags & kReflectHitLightShadow) != 0u;
+  if (light_shadow) {
+    vec3 ls = vec3(0.5);
+    int count = int(pc.tint.w);
+    for (int i = 0; i < count; i++) {
+      vec3 term;
+      LightTerm(lights[i], at, payload.normal, true,
+                (payload.flags & kReflectHitObjectLight) != 0u, term);
+      ls += term;
+    }
+    color = ObjectLit(vec4(color, 1.0), vec4(ls, 1.0)).rgb;
+  }
+  if (pc.sun.w < 1.0
+      && (light_shadow || (int(pc.params.z) & kFlagShadowAll) != 0)) {
+    // Off the surface as object.frag's shadow rays start.
+    if (SunBlocked(at + payload.normal * (0.01 + 0.002 * far))) {
+      color *= pc.sun.w;
+    }
+  }
+  return color + payload.add;
 }
 
 void main() {
@@ -112,8 +210,10 @@ void main() {
   // drops triangles facing away, as drawing does, so a ray starting a
   // hair below its surface, or that a smooth normal sends into a coarse
   // mesh, leaves the mesh from inside unhindered. The minimum distance
-  // takes care of the rest: starting a hair above, and double-sided
-  // surfaces. It grows with distance, as precision drops.
+  // takes care of the rest: starting a hair above. It grows with
+  // distance, as precision drops. Double-sided draws aren't culled, so
+  // on those only the minimum distance helps: where their smooth normal
+  // sends a ray into their own mesh, they reflect themselves.
   vec3 origin = pc.cam_pos.xyz + view_dir * surface.w;
   float t_min = 0.01 + 0.001 * surface.w;
 
@@ -122,7 +222,9 @@ void main() {
   // the normal does.
   payload.color = vec3(pc.params.w * surface.w, 0.0, 0.0);
   payload.dist = pc.params.w + 2.0 * NormalStep(p, n);
+  payload.add = vec3(0.0);
   payload.instance = 0u;
+  payload.normal = vec3(0.0);
   payload.flags = 0u;
   if ((flags & kFlagMiss) == 0) {
     traceRayEXT(scene,
@@ -131,8 +233,13 @@ void main() {
   } else {
     payload.dist = -1.0;
   }
-  vec3 color = payload.color;
-  if (payload.dist < 0.0) {
+  bool hit = payload.dist >= 0.0;
+  vec3 color;
+  if (hit) {
+    // Clamped, as the color target would have it.
+    color = clamp(LitHit(origin + dir * payload.dist, surface.w + payload.dist),
+                  0.0, 1.0);
+  } else {
     // A miss shows what the cube map sample would have: the same
     // direction and mip level.
     uint slot = ReflectCubeSlot(weight);
@@ -143,7 +250,17 @@ void main() {
     imageStore(add_img, p, vec4(color, 1.0));
     return;
   }
-  // As if the draw had added this itself, before its color was clamped.
-  vec3 add = max(weight.rgb * color - SurfaceDeficit(surface), vec3(0.0));
-  imageStore(add_img, p, vec4(add, 1.0));
+  // Misses add to the surface's color as if the draw had added this
+  // itself, before that was clamped. Hits blend over it instead, by the
+  // strongest channel, so the result is never brighter than the brighter
+  // of the two; the part clamped off dims along with the rest.
+  vec3 strength = weight.rgb;
+  float cover = 0.0;
+  if (hit) {
+    strength = HitStrength(weight, -dot(view_dir, n));
+    cover = max(strength.r, max(strength.g, strength.b));
+  }
+  vec3 add = max(strength * color - SurfaceDeficit(surface) * (1.0 - cover),
+                 vec3(0.0));
+  imageStore(add_img, p, vec4(add, cover));
 }
