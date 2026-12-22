@@ -2307,6 +2307,11 @@ void RendererGL::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
         buffer->GetInt();
         break;
       }
+      case RenderCommandBuffer::Command::kLightBlobs: {
+        // GL always draws light blobs.
+        buffer->GetInt();
+        break;
+      }
       case RenderCommandBuffer::Command::kEndDebugDraw: {
         FlushDebugDraw_();
         break;

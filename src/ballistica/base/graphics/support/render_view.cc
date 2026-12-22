@@ -105,6 +105,49 @@ void RenderView::SetShadowRange(float lower_bottom, float lower_top,
   shadow_range_.upper_top = upper_top;
 }
 
+void RenderView::DrawLight(const Vector3f& pos, float size, float r, float g,
+                           float b, float object_scale, float core,
+                           float blob_fade) {
+  DoDrawBlotch_(&light_blob_indices_, &light_blob_verts_, pos, size,
+                r * blob_fade, g * blob_fade, b * blob_fade, 0.0f);
+  float o = blob_fade * object_scale;
+  DoDrawBlotch_(&light_blob_obj_indices_, &light_blob_obj_verts_, pos, size,
+                r * o, g * o, b * o, 0.0f);
+  if (size > 0.0f && std::max(r, std::max(g, b)) > 0.0f) {
+    LightDef light;
+    light.position = pos;
+    light.size = size;
+    light.color[0] = r;
+    light.color[1] = g;
+    light.color[2] = b;
+    light.object_scale = object_scale;
+    light.core = core;
+    lights_.push_back(light);
+  }
+}
+
+void RenderView::DrawLightBlobs_(Object::Ref<SpriteMesh>* mesh,
+                                 const std::vector<uint16_t>& indices,
+                                 const std::vector<VertexSprite>& verts,
+                                 RenderPass* pass) {
+  if (verts.empty()) {
+    return;
+  }
+  if (!mesh->exists()) {
+    *mesh = Object::New<SpriteMesh>();
+  }
+  (*mesh)->SetIndexData(
+      Object::New<MeshIndexBuffer16>(indices.size(), &indices[0]));
+  (*mesh)->SetData(
+      Object::New<MeshBuffer<VertexSprite>>(verts.size(), &verts[0]));
+  SpriteComponent c(pass);
+  c.SetTexture(g_base->assets->base_assets().light_soft());
+  // Renderers lighting with FrameDefView::lights() can leave these out.
+  c.SetLightBlobs(true);
+  c.DrawMesh(mesh->get());
+  c.Submit();
+}
+
 void RenderView::DrawBlotches(FrameDef* frame_def) {
   assert(g_base->InLogicThread());
   if (!blotch_verts_.empty()) {
@@ -146,6 +189,12 @@ void RenderView::DrawBlotches(FrameDef* frame_def) {
     c.DrawMesh(shadow_blotch_soft_obj_mesh_.get());
     c.Submit();
   }
+  DrawLightBlobs_(&light_blob_mesh_, light_blob_indices_, light_blob_verts_,
+                  frame_def->light_shadow_pass());
+  DrawLightBlobs_(&light_blob_obj_mesh_, light_blob_obj_indices_,
+                  light_blob_obj_verts_, frame_def->light_pass());
+  auto& lights = frame_def->current_view()->lights();
+  lights.insert(lights.end(), lights_.begin(), lights_.end());
 }
 
 void RenderView::ClearBlotches() {
@@ -156,6 +205,11 @@ void RenderView::ClearBlotches() {
   blotch_soft_verts_.clear();
   blotch_soft_obj_indices_.clear();
   blotch_soft_obj_verts_.clear();
+  light_blob_indices_.clear();
+  light_blob_verts_.clear();
+  light_blob_obj_indices_.clear();
+  light_blob_obj_verts_.clear();
+  lights_.clear();
 }
 
 void RenderView::DoDrawBlotch_(std::vector<uint16_t>* indices,

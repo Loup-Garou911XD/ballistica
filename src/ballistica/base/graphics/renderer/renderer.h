@@ -320,6 +320,9 @@ class Renderer {
   void CreateCameraRenderTargets_(GraphicsQuality quality, int w, int h,
                                   int max_res);
   void RenderLightAndShadowPasses(FrameDef* frame_def);
+  /// The lights of the view whose light passes are about to draw:
+  /// the main view's, or null for views drawn to textures.
+  virtual void SetViewLights(const std::vector<LightDef>* lights) {}
   void UpdateSizesQualitiesAndColors(FrameDef* frame_def);
   void DrawWorldToCameraBuffer(FrameDef* frame_def);
   void UpdatePixelScaleAndBackingBuffer(FrameDef* frame_def);

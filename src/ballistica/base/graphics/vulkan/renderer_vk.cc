@@ -3870,6 +3870,9 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
         motion_count_ = 0;
         break;
       }
+      case RenderCommandBuffer::Command::kLightBlobs:
+        buffer->GetInt();
+        break;
       case RenderCommandBuffer::Command::kSimpleComponentInlineColor:
       case RenderCommandBuffer::Command::kObjectComponentInlineColor: {
         buffer->GetFloats(&material_.color[0], &material_.color[1],

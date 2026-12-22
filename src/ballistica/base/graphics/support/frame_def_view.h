@@ -4,6 +4,7 @@
 #define BALLISTICA_BASE_GRAPHICS_SUPPORT_FRAME_DEF_VIEW_H_
 
 #include <memory>
+#include <vector>
 
 #include "ballistica/base/base.h"
 #include "ballistica/base/graphics/support/depth_of_field.h"
@@ -80,6 +81,11 @@ class FrameDefView {
   auto vignette_outer() const -> const Vector3f& { return vignette_outer_; }
   auto vignette_inner() const -> const Vector3f& { return vignette_inner_; }
 
+  /// This frame's lights (see RenderView::DrawLight); their blobs are
+  /// drawn too, tagged so renderers using these can leave them out.
+  auto lights() -> std::vector<LightDef>& { return lights_; }
+  auto lights() const -> const std::vector<LightDef>& { return lights_; }
+
  private:
   int view_id_{};
   RenderView::Output output_{RenderView::Output::kScreen};
@@ -97,6 +103,7 @@ class FrameDefView {
   Vector3f ambient_color_{1.0f, 1.0f, 1.0f};
   Vector3f vignette_outer_{1.0f, 1.0f, 1.0f};
   Vector3f vignette_inner_{1.0f, 1.0f, 1.0f};
+  std::vector<LightDef> lights_;
   std::unique_ptr<RenderPass> light_pass_;
   std::unique_ptr<RenderPass> light_shadow_pass_;
   std::unique_ptr<RenderPass> beauty_pass_;

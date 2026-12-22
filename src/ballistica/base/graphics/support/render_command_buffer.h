@@ -52,7 +52,12 @@ class RenderCommandBuffer {
     /// Tags the draws after it in a component for matching across
     /// frames (see RenderComponent::SetMotionKey). Kept last so other
     /// commands' values never shift.
-    kMotionKey
+    kMotionKey,
+    /// The rest of a component's draws are light blobs (see
+    /// RenderView::DrawLight), which renderers drawing the lights
+    /// themselves leave out. One int, 1. Ends at the next shader
+    /// command.
+    kLightBlobs
   };
 
   RenderCommandBuffer() = default;

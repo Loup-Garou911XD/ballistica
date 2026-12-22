@@ -176,6 +176,13 @@ class RenderComponent {
     }
   }
 
+  /// Marks this component's draws as light blobs (see
+  /// RenderView::DrawLight).
+  void SetLightBlobs(bool on) {
+    assert(state_ == State::kConfiguring);
+    light_blobs_ = on;
+  }
+
   void PushTransform() {
     EnsureDrawing();
     cmd_buffer_->PutCommand(RenderCommandBuffer::Command::kPushTransform);
@@ -361,6 +368,10 @@ class RenderComponent {
       if (motion_key_ != 0) {
         PutMotionKey_();
       }
+      if (light_blobs_) {
+        cmd_buffer_->PutCommand(RenderCommandBuffer::Command::kLightBlobs);
+        cmd_buffer_->PutInt(1);
+      }
       state_ = State::kDrawing;
 #if BA_DEBUG_BUILD
       // Let the frame-def know we're the active component drawing to it now.
@@ -386,6 +397,7 @@ class RenderComponent {
   State state_{State::kConfiguring};
   uint64_t motion_key_{};
   uint32_t motion_draws_{};
+  bool light_blobs_{};
   RenderCommandBuffer* cmd_buffer_{};
   RenderPass* pass_;
 

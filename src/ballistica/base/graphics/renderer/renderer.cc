@@ -746,6 +746,10 @@ void Renderer::DrawWorldToTextureThroughCamera_(FrameDef* frame_def) {
 }
 
 void Renderer::RenderLightAndShadowPasses(FrameDef* frame_def) {
+  FrameDefView* view = frame_def->current_view();
+  SetViewLights(view->output() == RenderView::Output::kTexture
+                    ? nullptr
+                    : &view->lights());
   float light_pitch = 90;
   float light_heading = 0;
   float light_tz = -22;
