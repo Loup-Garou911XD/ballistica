@@ -135,7 +135,8 @@ shows all of it.
 
 ### Frame structure
 
-- Two frames in flight, each with its own fence, command buffer and
+- Three frames in flight, each with its own fence, command pool (its
+  frame and upload command buffers, reset together in one call) and
   image-available semaphore. Render-finished semaphores are per
   swapchain image. Resources freed mid-frame go on a deferred-delete
   queue: plain records of the handles to destroy, kept in frame order
@@ -349,24 +350,44 @@ Looked at and left alone:
 - A pipeline cache: about ten pipelines get created in all, about 1ms
   together, and the NVIDIA driver keeps its own disk cache.
 
-Where things stand, release builds, fps, same GPU for both renderers
-(gameplay is the average of three alternating stress-test runs; the
-replay is a recorded game played back, which is repeatable):
+Where things stand, release builds, fps, same GPU for both renderers.
+The replays are recorded games played back, which repeat exactly: one
+plain match, and one with shields and blasts set off. A live stress test
+is too random to compare (draws per frame ranged from 77 to 286 between
+runs). Automation-enabled builds cap the pixel scale at 0.999, which
+adds a backing buffer and a full-screen copy to every frame for both
+renderers; players at the default scale draw straight to the window.
+These numbers were taken with that cap disabled locally so they match
+what players get:
 
 | Scene | GPU | GL | Vulkan | |
 | --- | --- | --- | --- | --- |
-| Menu | NVIDIA RTX 3050 Laptop (X11) | 3,018 | 4,487 | +49% |
-| Gameplay | NVIDIA | 2,413 | 4,054 | +68% |
-| Menu | Intel Iris Xe (Wayland) | 2,646 | 2,773 | +5% |
-| Replay | Intel | 3,116 | 3,015 | -3% |
-| Gameplay | Intel | 2,219 | 2,161 | -3% (runs vary by 30%) |
+| Menu | NVIDIA RTX 3050 Laptop (X11) | 3,172 | 4,473 | +41% |
+| Replay | NVIDIA | 3,327 | 4,371 | +31% |
+| Menu | Intel Iris Xe (Wayland) | 3,184 | 3,272 | +3% |
+| Replay | Intel | 3,691 | 3,949 | +7% |
+| Replay with effects | Intel | 3,289 | 3,387 | +3% |
 
-On NVIDIA, Vulkan is well ahead and its render thread does under half
-of GL's CPU work. On Intel the two are level: the GPU still idles a
-little between frames, and three frames in flight closed the replay gap
-(3,155 fps) but would add a frame of input lag whenever the GPU is the
-bottleneck, so it stays at two. Mesa's Vulkan driver also spends a bit
-more CPU per draw recording commands than its GL driver does.
+What put Intel ahead:
+
+- Three frames in flight instead of two. With two, the CPU waited on a
+  slot fence while the GPU sat idle about 50us between frames; the
+  replay went from 3,740 to 3,950 fps. Vsynced latency is still set by
+  the swapchain, as with GL drivers that queue up to three frames.
+- Also, one command pool per frame slot, reset in one call, instead of
+  resetting each command buffer. This is the usual pattern, but the CPU
+  saving was within noise: Mesa still frees and remaps some command
+  memory on every reset.
+
+Vulkan's render thread on Intel still spends more CPU than GL's (about
+100us against 64us a frame). Most of the gap is `vkCmdPushConstants`:
+Mesa's Vulkan driver redoes its push constant state on every push,
+whatever the size (pushing 64 bytes instead of 240 changed nothing), and
+skipping the pushes in a test saved about 23us a frame. Moving the
+per-draw data into a buffer indexed by `firstInstance` would remove the
+pushes but adds a memory load to every shader on a GPU that is already
+the bottleneck there, so it's left for later. With the backing copy
+(automation builds), Vulkan on Intel is about level with GL.
 
 Profiling tools that worked:
 
@@ -376,7 +397,10 @@ Profiling tools that worked:
   drivers on Intel, which makes draw-by-draw comparisons with GL
   possible. That's how the object shader cost turned up.
 - `gdb` stack sampling (`thread apply all bt` on a timer) for CPU when
-  `perf` isn't installed.
+  `perf` isn't installed, or gperftools: `LD_PRELOAD=libprofiler.so
+  CPUPROFILE=out.prof`, read with a short script that symbolizes with
+  `llvm-symbolizer` (subtract each library's load base; `go tool
+  pprof` couldn't find the binaries).
 - Counting begins: Vulkan's "target begins" also counts the blur steps
   and resumed passes, which GL's count leaves out; both do the same
   passes.

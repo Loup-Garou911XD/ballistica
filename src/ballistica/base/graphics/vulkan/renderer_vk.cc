@@ -943,6 +943,7 @@ RendererVK::~RendererVK() {
     DestroyBufferNow(&f.uniforms);
     vkDestroyFence(device_, f.fence, nullptr);
     vkDestroySemaphore(device_, f.image_available, nullptr);
+    vkDestroyCommandPool(device_, f.pool, nullptr);
   }
   vkDestroyCommandPool(device_, command_pool_, nullptr);
   vmaDestroyAllocator(allocator_);
@@ -1296,14 +1297,18 @@ void RendererVK::CreateAllocator_() {
 
 void RendererVK::CreateFrameResources_() {
   VkCommandPoolCreateInfo pinfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-  pinfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pinfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
   pinfo.queueFamilyIndex = queue_family_;
   BA_VK_CHECK(vkCreateCommandPool(device_, &pinfo, nullptr, &command_pool_));
 
   for (auto& f : frames_) {
+    VkCommandPoolCreateInfo fpinfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    fpinfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    fpinfo.queueFamilyIndex = queue_family_;
+    BA_VK_CHECK(vkCreateCommandPool(device_, &fpinfo, nullptr, &f.pool));
     VkCommandBufferAllocateInfo ainfo{
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ainfo.commandPool = command_pool_;
+    ainfo.commandPool = f.pool;
     ainfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ainfo.commandBufferCount = 1;
     BA_VK_CHECK(vkAllocateCommandBuffers(device_, &ainfo, &f.cmd));
@@ -2045,6 +2050,7 @@ void RendererVK::WaitForFrameSlot_() {
       std::max(completed_frame_number_, frame.frame_number);
   ReadGPUTimestamps_(&frame);
   RunDeferredDeletes_(false);
+  BA_VK_CHECK(vkResetCommandPool(device_, frame.pool, 0));
   slot_ready_ = true;
 }
 
@@ -2054,7 +2060,6 @@ auto RendererVK::UploadCommands() -> VkCommandBuffer {
     // ago; make sure that's done before reusing it.
     WaitForFrameSlot_();
     FrameResources& frame = frames_[frame_slot_];
-    BA_VK_CHECK(vkResetCommandBuffer(frame.upload_cmd, 0));
     VkCommandBufferBeginInfo binfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     BA_VK_CHECK(vkBeginCommandBuffer(frame.upload_cmd, &binfo));
@@ -2110,7 +2115,6 @@ void RendererVK::BeginFrameIfNeeded_() {
   }
 
   BA_VK_CHECK(vkResetFences(device_, 1, &frame.fence));
-  BA_VK_CHECK(vkResetCommandBuffer(frame.cmd, 0));
   VkCommandBufferBeginInfo binfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   BA_VK_CHECK(vkBeginCommandBuffer(frame.cmd, &binfo));

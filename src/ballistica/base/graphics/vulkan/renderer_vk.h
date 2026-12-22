@@ -321,6 +321,9 @@ class RendererVK : public Renderer {
   };
 
   struct FrameResources {
+    /// Holds `cmd` and `upload_cmd`; reset as a whole, in one call, once
+    /// the slot's last frame is done.
+    VkCommandPool pool{};
     VkCommandBuffer cmd{};
     VkFence fence{};
     VkSemaphore image_available{};
@@ -568,8 +571,12 @@ class RendererVK : public Renderer {
   VSync vsync_{VSync::kAlways};
   bool swapchain_dirty_{true};
 
-  // Frames.
-  static constexpr int kFramesInFlight = 2;
+  // Frames. Three in flight lets the CPU record a frame while the GPU
+  // works through the two before it. With two, the CPU often sat waiting
+  // on a slot fence and Iris Xe ran about 5% slower. Vsynced latency is
+  // still bounded by the swapchain, much as with GL drivers that queue up
+  // to three frames.
+  static constexpr int kFramesInFlight = 3;
 
   /// A buffer the CPU rewrites from time to time (dynamic mesh data).
   /// Keeps up to one copy more than there are frames in flight, so an
@@ -611,6 +618,7 @@ class RendererVK : public Renderer {
   uint64_t timestamp_mask_{};
   bool have_swapchain_image_{};
   uint32_t swapchain_image_index_{};
+  /// For one-off commands; frames use their own pools.
   VkCommandPool command_pool_{};
   /// This frame's command buffer; null between frames.
   VkCommandBuffer cmd_{};
