@@ -805,6 +805,9 @@ class RendererVK : public Renderer {
   /// Devices PickPhysicalDevice_ found usable, by name.
   std::vector<std::string> device_names_;
   bool ray_draw_pending_{};
+  /// The pending draw moved since last frame (or is new), so rays that
+  /// hit it shouldn't lean on history (see MotionSlot_).
+  bool ray_draw_moving_{};
   float ray_model_world_[16]{};
   VkDescriptorSetLayout ray_set_layout_{};
   VkDescriptorPool ray_pool_{};

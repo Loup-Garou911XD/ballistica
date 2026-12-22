@@ -3070,6 +3070,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                            VkIndexType index_type, uint32_t element_count,
                            bool lines) {
   ray_draw_pending_ = false;
+  ray_draw_moving_ = false;
   // This draw's identity across frames, if its component has one.
   uint64_t motion_id = motion_id_;
   motion_id_ = 0;

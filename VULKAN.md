@@ -766,12 +766,22 @@ code in `ray_history_vk.cc`.
   world space) and last frame's camera give the pixel last frame and
   the distance it should hold. History is dropped where the draw is
   new, the point was off screen, nothing was there, or the stored
-  distance differs by over 3%. Distance to the camera, rather than
-  view depth, needs no view matrix in the shader.
+  distance differs by over 1% (3% at first, which let ground just
+  uncovered by a limb take the limb's history: ghosting). Distance to
+  the camera, rather than view depth, needs no view matrix in the
+  shader.
+- Moving casters: a static receiver keeps valid history while what
+  shadows or occludes it moves, which left trails behind running
+  characters. Ray tracing instances that moved since last frame (a
+  draw's motion beyond idle sway, a new draw, or rebuilt geometry) get
+  custom index 1. A fragment whose rays hit one blends at most two
+  frames and marks its history (0.5 added to the frame count); the
+  next frame drops marked history instead of blending it, so a shadow
+  that moved off clears at once. Static scenery keeps full smoothing.
 - Blending: `mix(history, fresh, 1 / n)`, with `n` capped so history
   spans about 80ms for shadows and 160ms for occlusion (2 to 16
-  frames, from the measured frame time): a moving shadow trails by at
-  most that. Pixels without history trace twice the occlusion rays (up
+  frames, from the measured frame time), except near moving things
+  (above). Pixels without history trace twice the occlusion rays (up
   to 16) and two shadow rays.
 
 Draw keys. Characters move every frame, so history needs per-draw

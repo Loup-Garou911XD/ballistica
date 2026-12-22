@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -241,6 +242,7 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
   auto i = motion_prev_.find(id);
   if (i == motion_prev_.end()) {
     motion_new_++;
+    ray_draw_moving_ = true;
     return -1.0f;
   }
   motion_matched_++;
@@ -254,6 +256,16 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
   // Undo this frame's placement, then redo last frame's (row-vector
   // order, as the engine composes).
   Matrix44f motion = model_world.Inverse() * i->second;
+  // Moved enough to matter for what it shadows and occludes: more than
+  // a few thousandths of a unit, or of a radian or so (idle sway
+  // doesn't count).
+  for (int e = 0; e < 16; e++) {
+    float limit = e >= 12 ? 0.005f : 0.002f;
+    if (std::abs(motion.m[e] - kMatrix44fIdentity.m[e]) > limit) {
+      ray_draw_moving_ = true;
+      break;
+    }
+  }
   memcpy(static_cast<uint8_t*>(frame.motion.mapped)
              + frame.motion_used * sizeof(Matrix44f),
          motion.m, sizeof(Matrix44f));

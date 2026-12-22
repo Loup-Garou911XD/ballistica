@@ -287,3 +287,9 @@ Differences from the design above, found while implementing:
   frame runs without history.
 - A second debug view, `BA_VULKAN_RT_DEBUG=light`, shows the
   ray-traced light alone.
+- Trails and ghosting at 60 fps (reported in use): the 3% distance
+  check let uncovered ground take a limb's history, and receivers kept
+  history while their casters moved, trailing up to the cap. Fixed
+  with a 1% check, and by flagging moving ray tracing instances (custom
+  index) so fragments whose rays hit them blend at most two frames and
+  the next frame drops their history.

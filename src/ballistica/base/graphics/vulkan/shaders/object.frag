@@ -60,7 +60,8 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   vec4 history_size;
 } frame;
 
-// Last frame's (shadow, occlusion, distance to camera, frames).
+// Last frame's (shadow, occlusion, distance to camera, frames). Frames
+// has 0.5 added where a ray hit something moving (see RayLight).
 layout(set = 5, binding = 1) uniform sampler2D history_tex;
 // World space to last frame's world space, by motion slot.
 layout(std430, set = 5, binding = 2) readonly buffer Motion {
@@ -75,6 +76,10 @@ layout(location = 4) in vec3 v_world;
 layout(location = 1) out vec4 out_history;
 #endif
 
+// Whether a ray this fragment traced hit something that moved since
+// last frame (instance custom index 1; see RendererVK::AddRayInstance_).
+bool g_hit_moving = false;
+
 // Distance to the first opaque hit, or -1 for none.
 float TraceHit(vec3 origin, vec3 dir, float t_max) {
   rayQueryEXT q;
@@ -85,6 +90,9 @@ float TraceHit(vec3 origin, vec3 dir, float t_max) {
   }
   if (rayQueryGetIntersectionTypeEXT(q, true)
       == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    if (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != 0) {
+      g_hit_moving = true;
+    }
     return rayQueryGetIntersectionTEXT(q, true);
   }
   return -1.0;
@@ -157,7 +165,8 @@ float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
 
 // Last frame's history for this surface, or a = 0 for none: the draw
 // is new, there's no history this frame, the point was off screen, or
-// what was there wasn't this surface.
+// what was there wasn't this surface (same surfaces match far closer
+// than 1%; a limb and the ground behind it differ by a few).
 vec4 ReadHistory() {
   if (frame.prev_cam_pos.w < 0.5 || pc.params.w < 0.0) {
     return vec4(0.0);
@@ -176,7 +185,7 @@ vec4 ReadHistory() {
   }
   vec4 h = texelFetch(history_tex, ivec2(pixel), 0);
   float expected = length(frame.prev_cam_pos.xyz - prev_world);
-  if (abs(h.b - expected) > 0.03 * expected) {
+  if (abs(h.b - expected) > 0.01 * expected) {
     return vec4(0.0);
   }
   return h;
@@ -201,6 +210,12 @@ float RayLight() {
   if (kRayHistory) {
     h = ReadHistory();
   }
+  // Where last frame's rays hit something moving, what's here may have
+  // just changed (a shadow moved off), so history is dropped rather than
+  // left to trail behind.
+  if (fract(h.a) > 0.25) {
+    h = vec4(0.0);
+  }
   // Without history to lean on, trace more.
   bool fresh = kRayHistory && h.a == 0.0;
   int shadow_rays = fresh && frame.history.y > 0.0 ? 2 : 1;
@@ -217,11 +232,16 @@ float RayLight() {
   }
   if (kRayHistory) {
     float frames = h.a + 1.0;
+    // While rays hit something moving, history only evens out noise
+    // between two frames, so it can't trail.
+    vec2 cap = g_hit_moving ? vec2(2.0) : frame.history.zw;
     if (h.a > 0.0) {
-      vis = mix(h.rg, vis, 1.0 / min(vec2(frames), frame.history.zw));
+      vis = mix(h.rg, vis, 1.0 / min(vec2(frames), cap));
     }
+    frames = min(frames, g_hit_moving ? 2.0 : 16.0);
 #ifdef RAY_HISTORY
-    out_history = vec4(vis, length(to_cam), min(frames, 16.0));
+    out_history = vec4(vis, length(to_cam),
+                       frames + (g_hit_moving ? 0.5 : 0.0));
 #endif
     g_history_frames = frames;
   }

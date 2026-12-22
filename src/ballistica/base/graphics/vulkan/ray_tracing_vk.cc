@@ -344,7 +344,11 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
       || geometry.index_count < 3 || geometry.vertex_count == 0) {
     return;
   }
+  // Rays hitting things that moved since last frame get less history
+  // (see ray_history_vk.cc): moved draws, and meshes whose data changed.
+  bool moving = ray_draw_moving_;
   if (mesh->blas == VK_NULL_HANDLE || mesh->version != geometry.version) {
+    moving = moving || mesh->blas != VK_NULL_HANDLE;
     if (mesh->blas != VK_NULL_HANDLE) {
       DestroyRayMesh_(mesh);
       if (++mesh->rebuilds > kMaxRayRebuilds) {
@@ -407,6 +411,7 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
         instance.transform.matrix[row][col] = ray_model_world_[col * 4 + row];
       }
     }
+    instance.instanceCustomIndex = moving ? 1 : 0;
     instance.mask = 0xFF;
     instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
     instance.accelerationStructureReference = mesh->address;
