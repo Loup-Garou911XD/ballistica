@@ -152,6 +152,7 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
                            && f12.shaderSampledImageArrayNonUniformIndexing
                            && f12.descriptorBindingPartiallyBound
                            && f12.descriptorBindingSampledImageUpdateAfterBind
+                           && f12.descriptorBindingUpdateUnusedWhilePending
                            && rtp_props.maxRayRecursionDepth >= 1;
   if (reflections_supported_) {
     extensions->push_back(kReflectionExtension);
@@ -261,24 +262,29 @@ void RendererVK::CreateRayResources_() {
     }
   }
 
-  VkDescriptorSetLayoutBinding binding{};
-  binding.binding = 0;
-  binding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-  binding.descriptorCount = 1;
-  binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  // The scene, and its instance table's rows (see ray_hit_data_vk.cc).
+  VkDescriptorSetLayoutBinding bindings[2]{};
+  bindings[0].binding = 0;
+  bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+  bindings[0].descriptorCount = 1;
+  bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  bindings[1] = bindings[0];
+  bindings[1].binding = 1;
+  bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   VkDescriptorSetLayoutCreateInfo linfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  linfo.bindingCount = 1;
-  linfo.pBindings = &binding;
+  linfo.bindingCount = 2;
+  linfo.pBindings = bindings;
   BA_VK_CHECK(
       vkCreateDescriptorSetLayout(device_, &linfo, nullptr, &ray_set_layout_));
-  VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-                             kFramesInFlight};
+  VkDescriptorPoolSize psizes[2]{
+      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight}};
   VkDescriptorPoolCreateInfo poolinfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolinfo.maxSets = kFramesInFlight;
-  poolinfo.poolSizeCount = 1;
-  poolinfo.pPoolSizes = &psize;
+  poolinfo.poolSizeCount = 2;
+  poolinfo.pPoolSizes = psizes;
   BA_VK_CHECK(vkCreateDescriptorPool(device_, &poolinfo, nullptr, &ray_pool_));
   for (auto& rf : ray_frames_) {
     VkDescriptorSetAllocateInfo ainfo{
@@ -302,6 +308,9 @@ void RendererVK::DestroyRayResources_() {
     DestroyBufferNow(&rf.scratch);
     rf = RayFrameVK{};
   }
+  for (auto& f : frames_) {
+    DestroyBufferNow(&f.instance_rows);
+  }
   vkDestroyDescriptorPool(device_, ray_pool_, nullptr);
   vkDestroyDescriptorSetLayout(device_, ray_set_layout_, nullptr);
 }
@@ -313,6 +322,7 @@ void RendererVK::DestroyAccelerationStructure_(
 
 void RendererVK::BeginRayFrame_(VkCommandBuffer cmd) {
   RayFrameVK& rf = ray_frames_[frame_slot_];
+  FrameResources& frame = frames_[frame_slot_];
   if (rf.capacity < ray_instances_wanted_) {
     // This slot's last frame is done, so nothing uses these any more.
     if (rf.tlas != VK_NULL_HANDLE) {
@@ -320,10 +330,14 @@ void RendererVK::BeginRayFrame_(VkCommandBuffer cmd) {
     }
     DestroyBufferNow(&rf.tlas_buffer);
     DestroyBufferNow(&rf.instances);
+    DestroyBufferNow(&frame.instance_rows);
     rf.capacity = ray_instances_wanted_ + ray_instances_wanted_ / 2;
     rf.instances =
         CreateBuffer(rf.capacity * sizeof(VkAccelerationStructureInstanceKHR),
                      kRayInputUsage, nullptr);
+    frame.instance_rows =
+        CreateBuffer(rf.capacity * sizeof(RayInstanceGPU),
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nullptr);
 
     VkAccelerationStructureGeometryKHR geometry{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -355,12 +369,19 @@ void RendererVK::BeginRayFrame_(VkCommandBuffer cmd) {
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
     as_write.accelerationStructureCount = 1;
     as_write.pAccelerationStructures = &rf.tlas;
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.pNext = &as_write;
-    write.dstSet = rf.set;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    VkDescriptorBufferInfo rows{frame.instance_rows.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet writes[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                   {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    writes[0].pNext = &as_write;
+    writes[0].dstSet = rf.set;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    writes[1].dstSet = rf.set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &rows;
+    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
   }
   rf.count = 0;
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -388,6 +409,7 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
   }
   // Rays hitting things that moved since last frame get less history
   // (see ray_history_vk.cc): moved draws, and meshes whose data changed.
+  // The instance's row says so.
   bool moving = ray_draw_moving_;
   if (mesh->blas == VK_NULL_HANDLE || mesh->version != geometry.version) {
     moving = moving || mesh->blas != VK_NULL_HANDLE;
@@ -453,13 +475,20 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
         instance.transform.matrix[row][col] = ray_model_world_[col * 4 + row];
       }
     }
-    instance.instanceCustomIndex = moving ? 1 : 0;
+    // Shaders find the instance's row (what the ray hit) by this.
+    instance.instanceCustomIndex = rf.count;
     instance.mask = 0xFF;
     instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
     instance.accelerationStructureReference = mesh->address;
     memcpy(static_cast<VkAccelerationStructureInstanceKHR*>(rf.instances.mapped)
                + rf.count,
            &instance, sizeof(instance));
+    RayInstanceGPU row;
+    FillRayInstanceRow_(geometry, moving, &row);
+    memcpy(
+        static_cast<RayInstanceGPU*>(frames_[frame_slot_].instance_rows.mapped)
+            + rf.count,
+        &row, sizeof(row));
   }
   // Past capacity, count on: the next frame in this slot grows to fit.
   rf.count++;
@@ -539,6 +568,8 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
 
   vmaFlushAllocation(allocator_, rf.instances.allocation, 0,
                      count * sizeof(VkAccelerationStructureInstanceKHR));
+  vmaFlushAllocation(allocator_, frames_[frame_slot_].instance_rows.allocation,
+                     0, count * sizeof(RayInstanceGPU));
   tlas_info.scratchData.deviceAddress = scratch + tlas_offset;
   VkAccelerationStructureBuildRangeInfoKHR range{count, 0, 0, 0};
   const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = &range;

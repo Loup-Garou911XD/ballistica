@@ -4,6 +4,8 @@
 #ifdef RAY_QUERY
 // The ray-traced build (RendererVK::ray_tracing_); see ray_tracing_vk.cc.
 #extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "ray_hit.glsl"
 #endif
 
 // Keep in step with RendererVK::PushConstants.
@@ -74,6 +76,10 @@ layout(std430, set = 5, binding = 2) readonly buffer Motion {
 };
 
 layout(set = 6, binding = 0) uniform accelerationStructureEXT scene;
+// The scene's instance table, by instance custom index.
+layout(std430, set = 6, binding = 1) readonly buffer RayInstances {
+  Instance instances[];
+};
 layout(location = 4) in vec3 v_world;
 
 #ifdef RAY_HISTORY
@@ -82,7 +88,7 @@ layout(location = 1) out vec4 out_history;
 #endif
 
 // Whether a ray this fragment traced hit something that moved since
-// last frame (instance custom index 1; see RendererVK::AddRayInstance_).
+// last frame (its row's moving flag; see RendererVK::AddRayInstance_).
 bool g_hit_moving = false;
 
 // Distance to the first opaque hit, or -1 for none.
@@ -95,7 +101,8 @@ float TraceHit(vec3 origin, vec3 dir, float t_max) {
   }
   if (rayQueryGetIntersectionTypeEXT(q, true)
       == gl_RayQueryCommittedIntersectionTriangleEXT) {
-    if (rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) != 0) {
+    uint row = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+    if ((instances[row].flags & kInstanceMoving) != 0u) {
       g_hit_moving = true;
     }
     return rayQueryGetIntersectionTEXT(q, true);

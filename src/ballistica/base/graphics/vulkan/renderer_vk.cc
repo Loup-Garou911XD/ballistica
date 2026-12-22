@@ -547,6 +547,9 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
         render_view_id_(texture.render_view_id()) {}
 
   ~TextureDataVK() override {
+    if (slot_ != 0) {
+      renderer_->FreeTextureSlotDeferred_(slot_, cube_);
+    }
     if (set_ != VK_NULL_HANDLE) {
       renderer_->FreeTextureSetDeferred(set_);
     }
@@ -702,15 +705,24 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
     bool quality_mips =
         g_base->graphics_server->quality() >= GraphicsQuality::kMedium;
     // Cube maps clamp at face edges, as GL's do.
-    set_ = renderer_->AllocateTextureSet(
-        image_.view,
+    VkSampler sampler =
         renderer_->GetSampler(cube ? TextureWrapping::kClamp : pd.wrap_h,
                               cube ? TextureWrapping::kClamp : pd.wrap_v,
-                              mips > 1, quality_mips || mips > 1));
+                              mips > 1, quality_mips || mips > 1);
+    set_ = renderer_->AllocateTextureSet(image_.view, sampler);
+    // And a slot for rays that hit it (see ray_hit_data_vk.cc).
+    cube_ = cube;
+    if (slot_ == 0) {
+      slot_ =
+          renderer_->AllocateTextureSlot_(image_.view, sampler, cube, &slot_);
+    }
   }
 
   auto render_view_id() const -> int { return render_view_id_; }
   auto set() const -> VkDescriptorSet { return set_; }
+  /// The bindless slot (cube map slot for cube maps); 0 for none.
+  auto slot() const -> uint32_t { return slot_; }
+  auto cube() const -> bool { return cube_; }
 
  private:
   // Downsample level 0 into the rest of the chain. Leaves the whole
@@ -751,6 +763,8 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
   int render_view_id_{};
   ImageVK image_;
   VkDescriptorSet set_{};
+  uint32_t slot_{};
+  bool cube_{};
 };
 
 class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
@@ -802,6 +816,12 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
         geometry.index_count = count_;
         // Model data never changes.
         geometry.version = 1;
+        geometry.uvs = &vertices_;
+        geometry.uv_stride = sizeof(VertexObjectFull);
+        geometry.uv_offset = offsetof(VertexObjectFull, uv);
+        geometry.normal_offset = offsetof(VertexObjectFull, normal);
+        geometry.has_uvs = true;
+        geometry.has_normals = true;
         renderer_->AddRayInstance_(&ray_, geometry);
       }
     }
@@ -898,6 +918,7 @@ class RendererVK::MeshDataVK : public MeshRendererData {
       geometry.index_type = index_type_;
       geometry.index_count = count;
       geometry.version = (data_version_ << 32) | count;
+      FillAttributes_(&geometry);
       renderer_->AddRayInstance_(&ray_, geometry);
     }
   }
@@ -916,6 +937,47 @@ class RendererVK::MeshDataVK : public MeshRendererData {
   /// Bumped whenever vertex or index data changes.
   uint64_t data_version_{};
   RayMeshVK ray_;
+
+  /// Where hit shading finds this layout's uvs and normals.
+  void FillAttributes_(RayGeometryVK* g) {
+    switch (layout_) {
+      case VertexLayout::kObjectFull:
+        g->uvs = g->positions;
+        g->uv_stride = sizeof(VertexObjectFull);
+        g->uv_offset = offsetof(VertexObjectFull, uv);
+        g->normal_offset = offsetof(VertexObjectFull, normal);
+        g->has_uvs = g->has_normals = true;
+        break;
+      case VertexLayout::kSimpleFull:
+        g->uvs = g->positions;
+        g->uv_stride = sizeof(VertexSimpleFull);
+        g->uv_offset = offsetof(VertexSimpleFull, uv);
+        g->has_uvs = true;
+        break;
+      case VertexLayout::kDualTextureFull:
+        g->uvs = g->positions;
+        g->uv_stride = sizeof(VertexDualTextureFull);
+        g->uv_offset = offsetof(VertexDualTextureFull, uv);
+        g->has_uvs = true;
+        break;
+      case VertexLayout::kSimpleSplit:
+        g->uvs = vertex_buffers_[0].buffer();
+        g->uv_stride = sizeof(VertexSimpleSplitStatic);
+        g->uv_offset = offsetof(VertexSimpleSplitStatic, uv);
+        g->has_uvs = true;
+        break;
+      case VertexLayout::kObjectSplit:
+        // Static uvs in buffer 0, dynamic positions and normals in 1.
+        g->uvs = vertex_buffers_[0].buffer();
+        g->uv_stride = sizeof(VertexObjectSplitStatic);
+        g->uv_offset = offsetof(VertexObjectSplitStatic, uv);
+        g->normal_offset = offsetof(VertexObjectSplitDynamic, normal);
+        g->has_uvs = g->has_normals = true;
+        break;
+      default:
+        break;
+    }
+  }
 
   /// Bytes between positions (float3 at the start of each vertex) in
   /// the buffer that has them; 0 for layouts objects never use.
@@ -961,6 +1023,9 @@ RendererVK::RendererVK(SurfaceProvider surface_provider) {
   CreateFrameResources_();
   CreatePipelineObjects_();
   CreateDefaultTextures_();
+  if (ray_tracing_) {
+    CreateHitDataResources_();
+  }
   ReportTextureCompressionTypes_();
   CreateMainViewData();
 }
@@ -977,6 +1042,7 @@ RendererVK::~RendererVK() {
     DestroyRayResources_();
     DestroyHistoryResources_();
     DestroyLightResources_();
+    DestroyHitDataResources_();
   }
   for (auto& i : pipelines_) {
     vkDestroyPipeline(device_, i.second, nullptr);
@@ -1375,11 +1441,29 @@ void RendererVK::CreateDevice_() {
     f13.pNext = &f12;
     f12.pNext = &as;
     as.pNext = &rq;
-    if (reflections_supported_) {
+    // Hit data's bindless texture arrays (ray_hit_data_vk.cc): indexed
+    // per ray, mostly empty, and written while frames in flight read
+    // other slots.
+    VkPhysicalDeviceVulkan12Features have{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &have;
+    vkGetPhysicalDeviceFeatures2(physical_device_, &f2);
+    bindless_supported_ = have.runtimeDescriptorArray
+                          && have.shaderSampledImageArrayNonUniformIndexing
+                          && have.descriptorBindingPartiallyBound
+                          && have.descriptorBindingSampledImageUpdateAfterBind
+                          && have.descriptorBindingUpdateUnusedWhilePending;
+    if (bindless_supported_) {
       f12.runtimeDescriptorArray = VK_TRUE;
       f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
       f12.descriptorBindingPartiallyBound = VK_TRUE;
       f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+      f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+    }
+    // Reflections need the bindless arrays as well
+    // (WantRayTracing_ checks the same features).
+    if (reflections_supported_ && bindless_supported_) {
       rtp.rayTracingPipeline = VK_TRUE;
       rq.pNext = &rtp;
     }
@@ -1814,13 +1898,18 @@ void RendererVK::Destroy_(const DeferredDelete& d) {
   if (d.set != VK_NULL_HANDLE) {
     vkFreeDescriptorSets(device_, d.pool, 1, &d.set);
   }
+  if (d.texture_slot != 0) {
+    ReleaseTextureSlot_(d.texture_slot, d.cube_slot, d.frame_number);
+  }
 }
 
 auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
                               const void* data, bool readback) -> BufferVK {
   BufferVK out;
   VkBufferCreateInfo binfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  binfo.size = std::max<VkDeviceSize>(size, 4);
+  // Whole 4-byte words, so shaders reading 16-bit indices or vertex
+  // fields a word at a time (shaders/ray_hit.glsl) stay inside.
+  binfo.size = (std::max<VkDeviceSize>(size, 4) + 3) & ~VkDeviceSize{3};
   out.size = binfo.size;
   binfo.usage = usage;
   VmaAllocationCreateInfo ainfo{};
@@ -2415,6 +2504,7 @@ void RendererVK::BeginFrameIfNeeded_() {
     frame.timed = true;
   }
   if (ray_tracing_) {
+    BeginHitDataFrame_();
     BeginRayFrame_(frame.cmd);
   }
   frame.frame_number = frame_number_;
@@ -3544,7 +3634,7 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       fx.misc[0] = floats[at + 4];
     }
     fx.mode[0] = 1.0f;
-    m->sets[kMaskSlot] = TextureSet_(textures[1]);
+    SetMaterialTexture_(m, kMaskSlot, textures[1]);
     m->features |= kFxMaskUV2;
   };
   switch (shading) {
@@ -3561,7 +3651,7 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       read_shadow(4, true);
       break;
     case ShadingType::kSimpleTextureModulatedTransparentGlowMaskUV2:
-      m->sets[kMaskSlot] = TextureSet_(textures[1]);
+      SetMaterialTexture_(m, kMaskSlot, textures[1]);
       m->features |= kFxMaskUV2;
       [[fallthrough]];
     case ShadingType::kSimpleTextureModulatedTransparentGlow:
@@ -3620,7 +3710,7 @@ void RendererVK::ReadExtraArgs_(ShadingType shading, const int* ints,
       l.params[0] = floats[4];
       l.params[1] = textures[0] && textures[0]->premultiplied();
       l.params[2] = textures[1] && textures[1]->premultiplied();
-      m->sets[kMaskSlot] = TextureSet_(textures[1]);
+      SetMaterialTexture_(m, kMaskSlot, textures[1]);
       return;
     }
     default:
@@ -3636,6 +3726,38 @@ auto RendererVK::CubeTextureSet_(const TextureAsset* t) -> VkDescriptorSet {
   auto* data = static_cast<TextureDataVK*>(t->renderer_data());
   assert(data == dynamic_cast<TextureDataVK*>(t->renderer_data()));
   return data->set() != VK_NULL_HANDLE ? data->set() : white_cube_set_;
+}
+
+auto RendererVK::TextureSlot_(TextureDataVK* data) -> uint32_t {
+  return data == nullptr ? 0 : data->slot();
+}
+
+auto RendererVK::TextureSlotFor_(const TextureAsset* t) -> uint16_t {
+  if (t == nullptr) {
+    return 0;
+  }
+  auto* data = static_cast<TextureDataVK*>(t->renderer_data());
+  assert(data == dynamic_cast<TextureDataVK*>(t->renderer_data()));
+  // Texture views and cube maps have no 2D slot.
+  if (data->render_view_id() != 0 || data->cube()) {
+    return 0;
+  }
+  return static_cast<uint16_t>(TextureSlot_(data));
+}
+
+auto RendererVK::CubeTextureSlotFor_(const TextureAsset* t) -> uint16_t {
+  if (t == nullptr || t->texture_type() != TextureType::kCubeMap) {
+    return 0;
+  }
+  auto* data = static_cast<TextureDataVK*>(t->renderer_data());
+  assert(data == dynamic_cast<TextureDataVK*>(t->renderer_data()));
+  return data->cube() ? static_cast<uint16_t>(TextureSlot_(data)) : 0;
+}
+
+void RendererVK::SetMaterialTexture_(Material* m, TextureSlot slot,
+                                     const TextureAsset* t) {
+  m->sets[slot] = TextureSet_(t);
+  m->texture_slots[slot] = TextureSlotFor_(t);
 }
 
 void RendererVK::BindFrameUniforms_() {
@@ -3815,7 +3937,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       m.sets[kColorSlot] = white_set_;
       break;
     case TexSource::kFirst:
-      m.sets[kColorSlot] = TextureSet_(textures[0]);
+      SetMaterialTexture_(&m, kColorSlot, textures[0]);
       break;
     case TexSource::kCamera:
       m.sets[kColorSlot] = has_camera_render_target()
@@ -3853,7 +3975,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       for (int i = 0; i < 3; i++) {
         std::copy_n(floats + args->colorize_float + 3 * i, 3, o.colorize[i]);
       }
-      m.sets[kColorizeSlot] = TextureSet_(textures[1]);
+      SetMaterialTexture_(&m, kColorizeSlot, textures[1]);
     }
     if (args->program == Program::kObject) {
       if (args->light_shadow_int >= 0) {
@@ -3883,7 +4005,9 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
           o.reflect[i] = floats[args->reflect_float + i] * tint().v[i]
                          * ambient_color().v[i];
         }
-        m.sets[kReflectionSlot] = CubeTextureSet_(textures[info.textures - 1]);
+        const TextureAsset* cube = textures[info.textures - 1];
+        m.sets[kReflectionSlot] = CubeTextureSet_(cube);
+        m.texture_slots[kReflectionSlot] = CubeTextureSlotFor_(cube);
         m.features |= kObjectReflect;
       }
     } else {
@@ -3891,7 +4015,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       // scale a straight mask by hand only under premultiplied blending.
       bool premult = m.blend == BlendMode::kPremult;
       if (args->mask) {
-        m.sets[kMaskSlot] = TextureSet_(textures[2]);
+        SetMaterialTexture_(&m, kMaskSlot, textures[2]);
         m.features |= kColorizeMasked;
         o.params[0] = premult;
         o.params[1] = premult && textures[2] && !textures[2]->premultiplied();
