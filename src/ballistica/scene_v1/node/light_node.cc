@@ -150,12 +150,13 @@ void LightNode::Draw(base::FrameDef* frame_def) {
   float brightness = 0.65f * intensity_;
 
   // Draw our light on both terrain and objects (faded with height).
-  // Lights are often attached inside a bomb or flag, so shadow rays stop
-  // a little short of them.
+  // Lights are often attached inside a character, bomb or flag, so
+  // nothing within about a character's reach shadows them (the Chosen
+  // One's own body would otherwise shadow its glow).
   scene()->render_view()->DrawLight(
       Vector3f(&position_[0]), 20.0f * radius_ * s_scale,
       color_[0] * brightness, color_[1] * brightness, color_[2] * brightness,
-      1.0f, 0.3f, s_density);
+      1.0f, 1.0f, s_density);
 #endif  // BA_HEADLESS_BUILD
 }
 

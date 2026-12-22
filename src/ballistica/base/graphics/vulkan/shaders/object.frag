@@ -246,12 +246,16 @@ vec3 FrameLights(vec3 n) {
     float falloff = 0.94 * exp(-3.4 * t) * (1.0 - t2 * t2);
     int flags = int(pc.params.y);
     // Relative to flat ground's, so ground gets just what the blob gave
-    // it and facing only darkens what turns away.
+    // it and facing only darkens what turns away. Within the core (a
+    // light inside its carrier, like the Chosen One's or a shield's) it
+    // fades out: the light glows on the carrier as the blob did.
     vec3 l = to_light / d;
     float facing =
         (flags & 4) != 0
             ? 1.0
             : min(max(dot(n, l) + 0.5, 0.0) / max(l.y + 0.5, 0.05), 1.0);
+    float core = light.color_core.w;
+    facing = mix(1.0, facing, smoothstep(0.5 * core, core, d));
     float scale = (flags & 1) != 0 ? light.extra.x : 1.0;
     vec3 term = light.color_core.rgb * (falloff * facing * scale);
     sum += term;

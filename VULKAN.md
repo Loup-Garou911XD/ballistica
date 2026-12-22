@@ -833,7 +833,8 @@ lights with shadows instead of soft blobs. Off by default. Design:
   `RenderView::DrawLight`, which draws the same blobs as before, in
   their own batches tagged with a new `kLightBlobs` render command, and
   records a `LightDef` (position, blob size, color faded with height as
-  the blob is, brightness on objects, core) on the frame's view. `Renderer::SetViewLights` hands
+  the blob is, brightness on objects, core) on the frame's view.
+  `Renderer::SetViewLights` hands
   the renderer the main view's list before its light passes (null for
   views drawn to textures). GL ignores both, so its frames are
   unchanged (captures match within run-to-run noise).
@@ -848,12 +849,14 @@ lights with shadows instead of soft blobs. Off by default. Design:
   ground gets just what the blob gave it, the side toward a light keeps
   it and the far side goes dark. Over 3D distance, lights hovering a
   little off the ground lost about two thirds of their light under
-  them. Reflections skip facing (they're mirrored).
+  them. Reflections skip facing (they're mirrored). Facing fades out
+  inside a light's core, so a light inside its carrier (the Chosen
+  One's, a shield's) glows on it as the blob did.
 - Shadows: opaque ray-traced draws (not reflections or background
   passes) trace one ray to each of their 4 strongest
   lights, stopping the light's core short of its center (a shield's
-  inner radius, 0.3 for light nodes, 0.1 for fuses), so a shield's
-  carrier stays lit. Hard shadows, no history, so no grain or trails.
+  inner radius, 1.0 for light nodes, about a character's reach, 0.1
+  for fuses), so a light never shadows its own carrier. Hard shadows, no history, so no grain or trails.
 - New feature bit `kObjectRayLights` (spec constant 7); the pipeline
   key's feature field is 8 bits. History is only attached when shadows
   or occlusion are on.

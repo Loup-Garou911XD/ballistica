@@ -139,6 +139,11 @@ unchanged.
   max(L.y + 0.5, 0.05), 1)`. Ground gets just what the blob gave it,
   the side toward a light keeps it and the far side goes dark; facing
   never brightens past the blob.
+- Light nodes' core is 1.0, not 0.3: light nodes ride inside
+  characters (the Chosen One's), and with 0.3 the character's body
+  shadowed its own glow onto the ground. Facing also fades out inside
+  the core (smoothstep from half the core to the core), so the carrier
+  gets the glow the blob gave it.
 - Lights reach every main-view object draw that takes the light
   textures, floor reflections and background passes included (their
   blobs are skipped too); only the beauty pass's ray-traced draws trace
