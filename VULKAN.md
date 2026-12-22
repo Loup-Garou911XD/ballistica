@@ -778,9 +778,10 @@ code in `ray_history_vk.cc`.
 - Moving casters: a static receiver keeps valid history while what
   shadows or occludes it moves, which left trails behind running
   characters. Ray tracing instances that moved since last frame (a
-  draw's motion beyond idle sway, a new draw, or rebuilt geometry) get
-  custom index 1. A fragment whose rays hit one blends at most two
-  frames and marks its history (0.5 added to the frame count); the
+  draw's motion beyond idle sway, a new draw, or rebuilt geometry) have
+  the moving flag set in their row of the instance table (an instance's
+  custom index is its row). A fragment whose rays hit one blends at most
+  two frames and marks its history (0.5 added to the frame count); the
   next frame drops marked history instead of blending it, so a shadow
   that moved off clears at once. Static scenery keeps full smoothing.
 - Blending: `mix(history, fresh, 1 / n)`, with `n` capped so history
@@ -788,10 +789,13 @@ code in `ray_history_vk.cc`.
   frames, from the measured frame time), except near moving things
   (above). Pixels without history trace twice the occlusion rays (up
   to 16) and two shadow rays.
-- Settled pixels: where history is at the occlusion cap, two occlusion
-  rays a frame do instead of the quality setting's count, unless a
-  shadow ray or one of those two hits something moving (such a frame
-  counts for half of the result, so it needs them all). Their directions
+- Settled pixels: where history is at the occlusion cap, a third of the
+  quality setting's occlusion rays, but at least two (2, 2 and 4 for
+  Low, Medium and High), do for a frame, unless a shadow ray or one of
+  those hits something moving (such a frame counts for half of the
+  result, so it needs them all). This needs a cap of at least 7.5
+  frames (about 47 fps): slower frames average too few to make up for
+  missing rays and keep the full count. The settled rays' directions
   follow a low-discrepancy (R2) sequence across frames: with the usual
   noise, few rays a frame keep missing the same directions, which left
   wrong, hard-edged occlusion on walls. One ray showed a faint dot

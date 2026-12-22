@@ -3970,6 +3970,9 @@ void RendererVK::BindFrameUniforms_() {
     // ray_reflections_vk.cc); draws shade as usual under it.
     u.history_size[2] = static_cast<float>(
         debug_view_ == kDebugViewReflections ? 0 : debug_view_);
+    // The settled occlusion rays' place in their sequence, whose steps are
+    // 1024ths.
+    u.history_size[3] = static_cast<float>(frame_number_ % 1024);
     u.lights[0] = lights_active_ ? static_cast<float>(light_count_) : 0.0f;
   }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {

@@ -70,7 +70,8 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   // and for occlusion.
   vec4 history;
   // History image size; z picks a debug view (1: history length, 2:
-  // the ray-traced light alone; see RendererVK::BindFrameUniforms_).
+  // the ray-traced light alone; see RendererVK::BindFrameUniforms_). w:
+  // frame index, wrapping at 1024 (history.x wraps at 64).
   vec4 history_size;
   // x: how many lights (see RendererVK::SetViewLights).
   vec4 lights;
@@ -199,26 +200,32 @@ float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
   return 1.0 - occlusion / float(rays);
 }
 
-// The same where history already averages all the frames it may: a few
-// rays, which spread over the hemisphere across frames instead (the R2
+// The same where history already averages enough frames: a few rays,
+// which spread over the hemisphere across frames instead (the R2
 // sequence, from a different start per pixel). PixelNoise doesn't do for
-// this: its values at two offsets move together, so single rays would
-// miss most directions and get the occlusion wrong.
-const int kSettledOcclusionRays = 2;
-float SettledOcclusionVisibility(vec3 origin, vec3 n) {
+// this: its values at two offsets move together, so few rays would miss
+// most directions and get the occlusion wrong.
+float SettledOcclusionVisibility(vec3 origin, vec3 n, int rays) {
+  // R2's steps to the nearest odd 1024th, so the sequence carries on
+  // where the frame index (history_size.w) wraps, whatever the count.
+  const vec2 kStep = vec2(773.0, 583.0) / 1024.0;
   vec3 t, b;
   Basis(n, t, b);
   vec2 start = vec2(GradientNoise(gl_FragCoord.xy),
                     GradientNoise(gl_FragCoord.yx + 17.0));
-  float first = frame.history.x * float(kSettledOcclusionRays);
+  float first = frame.history_size.w * float(rays);
   float occlusion = 0.0;
-  for (int i = 0; i < kSettledOcclusionRays; i++) {
-    occlusion += Occlusion(
-        origin, n, t, b,
-        fract(start + (first + float(i)) * vec2(0.7548777, 0.5698403)));
+  for (int i = 0; i < rays; i++) {
+    occlusion += Occlusion(origin, n, t, b,
+                           fract(start + fract((first + float(i)) * kStep)));
   }
-  return 1.0 - occlusion / float(kSettledOcclusionRays);
+  return 1.0 - occlusion / float(rays);
 }
+
+// The least history (in frames) that can make up for fewer rays. The
+// cap shrinks with the frame rate; this is about 47 fps, clear of a
+// steady 50 or 60.
+const float kSettledMinFrames = 7.5;
 
 // Last frame's history for this surface, or a = 0 for none: the draw
 // is new, there's no history this frame, the point was off screen, or
@@ -392,10 +399,12 @@ float RayLight() {
   if (kRayAO) {
     // With something moving in reach, this frame counts for half of the
     // result (below), so it takes all its rays.
-    bool settled = kRayHistory && h.a >= frame.history.w - 1.0
-                   && ao_rays > kSettledOcclusionRays && !g_hit_moving;
+    int settled_rays = max(ao_rays / 3, 2);
+    bool settled = kRayHistory && frame.history.w >= kSettledMinFrames
+                   && h.a >= frame.history.w - 1.0
+                   && ao_rays > settled_rays && !g_hit_moving;
     if (settled) {
-      vis.y = SettledOcclusionVisibility(origin, n);
+      vis.y = SettledOcclusionVisibility(origin, n, settled_rays);
     }
     if (!settled || g_hit_moving) {
       vis.y = OcclusionVisibility(origin, n, ao_rays);

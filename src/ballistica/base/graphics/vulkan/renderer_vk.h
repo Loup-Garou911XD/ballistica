@@ -358,7 +358,8 @@ class RendererVK : public Renderer {
     /// Frame index (for noise), the shadow cone's tangent, and the most
     /// frames the history averages for shadows and for occlusion.
     float history[4];
-    /// The history images' size, in xy.
+    /// The history images' size in xy, the debug view in z, and the frame
+    /// index again in w, with a longer wrap (for settled occlusion rays).
     float history_size[4];
     /// x: how many lights (see ray_lights_vk.cc).
     float lights[4];
