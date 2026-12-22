@@ -33,6 +33,8 @@ layout(constant_id = 5) const bool kFacingRatio = false;
 // RendererVK::kObjectRayShadows, kObjectRayAO and kObjectRayHistory.
 layout(constant_id = 3) const bool kRayShadows = false;
 layout(constant_id = 4) const bool kRayAO = false;
+// The frame's lights instead of their blobs (see ray_lights_vk.cc).
+layout(constant_id = 7) const bool kRayLights = false;
 // RendererVK::kObjectRayHistory picks the build with this on.
 #ifdef RAY_HISTORY
 const bool kRayHistory = true;
@@ -58,6 +60,8 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   // History image size; z picks a debug view (1: history length, 2:
   // the ray-traced light alone; see RendererVK::BindFrameUniforms_).
   vec4 history_size;
+  // x: how many lights (see RendererVK::SetViewLights).
+  vec4 lights;
 } frame;
 
 // Last frame's (shadow, occlusion, distance to camera, frames). Frames
@@ -194,15 +198,61 @@ vec4 ReadHistory() {
 // For the history-length debug view.
 float g_history_frames = 0.0;
 
-// Shadow and occlusion multiplier for this fragment.
-float RayLight() {
-  // Face normal from the position's screen derivatives (some layouts
-  // have no normals), turned toward the camera.
-  vec3 to_cam = frame.cam_pos.xyz - v_world;
+// Keep in step with LightGPU in ray_lights_vk.cc.
+struct Light {
+  // Position and blob size (light reaches half of that).
+  vec4 pos_size;
+  // Color in light/shadow texture units, and where shadow rays stop
+  // short of the center.
+  vec4 color_core;
+  // x: brightness on objects relative to terrain.
+  vec4 extra;
+};
+layout(std430, set = 5, binding = 3) readonly buffer Lights {
+  Light lights[];
+};
+
+// What the frame's lights add to the light/shadow texture value here:
+// the blob texture's falloff (fit to within about 0.01) over horizontal
+// distance, as the blobs had it (over 3D distance, lights hovering a
+// little off the ground lost most of their light), times how squarely
+// the surface faces each light (wrapped, so surfaces side-on keep some
+// and the far side goes dark).
+vec3 FrameLights(vec3 n) {
+  vec3 sum = vec3(0.0);
+  int count = int(frame.lights.x);
+  for (int i = 0; i < count; i++) {
+    Light light = lights[i];
+    vec3 to_light = light.pos_size.xyz - v_world;
+    float reach = 0.5 * light.pos_size.w;
+    float t = length(to_light.xz) / reach;
+    float d = length(to_light);
+    if (t >= 1.0 || d < 1e-4) {
+      continue;
+    }
+    float t2 = t * t;
+    float falloff = 0.94 * exp(-3.4 * t) * (1.0 - t2 * t2);
+    float facing = max((dot(n, to_light / d) + 0.5) / 1.5, 0.0);
+    float scale = pc.params.y > 0.5 ? light.extra.x : 1.0;
+    sum += light.color_core.rgb * (falloff * facing * scale);
+  }
+  return sum;
+}
+
+// Face normal from the position's screen derivatives (some layouts
+// have no normals), turned toward the camera.
+vec3 FaceNormal() {
   vec3 n = normalize(cross(dFdx(v_world), dFdy(v_world)));
-  if (dot(n, to_cam) < 0.0) {
+  if (dot(n, frame.cam_pos.xyz - v_world) < 0.0) {
     n = -n;
   }
+  return n;
+}
+
+// Shadow and occlusion multiplier for this fragment.
+float RayLight() {
+  vec3 to_cam = frame.cam_pos.xyz - v_world;
+  vec3 n = FaceNormal();
   // Off the surface a little more with distance, against self-hits.
   vec3 origin = v_world + n * (0.01 + 0.002 * length(to_cam));
 
@@ -286,6 +336,17 @@ void main() {
   // Lights and shadows: 0.5 in the buffer is neutral.
   if (kLightShadow) {
     vec4 ls = textureProj(light_shadow_tex, v_light_shadow_uv);
+#ifdef RAY_QUERY
+    if (kRayLights) {
+      vec3 lit = FrameLights(FaceNormal());
+      if (frame.history_size.z > 2.5) {
+        // Debug view: the frame's lights alone.
+        out_color = vec4(lit, 1.0);
+        return;
+      }
+      ls.rgb += lit;
+    }
+#endif
     if (pc.params.z != 0.0) {
       c = c * vec4(2.0 * ls.rgb, 1.0) + vec4((ls.rgb - 0.5) * add_k, 0.0);
     } else {
@@ -298,6 +359,11 @@ void main() {
     float k = RayLight();
     if (frame.history_size.z > 0.5) {
       // Debug views: history length (white at the cap), or the light.
+      if (frame.history_size.z > 2.5) {
+        // The lights view shows only lit draws.
+        out_color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+      }
       float v = frame.history_size.z < 1.5
                     ? min(g_history_frames, frame.history.z) / frame.history.z
                     : k;

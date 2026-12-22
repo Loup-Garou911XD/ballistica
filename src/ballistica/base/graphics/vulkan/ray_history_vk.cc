@@ -83,8 +83,9 @@ void RendererVK::DestroyHistoryResources_() {
 }
 
 auto RendererVK::HistoryWanted_() const -> bool {
-  return ray_features_ != 0 && ray_settings_.smoothing
-         && supports_independent_blend_;
+  // Only shadows and occlusion keep history.
+  return (ray_features_ & (kObjectRayShadows | kObjectRayAO)) != 0
+         && ray_settings_.smoothing && supports_independent_blend_;
 }
 
 auto RendererVK::HistoryTarget_() -> RenderTarget* {

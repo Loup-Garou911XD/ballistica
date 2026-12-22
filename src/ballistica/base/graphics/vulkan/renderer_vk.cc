@@ -976,6 +976,7 @@ RendererVK::~RendererVK() {
   if (ray_tracing_) {
     DestroyRayResources_();
     DestroyHistoryResources_();
+    DestroyLightResources_();
   }
   for (auto& i : pipelines_) {
     vkDestroyPipeline(device_, i.second, nullptr);
@@ -1570,8 +1571,8 @@ void RendererVK::CreatePipelineObjects_() {
   // Per-frame uniforms: one buffer per frame in flight, with a block
   // written each time the values change, picked by dynamic offset.
   // With ray tracing, also last frame's history and this frame's motion
-  // matrices (see ray_history_vk.cc).
-  VkDescriptorSetLayoutBinding ubindings[3]{};
+  // matrices (see ray_history_vk.cc), and its lights (ray_lights_vk.cc).
+  VkDescriptorSetLayoutBinding ubindings[4]{};
   ubindings[0].binding = 0;
   ubindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
   ubindings[0].descriptorCount = 1;
@@ -1585,18 +1586,20 @@ void RendererVK::CreatePipelineObjects_() {
   ubindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   ubindings[2].descriptorCount = 1;
   ubindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-  linfo.bindingCount = ray_tracing_ ? 3 : 1;
+  ubindings[3] = ubindings[2];
+  ubindings[3].binding = 3;
+  linfo.bindingCount = ray_tracing_ ? 4 : 1;
   linfo.pBindings = ubindings;
   BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
                                           &frame_set_layout_));
   VkDescriptorPoolSize psizes[3] = {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kFramesInFlight},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight}};
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kFramesInFlight}};
   VkDescriptorPoolCreateInfo poolinfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolinfo.maxSets = kFramesInFlight;
-  poolinfo.poolSizeCount = linfo.bindingCount;
+  poolinfo.poolSizeCount = std::min(linfo.bindingCount, 3u);
   poolinfo.pPoolSizes = psizes;
   BA_VK_CHECK(
       vkCreateDescriptorPool(device_, &poolinfo, nullptr, &frame_pool_));
@@ -1634,6 +1637,7 @@ void RendererVK::CreatePipelineObjects_() {
   if (ray_tracing_) {
     CreateRayResources_();
     CreateHistoryResources_();
+    CreateLightResources_();
     set_layouts[kRaySet] = ray_set_layout_;
   }
   VkPipelineLayoutCreateInfo pinfo{
@@ -2390,6 +2394,8 @@ void RendererVK::EndFrame_() {
   if (ray_tracing_) {
     EndHistoryFrame_();
   }
+  // Each frame's main view says again (see SetViewLights).
+  lights_active_ = false;
 
   if (have_swapchain_image_) {
     Transition(cmd_, &swapchain_images_[swapchain_image_index_],
@@ -2794,8 +2800,8 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          | (static_cast<uint64_t>(program) << 7)
          | (static_cast<uint64_t>(color_format) << 11)
          | (static_cast<uint64_t>(depth_format) << 27)
-         | (static_cast<uint64_t>(features) << 43) | (samples_log2 << 50)
-         | (static_cast<uint64_t>(history) << 53);
+         | (static_cast<uint64_t>(features) << 43) | (samples_log2 << 51)
+         | (static_cast<uint64_t>(history) << 54);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -3021,6 +3027,8 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
   // Feature bits as specialization constants, bit i as constant i
   // (booleans are 32-bit), for both stages.
+  // PipelineKey gives features 8 bits.
+  static_assert(kFeatureBits <= 8);
   assert(features < (1u << kFeatureBits));
   VkBool32 spec_values[kFeatureBits]{};
   VkSpecializationMapEntry spec_entries[kFeatureBits]{};
@@ -3093,6 +3101,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       && pass_->type() == RenderPass::Type::kBeautyPass
       && view_data() == main_view_data() && !drawing_reflection()) {
     features |= ray_features_;
+    if (!lights_active_) {
+      features &= ~kObjectRayLights;
+    }
     // Opaque triangles go into the scene too (see MeshDataVK::Draw).
     if (!lines && material_.blend == BlendMode::kNone) {
       ray_draw_pending_ = true;
@@ -3597,15 +3608,20 @@ void RendererVK::BindFrameUniforms_() {
     u.history_size[0] = static_cast<float>(history_[0].width);
     u.history_size[1] = static_cast<float>(history_[0].height);
     // BA_VULKAN_RT_DEBUG=history shows history length instead of
-    // shading, and =light the ray-traced light alone.
+    // shading, =light the ray-traced light alone, and =lights the
+    // frame's lights alone.
     static const float debug_view = [] {
       auto env = g_core->platform->GetEnv("BA_VULKAN_RT_DEBUG");
       if (!env) {
         return 0.0f;
       }
-      return *env == "history" ? 1.0f : *env == "light" ? 2.0f : 0.0f;
+      return *env == "history"  ? 1.0f
+             : *env == "light"  ? 2.0f
+             : *env == "lights" ? 3.0f
+                                : 0.0f;
     }();
     u.history_size[2] = debug_view;
+    u.lights[0] = lights_active_ ? static_cast<float>(light_count_) : 0.0f;
   }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {
     return;
@@ -3778,9 +3794,11 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
     }
     if (args->program == Program::kObject) {
       if (args->light_shadow_int >= 0) {
-        m.sets[kLightShadowSlot] = LightShadowSet_(
-            static_cast<LightShadowType>(ints[args->light_shadow_int]));
+        auto type = static_cast<LightShadowType>(ints[args->light_shadow_int]);
+        m.sets[kLightShadowSlot] = LightShadowSet_(type);
         m.features |= kObjectLightShadow;
+        // Lights are dimmer on objects (see LightDef::object_scale).
+        o.params[1] = type == LightShadowType::kObject;
       }
       m.world_space =
           args->world_space_int >= 0 && ints[args->world_space_int] != 0;
@@ -3861,6 +3879,7 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
         // A new component, or the same one after a config change (which
         // puts its key back after this).
         motion_base_ = 0;
+        skip_light_blobs_ = false;
         ReadShading_(buffer);
         break;
       case RenderCommandBuffer::Command::kMotionKey: {
@@ -3872,6 +3891,9 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
       }
       case RenderCommandBuffer::Command::kLightBlobs:
         buffer->GetInt();
+        // The shader lights with these instead (main view only; see
+        // SetViewLights).
+        skip_light_blobs_ = lights_active_ && view_data() == main_view_data();
         break;
       case RenderCommandBuffer::Command::kSimpleComponentInlineColor:
       case RenderCommandBuffer::Command::kObjectComponentInlineColor: {
@@ -3922,7 +3944,8 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
         int flags = buffer->GetInt();
         auto* mesh = buffer->GetMeshRendererData<MeshDataVK>();
         uint64_t motion_id = next_motion_id();
-        if ((flags & kMeshDrawFlagNoReflection) && drawing_reflection()) {
+        if (((flags & kMeshDrawFlagNoReflection) && drawing_reflection())
+            || skip_light_blobs_) {
           break;
         }
         motion_id_ = motion_id;

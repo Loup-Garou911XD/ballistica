@@ -155,7 +155,8 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   uint32_t features = 0;
   if (ray_tracing_) {
     features = (ray_settings_.shadows ? kObjectRayShadows : 0)
-               | (ray_settings_.ao ? kObjectRayAO : 0);
+               | (ray_settings_.ao ? kObjectRayAO : 0)
+               | (ray_settings_.lights ? kObjectRayLights : 0);
   }
   if (features != ray_features_) {
     ray_features_ = features;
@@ -164,6 +165,7 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
         std::string("Vulkan ray-traced effects:")
             + (features & kObjectRayShadows ? " shadows" : "")
             + (features & kObjectRayAO ? " ambient-occlusion" : "")
+            + (features & kObjectRayLights ? " lights" : "")
             + (features == 0 ? " none" : "") + ".");
   }
 }

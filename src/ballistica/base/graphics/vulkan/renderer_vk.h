@@ -349,6 +349,8 @@ class RendererVK : public Renderer {
     float history[4];
     /// The history images' size, in xy.
     float history_size[4];
+    /// x: how many lights (see ray_lights_vk.cc).
+    float lights[4];
   };
 
   /// Program features, baked into pipelines as fragment-shader
@@ -372,7 +374,11 @@ class RendererVK : public Renderer {
   /// (opaque object draws in a rendering scope with the history
   /// attachment; see ray_history_vk.cc).
   static constexpr uint32_t kObjectRayHistory = 64;
-  static constexpr int kFeatureBits = 7;
+  /// The frame's lights (see ray_lights_vk.cc).
+  static constexpr uint32_t kObjectRayLights = 128;
+  static constexpr int kFeatureBits = 8;
+  /// Most lights a frame lights itself; past this it keeps the blobs.
+  static constexpr int kMaxLights = 64;
   /// Motion matrices a frame can hold (see MotionSlot_).
   static constexpr uint32_t kMaxMotionSlots = 4096;
   static constexpr VkFormat kHistoryFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -415,6 +421,8 @@ class RendererVK : public Renderer {
     /// is identity.
     BufferVK motion;
     uint32_t motion_used{};
+    /// This frame's lights (see ray_lights_vk.cc).
+    BufferVK lights;
     /// What uniform_set's history binding points at.
     VkImageView history_bound{};
     /// Uploads for this frame, submitted just ahead of `cmd`.
@@ -557,6 +565,9 @@ class RendererVK : public Renderer {
   /// After DrawMesh_: whether that draw goes into the scene.
   auto RayDrawPending_() const -> bool { return ray_draw_pending_; }
   void AddRayInstance_(RayMeshVK* mesh, const RayGeometryVK& geometry);
+  void SetViewLights(const std::vector<LightDef>* lights) override;
+  void CreateLightResources_();
+  void DestroyLightResources_();
   void DestroyRayMesh_(RayMeshVK* mesh);
   /// Frame end: build what's queued, into the upload commands.
   void BuildRayStructures_(VkCommandBuffer cmd);
@@ -811,6 +822,12 @@ class RendererVK : public Renderer {
   /// The pending draw moved since last frame (or is new), so rays that
   /// hit it shouldn't lean on history (see MotionSlot_).
   bool ray_draw_moving_{};
+  /// This view's lights are in the frame's light buffer, and the shader
+  /// lights with them in place of their blobs.
+  bool lights_active_{};
+  int light_count_{};
+  /// In a run of light blobs being left out (see kLightBlobs).
+  bool skip_light_blobs_{};
   float ray_model_world_[16]{};
   VkDescriptorSetLayout ray_set_layout_{};
   VkDescriptorPool ray_pool_{};

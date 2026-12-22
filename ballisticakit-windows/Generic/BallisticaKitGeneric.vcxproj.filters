@@ -715,6 +715,9 @@
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_history_vk.cc">
       <Filter>ballistica\base\graphics\vulkan</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_lights_vk.cc">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_tracing_vk.cc">
       <Filter>ballistica\base\graphics\vulkan</Filter>
     </ClCompile>
