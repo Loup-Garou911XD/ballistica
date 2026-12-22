@@ -79,6 +79,8 @@ void main() {
 
   HitTexCoord at = HitTextures(row, vertices, n, area, width);
   vec4 texel = HitTexture(instances[row].tex_color, at);
+  // object.frag's facing factor (kFacingRatio, a debug shading) is left
+  // out: rows don't say which draws have it.
   vec4 c = instances[row].color * texel;
   float add_k =
       ObjectAddScale(c.a, (row_flags & kInstancePremultiplied) != 0u ? 1.0

@@ -39,14 +39,14 @@ struct Light {
 };
 
 // What a light adds to the light/shadow texture value at a point with
-// normal n; false (and 0) for nothing. The blob texture's falloff (fit to within
-// about 0.01) over horizontal distance, as the blobs had it (over 3D
-// distance, lights hovering a little off the ground lost most of their
-// light), times how squarely the surface faces the light compared with
-// flat ground (wrapped, so surfaces side-on keep some and the far side
-// goes dark). face: whether to count facing. on_object: whether the
-// surface takes the object light texture (lights dimmer) rather than the
-// terrain's.
+// normal n; false (and 0) for nothing. The blob texture's falloff (fit
+// to within about 0.01) over horizontal distance, as the blobs had it
+// (over 3D distance, lights hovering a little off the ground lost most
+// of their light), times how squarely the surface faces the light
+// compared with flat ground (wrapped, so surfaces side-on keep some and
+// the far side goes dark). face: whether to count facing. on_object:
+// whether the surface takes the object light texture (lights dimmer)
+// rather than the terrain's.
 bool LightTerm(Light light, vec3 at, vec3 n, bool face, bool on_object,
                out vec3 term) {
   vec3 to_light = light.pos_size.xyz - at;

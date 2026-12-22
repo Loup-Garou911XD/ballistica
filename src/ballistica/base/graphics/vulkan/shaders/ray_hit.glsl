@@ -96,19 +96,6 @@ vec2 HitVertexUV(uint row, uint vertex) {
   return vec2(word & 0xFFFFu, word >> 16) / 65535.0;
 }
 
-// The hit's texture coordinates; 0 for meshes without.
-vec2 HitUV(uint row, uint prim, vec2 bary) {
-  if ((instances[row].flags & kInstanceHasUVs) == 0u) {
-    return vec2(0.0);
-  }
-  vec3 k = HitWeights(bary);
-  vec2 uv = vec2(0.0);
-  for (uint c = 0u; c < 3u; c++) {
-    uv += k[c] * HitVertexUV(row, HitVertex(row, prim, c));
-  }
-  return uv;
-}
-
 // Sign-extends a word's 16-bit halves.
 int Low16(uint word) { return int(word << 16) >> 16; }
 int High16(uint word) { return int(word) >> 16; }

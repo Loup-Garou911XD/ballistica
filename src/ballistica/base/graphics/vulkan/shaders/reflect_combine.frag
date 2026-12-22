@@ -3,7 +3,8 @@
 // Puts the traced reflections into the camera target's color: adds rgb
 // to what's left of it after dimming it by a (the strength of rays that
 // hit something, 0 for misses; see ray_reflections_vk.cc). Under MSAA
-// every sample of a pixel gets the same value.
+// every sample of a pixel gets the same value, which the trace scaled by
+// the share of them that show the reflecting surface.
 
 #version 450
 
