@@ -16,7 +16,8 @@
 // draw's own color came out (the color target clamped that away). A
 // full-screen draw adds that to the color, before the transparent
 // passes. Under MSAA the trace reads sample 0 of the targets and depth.
-// Rays that miss show the pixel's own cube map, as the draw would have.
+// Rays that hit something show its texture times its color; those that
+// miss show the pixel's own cube map, as the draw would have.
 // Each frame either traces or samples cube maps everywhere: draws skip
 // their cube map only in a scope that has the targets, and every such
 // scope is traced. See
@@ -24,12 +25,13 @@
 //
 // Debug: BA_VULKAN_RT_REFLECT_MISS=1 shades every ray as a miss (the
 // frame should match the cube map frame), BA_VULKAN_RT_REFLECT_DEBUG_
-// WEIGHT=1 shows the weight alone, BA_VULKAN_RT_DEBUG=reflections the
-// traced result alone.
+// WEIGHT=1 shows the weight alone, BA_VULKAN_RT_DEBUG=reflections (or
+// the dev console's Vulkan tab) the traced result alone.
 
 #if BA_ENABLE_VULKAN
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -59,8 +61,8 @@ constexpr int kTraceMiss = 1;
 constexpr int kTraceDebugWeight = 2;
 constexpr int kTraceDebugResult = 4;
 
-/// The debug flags the environment asks for.
-auto TraceDebugFlags() -> int {
+/// The debug flags the environment and the debug view ask for.
+auto TraceDebugFlags(int debug_view) -> int {
   static const int flags = [] {
     int out = 0;
     auto is_on = [](const char* name) {
@@ -73,13 +75,11 @@ auto TraceDebugFlags() -> int {
     if (is_on("BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT")) {
       out |= kTraceDebugWeight;
     }
-    auto debug = g_core->platform->GetEnv("BA_VULKAN_RT_DEBUG");
-    if (debug && *debug == "reflections") {
-      out |= kTraceDebugResult;
-    }
     return out;
   }();
-  return flags;
+  return flags
+         | (debug_view == Renderer::kDebugViewReflections ? kTraceDebugResult
+                                                          : 0);
 }
 
 auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
@@ -327,7 +327,12 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.viewport[3] = viewport.height();
   push.params[0] = reflect_depth_min_;
   push.params[1] = reflect_depth_max_ - reflect_depth_min_;
-  push.params[2] = static_cast<float>(TraceDebugFlags());
+  push.params[2] = static_cast<float>(TraceDebugFlags(debug_view_));
+  // One pixel's height at distance 1: the projection's y scale is the
+  // length of clip y's row.
+  const float* vp = reflect_view_proj_.m;
+  float y_scale = std::sqrt(vp[1] * vp[1] + vp[5] * vp[5] + vp[9] * vp[9]);
+  push.params[3] = 2.0f / std::max(1.0f, y_scale * viewport.height());
   vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
                      sizeof(push), &push);
   const VkStridedDeviceAddressRegionKHR* regions =
@@ -364,7 +369,7 @@ void RendererVK::CombineReflections_(VkFormat color_format,
   if (reflect_add_set_ == VK_NULL_HANDLE || !rendering_active_) {
     return;
   }
-  int debug = TraceDebugFlags();
+  int debug = TraceDebugFlags(debug_view_);
   bool overwrite = (debug & (kTraceDebugWeight | kTraceDebugResult)) != 0;
   VkPipeline pipeline = ReflectCombinePipeline_(
       color_format, depth_format, samples, history_scope_, overwrite);

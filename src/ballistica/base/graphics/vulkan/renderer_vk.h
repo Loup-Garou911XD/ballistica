@@ -796,7 +796,16 @@ class RendererVK : public Renderer {
   void DestroyImageDeferred(ImageVK* image);
   void DestroyImageNow(ImageVK* image);
   /// Record a layout change for an image into a command buffer.
-  void Transition(VkCommandBuffer cmd, ImageVK* image, VkImageLayout layout);
+  /// more_stages adds to the stages that use it in the new layout.
+  void Transition(VkCommandBuffer cmd, ImageVK* image, VkImageLayout layout,
+                  VkPipelineStageFlags2 more_stages = 0);
+  /// Stages besides fragment shaders that read textures: ray tracing,
+  /// for the reflection trace's hits and misses.
+  auto TextureReadStages_() const -> VkPipelineStageFlags2 {
+    return reflections_supported_
+               ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+               : VK_PIPELINE_STAGE_2_NONE;
+  }
   /// Run some commands on the GPU right away and wait for them. This
   /// stalls the GPU; only screenshot readback needs it (setup goes
   /// through UploadCommands).

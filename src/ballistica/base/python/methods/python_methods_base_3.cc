@@ -2720,9 +2720,10 @@ static PyMethodDef PySetRendererDebugViewDef = {
     "\n"
     "Show an internal view of the Vulkan renderer in place of normal\n"
     "shading: ``'off'``, ``'history'`` (ray result history length),\n"
-    "``'light'`` (ray-traced light alone) or ``'lights'`` (the frame's\n"
-    "lights alone). Other renderers ignore it. Not saved; the\n"
-    "``BA_VULKAN_RT_DEBUG`` env var sets it at launch.\n"
+    "``'light'`` (ray-traced light alone), ``'lights'`` (the frame's\n"
+    "lights alone) or ``'reflections'`` (traced reflections alone).\n"
+    "Other renderers ignore it. Not saved; the ``BA_VULKAN_RT_DEBUG``\n"
+    "env var sets it at launch.\n"
     "\n"
     ":meta private:",
 };

@@ -344,9 +344,9 @@ class Graphics {
   void set_render_profile(bool val);
 
   /// Name of the internal view a renderer shows in place of normal
-  /// shading ('off', 'history', 'light' or 'lights'; BA_VULKAN_RT_DEBUG
-  /// at launch). Returns false for an unknown name. Not saved; renderers
-  /// without such views ignore it.
+  /// shading ('off', 'history', 'light', 'lights' or 'reflections';
+  /// BA_VULKAN_RT_DEBUG at launch). Returns false for an unknown name. Not
+  /// saved; renderers without such views ignore it.
   auto render_debug_view() -> const std::string&;
   auto set_render_debug_view(const std::string& name) -> bool;
   /// Unit cube (edge 1, centered at origin) with flat face normals, for

@@ -4,6 +4,10 @@
 // Included by reflect.rgen, reflect.rmiss and reflect.rchit; not
 // compiled by itself. Needs GL_EXT_ray_tracing.
 
+// On the way in, it carries the pixel's cone instead, for picking mip
+// levels: color.x is its width where the ray starts (world units), dist
+// how much it widens per unit along the ray.
+
 struct ReflectPayload {
   // The hit's shaded color (closest hit); unused on a miss.
   vec3 color;

@@ -3,10 +3,9 @@
 // What a ray hit: the ray scene's instance table rows and readers for
 // the hit triangle's vertices (see ray_hit_data_vk.cc). Included, not
 // compiled by itself; include it before anything but #version and
-// #extension lines. The including shader declares the table itself,
-// e.g. `layout(std430, set = 6, binding = 1) readonly buffer
-// RayInstances { Instance instances[]; };`, indexed by the hit's
-// instance custom index.
+// #extension lines, with RAY_HIT_SET defined as the set the ray scene is
+// bound to. The readers take the hit's row (its instance custom index)
+// and load just the fields they use.
 
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -51,6 +50,11 @@ const uint kInstanceLightShadow = 4u;
 const uint kInstanceHasNormals = 8u;
 const uint kInstanceHasUVs = 16u;
 
+// The scene's instance table, by instance custom index.
+layout(std430, set = RAY_HIT_SET, binding = 1) readonly buffer RayInstances {
+  Instance instances[];
+};
+
 // Mesh data as 32-bit words. Our vertex fields and buffer sizes are
 // whole words, so 16-bit values get read with the word holding them.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer
@@ -59,10 +63,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer
 };
 
 // The triangle's vertex `corner` (0-2).
-uint HitVertex(Instance inst, uint prim, uint corner) {
+uint HitVertex(uint row, uint prim, uint corner) {
   uint i = prim * 3u + corner;
-  RayWords words = RayWords(inst.indices);
-  if (inst.index_size == 4u) {
+  RayWords words = RayWords(instances[row].indices);
+  if (instances[row].index_size == 4u) {
     return words.w[i];
   }
   uint word = words.w[i >> 1];
@@ -74,26 +78,32 @@ vec3 HitWeights(vec2 bary) {
   return vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 }
 
-vec3 HitPosition(Instance inst, uint vertex) {
-  uint at = vertex * inst.position_stride / 4u;
-  RayWords words = RayWords(inst.positions);
+vec3 HitPosition(uint row, uint vertex) {
+  uint at = vertex * instances[row].position_stride / 4u;
+  RayWords words = RayWords(instances[row].positions);
   return vec3(uintBitsToFloat(words.w[at]), uintBitsToFloat(words.w[at + 1u]),
               uintBitsToFloat(words.w[at + 2u]));
 }
 
-// The hit's texture coordinates (normalized uint16 pairs, as the
-// vertex input reads them); 0 for meshes without.
-vec2 HitUV(Instance inst, uint prim, vec2 bary) {
-  if ((inst.flags & kInstanceHasUVs) == 0u) {
+// A vertex's texture coordinates (a normalized uint16 pair, as the
+// vertex input reads it); only for meshes with kInstanceHasUVs.
+vec2 HitVertexUV(uint row, uint vertex) {
+  RayWords words = RayWords(instances[row].uvs);
+  uint word = words.w[(vertex * instances[row].uv_stride
+                       + instances[row].uv_offset)
+                      / 4u];
+  return vec2(word & 0xFFFFu, word >> 16) / 65535.0;
+}
+
+// The hit's texture coordinates; 0 for meshes without.
+vec2 HitUV(uint row, uint prim, vec2 bary) {
+  if ((instances[row].flags & kInstanceHasUVs) == 0u) {
     return vec2(0.0);
   }
-  RayWords words = RayWords(inst.uvs);
   vec3 k = HitWeights(bary);
   vec2 uv = vec2(0.0);
   for (uint c = 0u; c < 3u; c++) {
-    uint v = HitVertex(inst, prim, c);
-    uint word = words.w[(v * inst.uv_stride + inst.uv_offset) / 4u];
-    uv += k[c] * (vec2(word & 0xFFFFu, word >> 16) / 65535.0);
+    uv += k[c] * HitVertexUV(row, HitVertex(row, prim, c));
   }
   return uv;
 }
@@ -106,21 +116,21 @@ int High16(uint word) { return int(word) >> 16; }
 // object-to-world matrix for world space), normalized: interpolated
 // from the vertices' normalized int16 normals, or the triangle's own
 // normal for meshes without (pointing whichever way its winding says).
-vec3 HitNormal(Instance inst, uint prim, vec2 bary) {
-  uint v0 = HitVertex(inst, prim, 0u);
-  uint v1 = HitVertex(inst, prim, 1u);
-  uint v2 = HitVertex(inst, prim, 2u);
-  if ((inst.flags & kInstanceHasNormals) == 0u) {
-    vec3 p0 = HitPosition(inst, v0);
+vec3 HitNormal(uint row, uint prim, vec2 bary) {
+  uint v0 = HitVertex(row, prim, 0u);
+  uint v1 = HitVertex(row, prim, 1u);
+  uint v2 = HitVertex(row, prim, 2u);
+  if ((instances[row].flags & kInstanceHasNormals) == 0u) {
+    vec3 p0 = HitPosition(row, v0);
     return normalize(
-        cross(HitPosition(inst, v1) - p0, HitPosition(inst, v2) - p0));
+        cross(HitPosition(row, v1) - p0, HitPosition(row, v2) - p0));
   }
-  RayWords words = RayWords(inst.positions);
+  RayWords words = RayWords(instances[row].positions);
   vec3 k = HitWeights(bary);
   uint verts[3] = uint[3](v0, v1, v2);
   vec3 n = vec3(0.0);
   for (uint c = 0u; c < 3u; c++) {
-    uint at = (verts[c] * inst.position_stride + inst.normal_offset) / 4u;
+    uint at = (verts[c] * instances[row].position_stride + instances[row].normal_offset) / 4u;
     uint xy = words.w[at];
     uint z = words.w[at + 1u];
     vec3 vn = vec3(Low16(xy), High16(xy), Low16(z)) / 32767.0;

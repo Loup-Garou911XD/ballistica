@@ -4,9 +4,9 @@
 // target (see ray_reflections_vk.cc). Reads the weight and surface
 // targets the opaque object draws wrote (reflect_surface.glsl) and the
 // depth buffer (sample 0 of each under MSAA, built with MULTISAMPLE),
-// traces toward the mirror direction, shades misses with the pixel's
-// own cube map, and writes weight times the result, less the surface's
-// deficit, for the combine.
+// traces toward the mirror direction, takes the hit's color or shades
+// misses with the pixel's own cube map, and writes weight times that,
+// less the surface's deficit, for the combine.
 
 #version 460
 #extension GL_EXT_ray_tracing : require
@@ -23,7 +23,8 @@ layout(push_constant) uniform Push {
   // The camera target's viewport in pixels: x, y, width, height.
   vec4 viewport;
   // x, y: the depth range (min, max - min) the world was drawn with.
-  // z: flags (kFlag* below).
+  // z: flags (kFlag* below). w: how much a pixel widens per unit of
+  // distance from the camera.
   vec4 params;
 } pc;
 
@@ -52,6 +53,20 @@ layout(set = 1, binding = 0) uniform accelerationStructureEXT scene;
 layout(set = 2, binding = 1) uniform samplerCube cubes[];
 
 layout(location = 0) rayPayloadEXT ReflectPayload payload;
+
+// How much the surface's normal turns over one pixel. The smaller step
+// of each pair counts, so edges where something else begins don't.
+float NormalStep(ivec2 p, vec3 n) {
+  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  float widest = 0.0;
+  for (int axis = 0; axis < 2; axis++) {
+    ivec2 d = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    vec3 a = SurfaceNormal(FETCH(surface_tex, max(p - d, ivec2(0)))) - n;
+    vec3 b = SurfaceNormal(FETCH(surface_tex, min(p + d, last))) - n;
+    widest = max(widest, min(dot(a, a), dot(b, b)));
+  }
+  return sqrt(widest);
+}
 
 void main() {
   ivec2 p = ivec2(gl_LaunchIDEXT.xy);
@@ -93,16 +108,28 @@ void main() {
   vec3 view_dir = to_pixel / depth_dist;
   vec3 n = SurfaceNormal(surface);
   vec3 dir = reflect(view_dir, n);
+  // Rays start on the surface and must not hit it again. The cull flag
+  // drops triangles facing away, as drawing does, so a ray starting a
+  // hair below its surface, or that a smooth normal sends into a coarse
+  // mesh, leaves the mesh from inside unhindered. The minimum distance
+  // takes care of the rest: starting a hair above, and double-sided
+  // surfaces. It grows with distance, as precision drops.
   vec3 origin = pc.cam_pos.xyz + view_dir * surface.w;
-  origin += n * (0.01 + 0.002 * surface.w);
+  float t_min = 0.01 + 0.001 * surface.w;
 
-  payload.color = vec3(0.0);
-  payload.dist = -1.0;
+  // The pixel's cone, for the hit's mip level. A flat mirror doesn't
+  // change how it widens; on a curved one the ray turns by twice what
+  // the normal does.
+  payload.color = vec3(pc.params.w * surface.w, 0.0, 0.0);
+  payload.dist = pc.params.w + 2.0 * NormalStep(p, n);
   payload.instance = 0u;
   payload.flags = 0u;
   if ((flags & kFlagMiss) == 0) {
-    traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, origin, 0.0, dir,
-                1000.0, 0);
+    traceRayEXT(scene,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                0xFF, 0, 0, 0, origin, t_min, dir, 1000.0, 0);
+  } else {
+    payload.dist = -1.0;
   }
   vec3 color = payload.color;
   if (payload.dist < 0.0) {

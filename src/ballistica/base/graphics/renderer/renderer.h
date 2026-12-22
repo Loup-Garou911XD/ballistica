@@ -94,8 +94,9 @@ class Renderer {
 
   /// Show an internal view instead of normal shading, for renderers that
   /// have some: 0 off, 1 history length, 2 ray-traced light alone, 3
-  /// lights alone. Graphics context only.
+  /// lights alone, 4 traced reflections alone. Graphics context only.
   virtual void SetDebugView(int view) {}
+  static constexpr int kDebugViewReflections = 4;
 
   /// Turn GPU frame timing (the part of BA_RENDER_PROFILE the renderer
   /// does) on or off, for renderers that can. Graphics context only.

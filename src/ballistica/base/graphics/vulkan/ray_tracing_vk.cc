@@ -484,7 +484,22 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
     // Shaders find the instance's row (what the ray hit) by this.
     instance.instanceCustomIndex = rf.count;
     instance.mask = 0xFF;
-    instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    // Reflection rays cull what drawing culls (shadow and occlusion rays
+    // hit both sides). Facing goes by the mesh's own winding, whatever
+    // the transform; mirroring ones come with flipped culling. (What GL
+    // calls counterclockwise is Vulkan rays' clockwise, their default.)
+    const float* t = ray_model_world_;
+    bool mirrored = t[0] * (t[5] * t[10] - t[6] * t[9])
+                        - t[4] * (t[1] * t[10] - t[2] * t[9])
+                        + t[8] * (t[1] * t[6] - t[2] * t[5])
+                    < 0.0f;
+    if (material_.double_sided) {
+      instance.flags =
+          VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    } else if (draw_front_ == mirrored) {
+      instance.flags =
+          VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR;
+    }
     instance.accelerationStructureReference = mesh->address;
     memcpy(static_cast<VkAccelerationStructureInstanceKHR*>(rf.instances.mapped)
                + rf.count,

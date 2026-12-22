@@ -183,7 +183,8 @@ DebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
 }
 
 /// The stages and accesses that use an image in a given layout, for
-/// barriers. Only fragment shaders sample images.
+/// barriers. Only fragment shaders sample images, but for textures the
+/// reflection trace reads too (see TextureReadStages_).
 static void LayoutUse(VkImageLayout layout, VkPipelineStageFlags2* stages,
                       VkAccessFlags2* access) {
   switch (layout) {
@@ -223,12 +224,15 @@ static void LayoutUse(VkImageLayout layout, VkPipelineStageFlags2* stages,
 }
 
 /// Record a layout change for part of an image, waiting only on the
-/// work that used it in the old layout.
+/// work that used it in the old layout. The new layout's use can take in
+/// more stages (with the same accesses).
 static void ImageBarrier(VkCommandBuffer cmd, VkImage image,
                          const VkImageSubresourceRange& range,
-                         VkImageLayout from, VkImageLayout to) {
+                         VkImageLayout from, VkImageLayout to,
+                         VkPipelineStageFlags2 more_stages = 0) {
   VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
   LayoutUse(to, &b.dstStageMask, &b.dstAccessMask);
+  b.dstStageMask |= more_stages;
   if (from == VK_IMAGE_LAYOUT_UNDEFINED) {
     // Nothing to wait for or flush, but chain through the stages that
     // come next so the transition still follows any semaphore wait
@@ -703,7 +707,8 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
       GenerateMips_(cmd, width, height, mips);
     } else {
       renderer_->Transition(cmd, &image_,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            renderer_->TextureReadStages_());
     }
     // Freed once the frame these uploads go out with is done.
     renderer_->DestroyBufferDeferred(&staging);
@@ -740,7 +745,10 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
     auto barrier = [&](uint32_t level, VkImageLayout from, VkImageLayout to) {
       ImageBarrier(cmd, image_.image,
                    {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, image_.layers},
-                   from, to);
+                   from, to,
+                   to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                       ? renderer_->TextureReadStages_()
+                       : 0);
     };
     for (uint32_t i = 1; i < mips; i++) {
       barrier(i - 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1672,7 +1680,11 @@ auto RendererVK::DebugViewFromEnv_() -> int {
   if (!env) {
     return 0;
   }
-  return *env == "history" ? 1 : *env == "light" ? 2 : *env == "lights" ? 3 : 0;
+  return *env == "history"       ? 1
+         : *env == "light"       ? 2
+         : *env == "lights"      ? 3
+         : *env == "reflections" ? kDebugViewReflections
+                                 : 0;
 }
 
 void RendererVK::SetDebugView(int view) { debug_view_ = view; }
@@ -1874,7 +1886,8 @@ auto RendererVK::CreateRGBA8Image(uint32_t width, uint32_t height,
   c.imageExtent = {width, height, 1};
   vkCmdCopyBufferToImage(cmd, staging.buffer, image.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-  Transition(cmd, &image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  Transition(cmd, &image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             TextureReadStages_());
   DestroyBufferDeferred(&staging);
   return image;
 }
@@ -2137,13 +2150,14 @@ void RendererVK::DestroyImageNow(ImageVK* image) {
 }
 
 void RendererVK::Transition(VkCommandBuffer cmd, ImageVK* image,
-                            VkImageLayout layout) {
+                            VkImageLayout layout,
+                            VkPipelineStageFlags2 more_stages) {
   if (image->layout == layout) {
     return;
   }
   ImageBarrier(cmd, image->image,
                {image->aspect, 0, image->mip_levels, 0, image->layers},
-               image->layout, layout);
+               image->layout, layout, more_stages);
   image->layout = layout;
 }
 
@@ -3952,8 +3966,10 @@ void RendererVK::BindFrameUniforms_() {
     u.history[3] = cap(0.16);
     u.history_size[0] = static_cast<float>(history_[0].width);
     u.history_size[1] = static_cast<float>(history_[0].height);
-    // See SetDebugView.
-    u.history_size[2] = static_cast<float>(debug_view_);
+    // See SetDebugView. The reflections view is the trace's (see
+    // ray_reflections_vk.cc); draws shade as usual under it.
+    u.history_size[2] = static_cast<float>(
+        debug_view_ == kDebugViewReflections ? 0 : debug_view_);
     u.lights[0] = lights_active_ ? static_cast<float>(light_count_) : 0.0f;
   }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {

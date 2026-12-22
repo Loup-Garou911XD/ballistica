@@ -26,13 +26,13 @@ _RADII = (0.5, 1.0, 1.5, 2.0, 3.0)
 #: Max FPS presets (-1 is unlimited, as the setting stores it).
 _MAX_FPS = (30, 60, 120, 144, 240, -1)
 
-#: Internal views the renderer can show, as (name, button label). Add
-#: the reflections view here once the renderer has one.
+#: Internal views the renderer can show, as (name, button label).
 _DEBUG_VIEWS = (
     ('off', 'Off'),
     ('history', 'History'),
     ('light', 'Light'),
     ('lights', 'Lights'),
+    ('reflections', 'Reflections'),
 )
 
 # Layout, in virtual units.

@@ -5,6 +5,8 @@
 // The ray-traced build (RendererVK::ray_tracing_); see ray_tracing_vk.cc.
 #extension GL_EXT_ray_query : require
 #extension GL_GOOGLE_include_directive : require
+// RendererVK::kRaySet.
+#define RAY_HIT_SET 6
 #include "ray_hit.glsl"
 #endif
 #ifdef RAY_REFLECT
@@ -25,8 +27,8 @@ layout(push_constant) uniform PushConstants {
   // RAY_REFLECT, 8 to leave the cube map to the reflection trace and
   // write the reflection targets instead.
   // z: 1 for transparent draws.
-  // w: with kRayHistory, the draw's motion slot (0 static, -1 new; see
-  // RendererVK::MotionSlot_).
+  // w: with kRayHistory or RAY_REFLECT, the draw's motion slot (0
+  // static, -1 new; see RendererVK::MotionSlot_).
   vec4 params;
   // Reflection color (used when kReflect is on). With params.y flag 8,
   // w is the reflection type and cube map slot (PackReflectKind).
@@ -83,10 +85,6 @@ layout(std430, set = 5, binding = 2) readonly buffer Motion {
 };
 
 layout(set = 6, binding = 0) uniform accelerationStructureEXT scene;
-// The scene's instance table, by instance custom index.
-layout(std430, set = 6, binding = 1) readonly buffer RayInstances {
-  Instance instances[];
-};
 layout(location = 4) in vec3 v_world;
 
 #ifdef RAY_HISTORY

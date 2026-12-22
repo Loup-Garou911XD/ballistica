@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1650,7 +1651,8 @@ void Graphics::set_render_profile(bool val) {
 
 namespace {
 // Internal views by name; the index is what renderers get.
-const char* const kRenderDebugViews[] = {"off", "history", "light", "lights"};
+const char* const kRenderDebugViews[] = {"off", "history", "light", "lights",
+                                         "reflections"};
 }  // namespace
 
 auto Graphics::render_debug_view() -> const std::string& {
@@ -1671,7 +1673,7 @@ auto Graphics::render_debug_view() -> const std::string& {
 auto Graphics::set_render_debug_view(const std::string& name) -> bool {
   assert(g_base->InLogicThread());
   int index{-1};
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < static_cast<int>(std::size(kRenderDebugViews)); ++i) {
     if (name == kRenderDebugViews[i]) {
       index = i;
     }
