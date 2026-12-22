@@ -1,6 +1,6 @@
 # Ray traced dynamic lights (Vulkan)
 
-Status: approved design, not implemented.
+Status: implemented (see "As built" at the end).
 
 Part A of three ray tracing follow-ups (A: dynamic lights; B: hit data,
 reflections and color bleeding; C: see-through blockers and tinted
@@ -124,3 +124,21 @@ share that's blocked.
 
 It would reuse this design's light list and `kLightBlobs` tagging
 unchanged.
+
+## As built
+
+- Falloff is over horizontal distance, as the blobs had it, not 3D
+  distance: over 3D distance, lights hovering 0.6 to 1 unit up lit the
+  ground under them at about a third of the blob (scene mean 0.442
+  against 0.456; horizontal gives 0.452). Facing still uses the 3D
+  direction.
+- Facing is wrapped, `max((N.L + 0.5) / 1.5, 0)`, so pools on flat
+  ground keep the blob's size and side-on surfaces keep some light.
+- The falloff is a fit of the blob texture,
+  `0.94 * exp(-3.4 t) * (1 - t^4)` (within 0.013), rather than a texture
+  read.
+- `kLightBlobs` is put once after a component's config and ends at the
+  next shader command (no closing value).
+- Only draws that take the light textures get lights, as with the
+  blobs. History is only attached when shadows or occlusion are on.
+- Light shadow rays don't mark history as moving (they have none).

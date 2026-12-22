@@ -52,15 +52,15 @@
 - Produces: `RenderCommandBuffer::Command::kLightBlobs` with one int (1 open, 0 close).
 - Produces: `virtual void Renderer::SetViewLights(const std::vector<LightDef>* lights) {}`, called in `Renderer::RenderLightAndShadowPasses` start: main view passes its list, texture views (`RenderTextureViews` path) pass `nullptr`.
 
-- [ ] **Step 1: Baseline captures.** Release build at HEAD; capture the menu and the blast replay (`pre_fxreplay.py`, SHOTS=10, MAXFPS=60) on GL and Vulkan (RT on, lights unset) into `$SP/dl/base_*`.
-- [ ] **Step 2: Implement the interfaces above.** Call sites:
+- [x] **Step 1: Baseline captures.** Release build at HEAD; capture the menu and the blast replay (`pre_fxreplay.py`, SHOTS=10, MAXFPS=60) on GL and Vulkan (RT on, lights unset) into `$SP/dl/base_*`.
+- [x] **Step 2: Implement the interfaces above.** Call sites:
   - `LightNode::Draw`: `DrawLight(pos, 20*radius_*s_scale, color*0.65*intensity_, 1.0f, 0.3f, s_density)`.
   - `ShieldNode::Draw`: `DrawLight(pos, 3.4f*rs, color*b, 0.4f, rs, s_density)` where `b` is today's `brightness` without its `s_density` factor (so `0.8f * o`, times the flash boost).
   - `BombNode` fuse: `DrawLight(light_translate_, s, r, g, b, 1.0f, 0.1f, 1.0f)`.
   - GL and VK command loops read and drop the int.
-- [ ] **Step 3: Build both configs** (`make cmake-build`, `make cmake-build CMAKE_BUILD_TYPE=Release`). Expected: no errors.
-- [ ] **Step 4: Compare against the baseline.** Same captures as Step 1; per-shot mean brightness equal to Step 1 within 0.002 on GL and Vulkan for in-game shots (replay timing jitter aside, compare matching scenes). Debug build: GL replay with no FATAL (command stream in step).
-- [ ] **Step 5: Lint and commit.** `tools/pcommand formatcode`, `make cpplint`; commit "Engine: per-view light list and tagged light blobs".
+- [x] **Step 3: Build both configs** (`make cmake-build`, `make cmake-build CMAKE_BUILD_TYPE=Release`). Expected: no errors.
+- [x] **Step 4: Compare against the baseline.** Same captures as Step 1; per-shot mean brightness equal to Step 1 within 0.002 on GL and Vulkan for in-game shots (replay timing jitter aside, compare matching scenes). Debug build: GL replay with no FATAL (command stream in step).
+- [x] **Step 5: Lint and commit.** `tools/pcommand formatcode`, `make cpplint`; commit "Engine: per-view light list and tagged light blobs".
 
 ### Task 2: Ray Traced Lights setting
 
@@ -73,9 +73,9 @@
 **Interfaces:**
 - Produces: `ray_settings_.lights` (bool) readable by Tasks 3 and 4; ray tracing resources set up when shadows, AO or lights are on.
 
-- [ ] **Step 1: Implement.** Mirror `kRayTracedSmoothing` plumbing exactly, including the env override pattern used for `BA_VULKAN_RT_SHADOWS`.
-- [ ] **Step 2: Check.** `tools/pcommand pylint` on graphics.py, `make mypy`, `make cpplint`. Release run on NVIDIA with `PRECFG='{"Ray Traced Lights": true}'`: log shows ray tracing on; screenshot of Settings > Graphics shows the row and footnote; Intel run shows it greyed. Config restored after.
-- [ ] **Step 3: Commit** "Settings: Ray Traced Lights".
+- [x] **Step 1: Implement.** Mirror `kRayTracedSmoothing` plumbing exactly, including the env override pattern used for `BA_VULKAN_RT_SHADOWS`.
+- [x] **Step 2: Check.** `tools/pcommand pylint` on graphics.py, `make mypy`, `make cpplint`. Release run on NVIDIA with `PRECFG='{"Ray Traced Lights": true}'`: log shows ray tracing on; screenshot of Settings > Graphics shows the row and footnote; Intel run shows it greyed. Config restored after.
+- [x] **Step 3: Commit** "Settings: Ray Traced Lights".
 
 ### Task 3: Vulkan light buffer, blob skipping and lighting
 
@@ -90,13 +90,13 @@
 - Produces: while `lights_active_` and inside a `kLightBlobs` run in the main view, draw calls are skipped (state commands still consumed).
 - Produces: object draws (opaque and transparent) in the beauty pass get `kObjectRayLights` when `lights_active_`; any draw with ray features uses the Rt frag module. `push.extra.object.params[1] = 1` for draws with `LightShadowType::kObject`.
 
-- [ ] **Step 1: Shader lighting.** In the `RAY_QUERY` build, when `kRayLights`, before the existing light/shadow combine, add to `ls.rgb` for each light: `color * texture(light_soft_tex, vec2(0.5 + d / size, 0.5)).r * max(dot(n, l), 0) * (params.y ? object_scale : 1)`, skipping `d >= size * 0.5` and `d < 1e-4`. `light_soft_tex` is the base asset `light_soft()` bound at frame set binding 4. When `kLightShadow` is off for the draw, start from neutral 0.5.
-- [ ] **Step 2: Debug view.** `BA_VULKAN_RT_DEBUG=lights` sets `history_size.z = 3`; output `vec3(sum of light terms)`.
-- [ ] **Step 3: Build, compile shaders, update_project.**
-- [ ] **Step 4: Brightness check.** Captures with lights on vs Task 1 baseline (menu, replay): in-game mean within 0.02. Debug view shows discs that brighten faces toward lights.
-- [ ] **Step 5: Fallback check.** Temporarily `kMaxLights = 1`: replay captures match blob baseline within 0.002; restore 64.
-- [ ] **Step 6: Validation.** Debug build, sync validation, replay with lights on and MSAA 4: 0 hazards, 0 VUIDs.
-- [ ] **Step 7: Commit** "Vulkan renderer: ray traced lights (lighting)".
+- [x] **Step 1: Shader lighting.** In the `RAY_QUERY` build, when `kRayLights`, before the existing light/shadow combine, add to `ls.rgb` for each light: `color * texture(light_soft_tex, vec2(0.5 + d / size, 0.5)).r * max(dot(n, l), 0) * (params.y ? object_scale : 1)`, skipping `d >= size * 0.5` and `d < 1e-4`. `light_soft_tex` is the base asset `light_soft()` bound at frame set binding 4. When `kLightShadow` is off for the draw, start from neutral 0.5.
+- [x] **Step 2: Debug view.** `BA_VULKAN_RT_DEBUG=lights` sets `history_size.z = 3`; output `vec3(sum of light terms)`.
+- [x] **Step 3: Build, compile shaders, update_project.**
+- [x] **Step 4: Brightness check.** Captures with lights on vs Task 1 baseline (menu, replay): in-game mean within 0.02. Debug view shows discs that brighten faces toward lights.
+- [x] **Step 5: Fallback check.** Temporarily `kMaxLights = 1`: replay captures match blob baseline within 0.002; restore 64.
+- [x] **Step 6: Validation.** Debug build, sync validation, replay with lights on and MSAA 4: 0 hazards, 0 VUIDs.
+- [x] **Step 7: Commit** "Vulkan renderer: ray traced lights (lighting)".
 
 ### Task 4: Shadows toward lights
 
@@ -106,11 +106,11 @@
 **Interfaces:**
 - Consumes: Task 3 light loop and `kRayLights`.
 
-- [ ] **Step 1: Implement.** For opaque draws (`pc.params.z == 0`), keep the 4 largest light terms (by luminance) and trace one ray each from the surface origin used by `ShadowVisibility` toward the light center with `t_max = d - core`; skip the ray when `t_max <= 0.01`. Multiply that light's term by the hit result (0 or 1). Sets `g_hit_moving` like other rays (history logic unchanged).
-- [ ] **Step 2: Captures.** Replay with blasts: shadows from characters and props visible in blast light; a shielded character is lit by its own shield (Review Focus 1).
-- [ ] **Step 3: Validation and live toggle.** Sync validation on NVIDIA: replay with lights on, MSAA 4x; live run toggling Ray Traced Lights on, off, on with `pre_hist_live.py` adapted; `BA_VULKAN_CORE13=0` run; Intel run. All 0 hazards, 0 VUIDs, 0 tracebacks.
-- [ ] **Step 4: Cost.** Release, replay, MAXFPS -1, `BA_RENDER_PROFILE=1`: GPU time with sun shadows only vs plus lights. Record in VULKAN.md.
-- [ ] **Step 5: Commit** "Vulkan renderer: shadows toward ray traced lights".
+- [x] **Step 1: Implement.** For opaque draws (`pc.params.z == 0`), keep the 4 largest light terms (by luminance) and trace one ray each from the surface origin used by `ShadowVisibility` toward the light center with `t_max = d - core`; skip the ray when `t_max <= 0.01`. Multiply that light's term by the hit result (0 or 1). Sets `g_hit_moving` like other rays (history logic unchanged).
+- [x] **Step 2: Captures.** Replay with blasts: shadows from characters and props visible in blast light; a shielded character is lit by its own shield (Review Focus 1).
+- [x] **Step 3: Validation and live toggle.** Sync validation on NVIDIA: replay with lights on, MSAA 4x; live run toggling Ray Traced Lights on, off, on with `pre_hist_live.py` adapted; `BA_VULKAN_CORE13=0` run; Intel run. All 0 hazards, 0 VUIDs, 0 tracebacks.
+- [x] **Step 4: Cost.** Release, replay, MAXFPS -1, `BA_RENDER_PROFILE=1`: GPU time with sun shadows only vs plus lights. Record in VULKAN.md.
+- [x] **Step 5: Commit** "Vulkan renderer: shadows toward ray traced lights".
 
 ### Task 5: Docs
 
@@ -118,6 +118,6 @@
 - Modify: `VULKAN.md` (env table row `BA_VULKAN_RT_LIGHTS`, settings table row, debug view value, a "### Ray traced lights" section with results; idea 4 marked done)
 - Modify: spec status to "implemented" with an "As built" list of deviations; this plan's boxes checked.
 
-- [ ] **Step 1: Write docs; `grep -cP "\x{2014}"` (em dash) on changed files is 0.**
-- [ ] **Step 2: Final checks:** formatcode, cpplint, pylint, mypy, `tools/pcommand update_project --check`; config restored (`Ray Traced Smoothing` False, `Graphics Quality` Auto).
-- [ ] **Step 3: Commit** "Docs: ray traced lights".
+- [x] **Step 1: Write docs; `grep -cP "\x{2014}"` (em dash) on changed files is 0.**
+- [x] **Step 2: Final checks:** formatcode, cpplint, pylint, mypy, `tools/pcommand update_project --check`; config restored (`Ray Traced Smoothing` False, `Graphics Quality` Auto).
+- [x] **Step 3: Commit** "Docs: ray traced lights".

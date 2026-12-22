@@ -69,8 +69,9 @@ below). Environment variables override the settings, for testing:
 | `BA_VULKAN_DEVICE=<index>` | Pick a physical device instead of the automatic choice or the GPU setting. |
 | `BA_VULKAN_RT_SHADOWS=0/1` | Ray-traced shadows on or off, over the setting (needs ray query support; RTX and similar). |
 | `BA_VULKAN_RT_AO=0/1` | Ray-traced ambient occlusion on or off, over the setting. |
+| `BA_VULKAN_RT_LIGHTS=0/1` | Ray-traced lights (light nodes, shields and fuses as point lights with shadows) on or off, over the setting. |
 | `BA_VULKAN_RAY_TRACING=0` | Don't set up ray tracing at all, even on capable devices. |
-| `BA_VULKAN_RT_DEBUG=history/light` | Show each ray-traced pixel's history length (white at the cap) or the ray-traced light alone, instead of shading. |
+| `BA_VULKAN_RT_DEBUG=history/light/lights` | Show each ray-traced pixel's history length (white at the cap), the ray-traced light alone, or the ray-traced lights alone (with their shadows), instead of shading. |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
 | `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
@@ -630,6 +631,7 @@ in the app config like the other graphics settings:
 | Occlusion Strength | `Ray Traced AO Strength` | 0 to 1 | at once |
 | Occlusion Radius | `Ray Traced AO Radius` | 0.25 to 3 | at once |
 | Occlusion Quality | `Ray Traced AO Quality` | Low, Medium, High | at once |
+| Ray-Traced Lights | `Ray Traced Lights` | on/off (off) | at once |
 | Temporal Smoothing | `Ray Traced Smoothing` | on/off (on) | at once |
 
 - The Renderer row shows in builds with Vulkan support; the rest only
@@ -820,9 +822,54 @@ Results (RTX 3050 Laptop, release):
   `BA_VULKAN_CORE13=0`, and while changing MSAA, resolution scale,
   smoothing and quality in play with texture views on screen.
 
+### Ray traced lights
+
+With "Ray Traced Lights" on, light nodes (blasts, flags, bases, spawn
+points and so on), shields and bomb fuses light the scene as point
+lights with shadows instead of soft blobs. Off by default. Design:
+`docs/superpowers/specs/2026-12-22-rt-dynamic-lights-design.md`.
+
+- Engine (shared with GL): those nodes draw through
+  `RenderView::DrawLight`, which draws the same blobs as before, in
+  their own batches tagged with a new `kLightBlobs` render command, and
+  records a `LightDef` (position, blob size, color, brightness on
+  objects, core) on the frame's view. `Renderer::SetViewLights` hands
+  the renderer the main view's list before its light passes (null for
+  views drawn to textures). GL ignores both, so its frames are
+  unchanged (captures match within run-to-run noise).
+- Vulkan: the main view's lights go into a per-frame storage buffer
+  (frame set binding 3, up to 64; more falls back to the blobs for the
+  frame) and the tagged blobs are skipped. Object draws that take the
+  light textures add each light to the light texture value before the
+  usual combine: the blob texture's falloff (a fit within 0.013) over
+  horizontal distance, as the blobs had it, times a wrapped facing term
+  (`(N.L + 0.5) / 1.5`), so the side toward a light is lit and the far
+  side dark. Over 3D distance, lights hovering a little off the ground
+  lost about two thirds of their light under them.
+- Shadows: opaque draws trace one ray to each of their 4 strongest
+  lights, stopping the light's core short of its center (a shield's
+  inner radius, 0.3 for light nodes, 0.1 for fuses), so a shield's
+  carrier stays lit. Hard shadows, no history, so no grain or trails.
+- New feature bit `kObjectRayLights` (spec constant 7); the pipeline
+  key's feature field is 8 bits. History is only attached when shadows
+  or occlusion are on.
+
+Results (RTX 3050 Laptop, release):
+
+- Brightness: a still test scene (two light nodes, TNT boxes, a
+  shielded character on Doom Shroom) measures 0.452 mean with lights
+  on against 0.456 with the blobs, with matching pools; boxes are lit
+  on the side toward each light and throw shadows away from it.
+- Cost: about 3% more GPU time per frame in that scene (4.29 to
+  4.43ms, measured with the GPU in a slow power state, so only the
+  ratio means anything); within noise in the gameplay replay.
+- Validation and synchronization validation clean: lights switched on
+  and off in play with MSAA 4x, the gameplay replay, the 1.1/1.2 path,
+  and Intel (ray tracing unavailable, row greyed out).
+
 ### Ideas for more ray-traced effects
 
-Not started. Today a ray only answers "is something in the way": the
+Today a ray only answers "is something in the way": the
 shader can't tell what it hit. That sets what's cheap. Roughly in order
 of payoff for the effort; each would get its own switch like the two
 above.
@@ -844,17 +891,10 @@ Cheap, building on what's there:
 
 Medium, new light sources:
 
-4. Shadows from explosions and other dynamic lights. Blasts and
-   powerups light the scene, but that light goes through everything.
-   Shadow rays toward these lights would make each blast throw moving
-   shadows from characters and props, likely the most dramatic effect
-   in play. Designed as real point lights behind a "Ray Traced Lights"
-   toggle (docs/superpowers/specs/2026-12-22-rt-dynamic-lights-design.md):
-   the engine has no light positions today (lights are soft blobs in a
-   top-down texture), so it gains a per-frame light list.
-   Deferred alternative, to build and compare later: keep the blobs and
-   subtract each nearby light's blocked share per pixel, which keeps
-   today's tuned look where nothing is in the way.
+4. Shadows from explosions and other dynamic lights (done; see "Ray
+   traced lights"). Deferred alternative, to build and compare later:
+   keep the blobs and subtract each nearby light's blocked share per
+   pixel, which keeps today's tuned look where nothing is in the way.
 
 Bigger, needs to know what a ray hit. These need per-instance data
 the shader can look up at a hit (texture, UVs, color): an instance
