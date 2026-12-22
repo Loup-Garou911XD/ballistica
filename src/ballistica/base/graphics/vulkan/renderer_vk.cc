@@ -1533,17 +1533,36 @@ void RendererVK::CreateFrameResources_() {
   std::vector<VkQueueFamilyProperties> families(family_count);
   vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &family_count,
                                            families.data());
-  uint32_t valid_bits = families[queue_family_].timestampValidBits;
-  if (g_core->platform->GetEnv("BA_RENDER_PROFILE") && valid_bits > 0
+  timestamp_valid_bits_ = families[queue_family_].timestampValidBits;
+  if (g_core->platform->GetEnv("BA_RENDER_PROFILE")) {
+    SetGPUProfile(true);
+  }
+}
+
+void RendererVK::SetGPUProfile(bool on) {
+  gpu_profile_ = on;
+  // The pool is made the first time it's wanted and kept after that.
+  if (on && timestamp_pool_ == VK_NULL_HANDLE && timestamp_valid_bits_ > 0
       && device_props_.limits.timestampPeriod > 0.0f) {
-    timestamp_mask_ =
-        valid_bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << valid_bits) - 1;
+    timestamp_mask_ = timestamp_valid_bits_ >= 64
+                          ? ~uint64_t{0}
+                          : (uint64_t{1} << timestamp_valid_bits_) - 1;
     VkQueryPoolCreateInfo qinfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qinfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
     qinfo.queryCount = 2 * kFramesInFlight;
     BA_VK_CHECK(vkCreateQueryPool(device_, &qinfo, nullptr, &timestamp_pool_));
   }
 }
+
+auto RendererVK::DebugViewFromEnv_() -> int {
+  auto env = g_core->platform->GetEnv("BA_VULKAN_RT_DEBUG");
+  if (!env) {
+    return 0;
+  }
+  return *env == "history" ? 1 : *env == "light" ? 2 : *env == "lights" ? 3 : 0;
+}
+
+void RendererVK::SetDebugView(int view) { debug_view_ = view; }
 
 void RendererVK::ReadGPUTimestamps_(FrameResources* frame) {
   if (!frame->timed) {
@@ -2407,7 +2426,7 @@ void RendererVK::BeginFrameIfNeeded_() {
   VkCommandBufferBeginInfo binfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   BA_VK_CHECK(vkBeginCommandBuffer(frame.cmd, &binfo));
-  if (timestamp_pool_ != VK_NULL_HANDLE) {
+  if (gpu_profile_ && timestamp_pool_ != VK_NULL_HANDLE) {
     auto first = static_cast<uint32_t>(frame_slot_ * 2);
     vkCmdResetQueryPool(frame.cmd, timestamp_pool_, first, 2);
     g_vk.cmd_write_timestamp2(frame.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
@@ -3670,20 +3689,8 @@ void RendererVK::BindFrameUniforms_() {
     u.history[3] = cap(0.16);
     u.history_size[0] = static_cast<float>(history_[0].width);
     u.history_size[1] = static_cast<float>(history_[0].height);
-    // BA_VULKAN_RT_DEBUG=history shows history length instead of
-    // shading, =light the ray-traced light alone, and =lights the
-    // frame's lights alone.
-    static const float debug_view = [] {
-      auto env = g_core->platform->GetEnv("BA_VULKAN_RT_DEBUG");
-      if (!env) {
-        return 0.0f;
-      }
-      return *env == "history"  ? 1.0f
-             : *env == "light"  ? 2.0f
-             : *env == "lights" ? 3.0f
-                                : 0.0f;
-    }();
-    u.history_size[2] = debug_view;
+    // See SetDebugView.
+    u.history_size[2] = static_cast<float>(debug_view_);
     u.lights[0] = lights_active_ ? static_cast<float>(light_count_) : 0.0f;
   }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {

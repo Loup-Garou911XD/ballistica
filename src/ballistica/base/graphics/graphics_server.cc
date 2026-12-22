@@ -220,6 +220,20 @@ auto GraphicsServer::TryRender() -> bool {
   return success;
 }
 
+void GraphicsServer::SetRenderProfile(bool on) {
+  assert(g_base->app_adapter->InGraphicsContext());
+  render_profile_checked_ = true;
+  render_profile_ = on;
+  // Start a fresh window.
+  render_profile_frames_ = 0;
+  render_profile_preprocess_ms_ = 0.0;
+  render_profile_render_ms_ = 0.0;
+  render_profile_window_start_ = 0.0;
+  if (renderer_) {
+    renderer_->SetGPUProfile(on);
+  }
+}
+
 void GraphicsServer::UpdateRenderProfile_(double preprocess_ms,
                                           double render_ms) {
   render_profile_frames_++;

@@ -2671,6 +2671,115 @@ static PyMethodDef PySetDebugDrawDef = {
     ":meta private:",
 };
 
+// ------------------------ get_renderer_debug_view ---------------------------
+
+static auto PyGetRendererDebugView(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  return PyUnicode_FromString(g_base->graphics->render_debug_view().c_str());
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRendererDebugViewDef = {
+    "get_renderer_debug_view",            // name
+    (PyCFunction)PyGetRendererDebugView,  // method
+    METH_NOARGS,                          // flags
+
+    "get_renderer_debug_view() -> str\n"
+    "\n"
+    ":meta private:",
+};
+
+// ------------------------ set_renderer_debug_view ---------------------------
+
+static auto PySetRendererDebugView(PyObject* self, PyObject* args,
+                                   PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  const char* name;
+  static const char* kwlist[] = {"name", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "s",
+                                   const_cast<char**>(kwlist), &name)) {
+    return nullptr;
+  }
+  if (!g_base->graphics->set_render_debug_view(name)) {
+    throw Exception(std::string("Unknown debug view: '") + name + "'.",
+                    PyExcType::kValue);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetRendererDebugViewDef = {
+    "set_renderer_debug_view",            // name
+    (PyCFunction)PySetRendererDebugView,  // method
+    METH_VARARGS | METH_KEYWORDS,         // flags
+
+    "set_renderer_debug_view(name: str) -> None\n"
+    "\n"
+    "Show an internal view of the Vulkan renderer in place of normal\n"
+    "shading: ``'off'``, ``'history'`` (ray result history length),\n"
+    "``'light'`` (ray-traced light alone) or ``'lights'`` (the frame's\n"
+    "lights alone). Other renderers ignore it. Not saved; the\n"
+    "``BA_VULKAN_RT_DEBUG`` env var sets it at launch.\n"
+    "\n"
+    ":meta private:",
+};
+
+// -------------------------- get_render_profile ------------------------------
+
+static auto PyGetRenderProfile(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  if (g_base->graphics->render_profile()) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRenderProfileDef = {
+    "get_render_profile",             // name
+    (PyCFunction)PyGetRenderProfile,  // method
+    METH_NOARGS,                      // flags
+
+    "get_render_profile() -> bool\n"
+    "\n"
+    ":meta private:",
+};
+
+// -------------------------- set_render_profile ------------------------------
+
+static auto PySetRenderProfile(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  int value;
+  static const char* kwlist[] = {"value", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p",
+                                   const_cast<char**>(kwlist), &value)) {
+    return nullptr;
+  }
+  g_base->graphics->set_render_profile(value);
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetRenderProfileDef = {
+    "set_render_profile",             // name
+    (PyCFunction)PySetRenderProfile,  // method
+    METH_VARARGS | METH_KEYWORDS,     // flags
+
+    "set_render_profile(value: bool) -> None\n"
+    "\n"
+    "Log render timing every 5 seconds (CPU, and GPU where the renderer\n"
+    "can), as the ``BA_RENDER_PROFILE`` env var does from launch.\n"
+    "\n"
+    ":meta private:",
+};
+
 // ---------------- get_force_max_virtual_bounds_margins -----------------------
 
 static auto PyGetForceMaxVirtualBoundsMargins(PyObject* self) -> PyObject* {
@@ -3175,6 +3284,10 @@ auto PythonMoethodsBase3::GetMethods() -> std::vector<PyMethodDef> {
       PySetDebugBoundsDef,
       PyGetDebugDrawDef,
       PySetDebugDrawDef,
+      PyGetRendererDebugViewDef,
+      PySetRendererDebugViewDef,
+      PyGetRenderProfileDef,
+      PySetRenderProfileDef,
       PyGetForceMaxVirtualBoundsMarginsDef,
       PySetForceMaxVirtualBoundsMarginsDef,
       PyVirtualBoundsProjectProbeDef,

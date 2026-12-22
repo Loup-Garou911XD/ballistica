@@ -63,6 +63,10 @@ class GraphicsServer {
       const std::vector<Object::Ref<Asset>*>& components);
   void SetRenderHold();
 
+  /// Switch render timing (BA_RENDER_PROFILE) on or off at runtime.
+  /// Graphics context only.
+  void SetRenderProfile(bool on);
+
   /// Used by the logic thread to pass frame-defs to the graphics server for
   /// rendering.
   void EnqueueFrameDef(FrameDef* framedef);

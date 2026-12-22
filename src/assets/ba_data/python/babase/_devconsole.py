@@ -203,6 +203,7 @@ class DevConsoleSubsystem:
             DevConsoleTabTest,
         )
         from babase._devconsoletabui import DevConsoleTabUI
+        from babase._devconsolevulkan import DevConsoleTabVulkan
 
         #: All tabs in the dev-console. Add your own stuff here via
         #: plugins or whatnot to customize the console.
@@ -211,6 +212,7 @@ class DevConsoleSubsystem:
             DevConsoleTabEntry('AppModes', DevConsoleTabAppModes),
             DevConsoleTabEntry('UI', DevConsoleTabUI),
             DevConsoleTabEntry('Gameplay', DevConsoleTabGameplay),
+            DevConsoleTabEntry('Vulkan', DevConsoleTabVulkan),
             DevConsoleTabEntry('LogLevels', DevConsoleTabLogging),
         ]
         if os.environ.get('BA_DEV_CONSOLE_TEST_TAB', '0') == '1':

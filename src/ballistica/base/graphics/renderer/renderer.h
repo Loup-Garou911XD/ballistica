@@ -92,6 +92,15 @@ class Renderer {
   void set_debug_draw_mode(bool debugModeIn) { debug_draw_mode_ = debugModeIn; }
   auto debug_draw_mode() -> bool { return debug_draw_mode_; }
 
+  /// Show an internal view instead of normal shading, for renderers that
+  /// have some: 0 off, 1 history length, 2 ray-traced light alone, 3
+  /// lights alone. Graphics context only.
+  virtual void SetDebugView(int view) {}
+
+  /// Turn GPU frame timing (the part of BA_RENDER_PROFILE the renderer
+  /// does) on or off, for renderers that can. Graphics context only.
+  virtual void SetGPUProfile(bool on) {}
+
   // Used when recreating contexts.
   virtual void Unload();
   virtual void Load();
