@@ -217,10 +217,21 @@ layout(std430, set = 5, binding = 3) readonly buffer Lights {
 // distance, as the blobs had it (over 3D distance, lights hovering a
 // little off the ground lost most of their light), times how squarely
 // the surface faces each light (wrapped, so surfaces side-on keep some
-// and the far side goes dark).
+// and the far side goes dark). Opaque draws trace a ray toward each of
+// their strongest lights, stopping its core short of the center, and
+// lose the light of those blocked: hard shadows, no history.
+const int kShadowedLights = 4;
 vec3 FrameLights(vec3 n) {
   vec3 sum = vec3(0.0);
   int count = int(frame.lights.x);
+  // The strongest few terms so far, by luminance.
+  vec3 top_term[kShadowedLights];
+  float top_lum[kShadowedLights];
+  int top_light[kShadowedLights];
+  for (int k = 0; k < kShadowedLights; k++) {
+    top_lum[k] = 0.0;
+    top_light[k] = -1;
+  }
   for (int i = 0; i < count; i++) {
     Light light = lights[i];
     vec3 to_light = light.pos_size.xyz - v_world;
@@ -234,7 +245,43 @@ vec3 FrameLights(vec3 n) {
     float falloff = 0.94 * exp(-3.4 * t) * (1.0 - t2 * t2);
     float facing = max((dot(n, to_light / d) + 0.5) / 1.5, 0.0);
     float scale = pc.params.y > 0.5 ? light.extra.x : 1.0;
-    sum += light.color_core.rgb * (falloff * facing * scale);
+    vec3 term = light.color_core.rgb * (falloff * facing * scale);
+    sum += term;
+    // Keep it if it beats the weakest kept one.
+    float lum = dot(term, vec3(0.299, 0.587, 0.114));
+    int weakest = 0;
+    for (int k = 1; k < kShadowedLights; k++) {
+      if (top_lum[k] < top_lum[weakest]) {
+        weakest = k;
+      }
+    }
+    if (lum > top_lum[weakest]) {
+      top_lum[weakest] = lum;
+      top_term[weakest] = term;
+      top_light[weakest] = i;
+    }
+  }
+  // Transparent draws aren't in the scene and get no shadows.
+  if (pc.params.z == 0.0) {
+    vec3 origin =
+        v_world + n * (0.01 + 0.002 * length(frame.cam_pos.xyz - v_world));
+    // These rays have no history, so what they hit moving doesn't
+    // matter to it.
+    bool hit_moving = g_hit_moving;
+    for (int k = 0; k < kShadowedLights; k++) {
+      if (top_light[k] < 0) {
+        continue;
+      }
+      Light light = lights[top_light[k]];
+      vec3 to_light = light.pos_size.xyz - origin;
+      float d = length(to_light);
+      // Inside the core (a shield's carrier): lit.
+      float t_max = d - light.color_core.w;
+      if (t_max > 0.01 && TraceHit(origin, to_light / d, t_max) >= 0.0) {
+        sum -= top_term[k];
+      }
+    }
+    g_hit_moving = hit_moving;
   }
   return sum;
 }
