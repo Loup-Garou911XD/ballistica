@@ -141,8 +141,10 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   ray_settings_ = settings;
   static const auto shadows_env = EnvToggle("BA_VULKAN_RT_SHADOWS");
   static const auto ao_env = EnvToggle("BA_VULKAN_RT_AO");
+  static const auto lights_env = EnvToggle("BA_VULKAN_RT_LIGHTS");
   ray_settings_.shadows = shadows_env.value_or(settings.shadows);
   ray_settings_.ao = ao_env.value_or(settings.ao);
+  ray_settings_.lights = lights_env.value_or(settings.lights);
   ray_settings_.shadow_strength =
       std::clamp(settings.shadow_strength, 0.0f, 1.0f);
   ray_settings_.ao_strength = std::clamp(settings.ao_strength, 0.0f, 1.0f);

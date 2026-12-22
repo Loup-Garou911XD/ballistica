@@ -341,6 +341,8 @@ void AppConfig::SetupEntries_() {
   // occlusion), where there's a camera target (High quality and up).
   bool_entries_[BoolID::kRayTracedSmoothing] =
       BoolEntry("Ray Traced Smoothing", true);
+  bool_entries_[BoolID::kRayTracedLights] =
+      BoolEntry("Ray Traced Lights", false);
 
   // Now add everything to our name map and make sure all is kosher.
   CompleteMap_(float_entries_);

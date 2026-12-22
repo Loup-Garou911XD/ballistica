@@ -90,6 +90,9 @@ class RendererVK : public Renderer {
     /// Average each pixel's ray results over frames (see
     /// ray_history_vk.cc).
     bool smoothing{true};
+    /// Light nodes, shields and fuses as point lights with shadows (see
+    /// ray_lights_vk.cc).
+    bool lights{};
   };
 
   explicit RendererVK(SurfaceProvider surface_provider);

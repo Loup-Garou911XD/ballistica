@@ -195,6 +195,7 @@ class GraphicsState(DocUIState, state_id='settings.graphics'):
     ray_ao_radius: Annotated[float, IOAttrs('rtar')] = 1.0
     ray_ao_quality: Annotated[AOQuality, IOAttrs('rtaq')] = AOQuality.MEDIUM
     ray_smoothing: Annotated[bool, IOAttrs('rtsm')] = True
+    ray_lights: Annotated[bool, IOAttrs('rtl')] = False
 
 
 #: Config key for each state field that is a plain config mirror (its
@@ -220,6 +221,7 @@ _CONFIG_KEYS: dict[str, str] = {
     GraphicsState.key(lambda s: s.ray_ao_radius): 'Ray Traced AO Radius',
     GraphicsState.key(lambda s: s.ray_ao_quality): 'Ray Traced AO Quality',
     GraphicsState.key(lambda s: s.ray_smoothing): 'Ray Traced Smoothing',
+    GraphicsState.key(lambda s: s.ray_lights): 'Ray Traced Lights',
 }
 
 
@@ -471,6 +473,7 @@ class GraphicsSettingsController(
                 AOQuality, 'Ray Traced AO Quality', AOQuality.MEDIUM
             ),
             ray_smoothing=bool(config.resolve('Ray Traced Smoothing')),
+            ray_lights=bool(config.resolve('Ray Traced Lights')),
         )
 
         rows: list[dui2.Row] = []
@@ -730,6 +733,16 @@ class GraphicsSettingsController(
                 lambda s: s.ray_ao_quality,
                 choice_label=ao_quality_label,
                 label=lit('Occlusion Quality'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.checkbox_row(
+                lambda s: s.ray_lights,
+                label=lit('Ray-Traced Lights'),
+                footnote=lit(
+                    'Blasts, shields and other lights cast shadows and'
+                    ' light the side facing them.'
+                ),
                 on_change=apply,
                 disabled=unsupported,
             ),
