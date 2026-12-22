@@ -3101,9 +3101,6 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       && pass_->type() == RenderPass::Type::kBeautyPass
       && view_data() == main_view_data() && !drawing_reflection()) {
     features |= ray_features_;
-    if (!lights_active_) {
-      features &= ~kObjectRayLights;
-    }
     // Opaque triangles go into the scene too (see MeshDataVK::Draw).
     if (!lines && material_.blend == BlendMode::kNone) {
       ray_draw_pending_ = true;
@@ -3118,6 +3115,24 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
         motion_slot = MotionSlot_(motion_id, model_world);
       }
     }
+  }
+  // The frame's lights replace their blobs for every main-view object
+  // draw that takes the light textures (reflections and background
+  // passes included); only the ray-traced draws above trace shadows
+  // toward them, and mirrored reflections skip facing.
+  float light_flags = 0.0f;
+  if (lights_active_ && program == Program::kObject
+      && (features & kObjectLightShadow) && view_data() == main_view_data()) {
+    features |= kObjectRayLights;
+    if (!(features & (kObjectRayShadows | kObjectRayAO))
+        || drawing_reflection()) {
+      light_flags += 2.0f;
+    }
+    if (drawing_reflection()) {
+      light_flags += 4.0f;
+    }
+  } else {
+    features &= ~kObjectRayLights;
   }
   uint64_t key = PipelineKey(
       static_cast<int>(program), layout, static_cast<int>(material_.blend),
@@ -3215,6 +3230,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
            sizeof(push.extra.object.model_world));
     // Where the shader finds this draw's motion (see MotionSlot_).
     push.extra.object.params[3] = motion_slot;
+    push.extra.object.params[1] += light_flags;
     BindFrameUniforms_();
   } else if (program == Program::kSprite) {
     memcpy(push.extra.sprite.cam_orient, gs->GetCamOrientMatrix().m,

@@ -132,8 +132,18 @@ unchanged.
   ground under them at about a third of the blob (scene mean 0.442
   against 0.456; horizontal gives 0.452). Facing still uses the 3D
   direction.
-- Facing is wrapped, `max((N.L + 0.5) / 1.5, 0)`, so pools on flat
-  ground keep the blob's size and side-on surfaces keep some light.
+- Since falloff is horizontal, the light's color keeps the blob's
+  height fade (the spec dropped it only because 3D falloff would have
+  covered height).
+- Facing is relative to flat ground: `min(max(N.L + 0.5, 0) /
+  max(L.y + 0.5, 0.05), 1)`. Ground gets just what the blob gave it,
+  the side toward a light keeps it and the far side goes dark; facing
+  never brightens past the blob.
+- Lights reach every main-view object draw that takes the light
+  textures, floor reflections and background passes included (their
+  blobs are skipped too); only the beauty pass's ray-traced draws trace
+  shadows, and reflections skip facing. Push `params.y` carries flags:
+  1 object light texture, 2 no shadow rays, 4 no facing.
 - The falloff is a fit of the blob texture,
   `0.94 * exp(-3.4 t) * (1 - t^4)` (within 0.013), rather than a texture
   read.

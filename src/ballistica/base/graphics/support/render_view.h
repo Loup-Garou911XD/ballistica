@@ -246,8 +246,9 @@ class RenderView : public Object {
 
   /// Draw a light: the same soft blobs as DrawBlotchSoft() and
   /// DrawBlotchSoftObj() (the object one at object_scale times the
-  /// color), faded by blob_fade, and also a LightDef for renderers
-  /// that light the scene themselves (unfaded; see FrameDefView::lights).
+  /// color), faded by blob_fade (with height, for most lights), and
+  /// also a LightDef for renderers that light the scene themselves
+  /// (faded the same; see FrameDefView::lights).
   /// Shadow rays toward it stop core units short of its center.
   void DrawLight(const Vector3f& pos, float size, float r, float g, float b,
                  float object_scale, float core, float blob_fade);

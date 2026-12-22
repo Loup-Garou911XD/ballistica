@@ -117,9 +117,9 @@ void RenderView::DrawLight(const Vector3f& pos, float size, float r, float g,
     LightDef light;
     light.position = pos;
     light.size = size;
-    light.color[0] = r;
-    light.color[1] = g;
-    light.color[2] = b;
+    light.color[0] = r * blob_fade;
+    light.color[1] = g * blob_fade;
+    light.color[2] = b * blob_fade;
     light.object_scale = object_scale;
     light.core = core;
     lights_.push_back(light);

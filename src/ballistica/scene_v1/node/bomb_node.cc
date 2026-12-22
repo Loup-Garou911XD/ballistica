@@ -93,7 +93,7 @@ void BombNode::Draw(base::FrameDef* frame_def) {
   float intensity =
       SimpleNoise(static_cast<uint32_t>(id() + scene()->time())) * 0.2f;
   float s = 4.0f * s_scale;
-  // The fuse glow, faded with height for its blobs.
+  // The fuse glow, faded with height.
   scene()->render_view()->DrawLight(light_translate_, s, 1.5f * intensity,
                                     0.1f * intensity, 0.1f * intensity, 1.0f,
                                     0.1f, s_density);

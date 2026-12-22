@@ -14,7 +14,8 @@ layout(push_constant) uniform PushConstants {
   vec4 add;
   vec4 colorize[3];
   // x: 1 if color and texture are premultiplied (transparent draws).
-  // y: unused (light/shadow is the kLightShadow constant).
+  // y: with kRayLights, flags: 1 for the object light texture (lights
+  // dimmer), 2 for no shadow rays, 4 for no facing (reflections).
   // z: 1 for transparent draws.
   // w: with kRayHistory, the draw's motion slot (0 static, -1 new; see
   // RendererVK::MotionSlot_).
@@ -216,8 +217,8 @@ layout(std430, set = 5, binding = 3) readonly buffer Lights {
 // the blob texture's falloff (fit to within about 0.01) over horizontal
 // distance, as the blobs had it (over 3D distance, lights hovering a
 // little off the ground lost most of their light), times how squarely
-// the surface faces each light (wrapped, so surfaces side-on keep some
-// and the far side goes dark). Opaque draws trace a ray toward each of
+// the surface faces each light compared with flat ground (wrapped, so
+// surfaces side-on keep some and the far side goes dark). Opaque draws trace a ray toward each of
 // their strongest lights, stopping its core short of the center, and
 // lose the light of those blocked: hard shadows, no history.
 const int kShadowedLights = 4;
@@ -243,8 +244,15 @@ vec3 FrameLights(vec3 n) {
     }
     float t2 = t * t;
     float falloff = 0.94 * exp(-3.4 * t) * (1.0 - t2 * t2);
-    float facing = max((dot(n, to_light / d) + 0.5) / 1.5, 0.0);
-    float scale = pc.params.y > 0.5 ? light.extra.x : 1.0;
+    int flags = int(pc.params.y);
+    // Relative to flat ground's, so ground gets just what the blob gave
+    // it and facing only darkens what turns away.
+    vec3 l = to_light / d;
+    float facing =
+        (flags & 4) != 0
+            ? 1.0
+            : min(max(dot(n, l) + 0.5, 0.0) / max(l.y + 0.5, 0.05), 1.0);
+    float scale = (flags & 1) != 0 ? light.extra.x : 1.0;
     vec3 term = light.color_core.rgb * (falloff * facing * scale);
     sum += term;
     // Keep it if it beats the weakest kept one.
@@ -261,8 +269,9 @@ vec3 FrameLights(vec3 n) {
       top_light[weakest] = i;
     }
   }
-  // Transparent draws aren't in the scene and get no shadows.
-  if (pc.params.z == 0.0) {
+  // Transparent draws aren't in the scene and get no shadows, nor do
+  // reflections and background passes.
+  if (pc.params.z == 0.0 && (int(pc.params.y) & 2) == 0) {
     vec3 origin =
         v_world + n * (0.01 + 0.002 * length(frame.cam_pos.xyz - v_world));
     // These rays have no history, so what they hit moving doesn't

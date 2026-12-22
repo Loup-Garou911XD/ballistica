@@ -149,7 +149,7 @@ void ShieldNode::Draw(base::FrameDef* frame_def) {
     float rs = (0.6f + hurt_rand_ * 0.05f) * radius_ * s_scale * r_scale_;
 
     // Draw our light on both terrain and objects (dimmer on objects, and
-    // its blobs faded with height). The carrier is inside the shield, so
+    // faded with height). The carrier is inside the shield, so
     // shadow rays stop at its inner radius.
     scene()->render_view()->DrawLight(
         Vector3f(&position_[0]), 3.4f * rs, color_[0] * brightness,

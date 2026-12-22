@@ -832,21 +832,25 @@ lights with shadows instead of soft blobs. Off by default. Design:
 - Engine (shared with GL): those nodes draw through
   `RenderView::DrawLight`, which draws the same blobs as before, in
   their own batches tagged with a new `kLightBlobs` render command, and
-  records a `LightDef` (position, blob size, color, brightness on
-  objects, core) on the frame's view. `Renderer::SetViewLights` hands
+  records a `LightDef` (position, blob size, color faded with height as
+  the blob is, brightness on objects, core) on the frame's view. `Renderer::SetViewLights` hands
   the renderer the main view's list before its light passes (null for
   views drawn to textures). GL ignores both, so its frames are
   unchanged (captures match within run-to-run noise).
 - Vulkan: the main view's lights go into a per-frame storage buffer
   (frame set binding 3, up to 64; more falls back to the blobs for the
-  frame) and the tagged blobs are skipped. Object draws that take the
-  light textures add each light to the light texture value before the
+  frame) and the tagged blobs are skipped. Every main-view object draw
+  that takes the light textures (floor reflections and background
+  passes too) adds each light to the light texture value before the
   usual combine: the blob texture's falloff (a fit within 0.013) over
-  horizontal distance, as the blobs had it, times a wrapped facing term
-  (`(N.L + 0.5) / 1.5`), so the side toward a light is lit and the far
-  side dark. Over 3D distance, lights hovering a little off the ground
-  lost about two thirds of their light under them.
-- Shadows: opaque draws trace one ray to each of their 4 strongest
+  horizontal distance, as the blobs had it, times facing relative to
+  flat ground (wrapped `N.L + 0.5` over flat ground's, capped at 1):
+  ground gets just what the blob gave it, the side toward a light keeps
+  it and the far side goes dark. Over 3D distance, lights hovering a
+  little off the ground lost about two thirds of their light under
+  them. Reflections skip facing (they're mirrored).
+- Shadows: opaque ray-traced draws (not reflections or background
+  passes) trace one ray to each of their 4 strongest
   lights, stopping the light's core short of its center (a shield's
   inner radius, 0.3 for light nodes, 0.1 for fuses), so a shield's
   carrier stays lit. Hard shadows, no history, so no grain or trails.
@@ -856,10 +860,12 @@ lights with shadows instead of soft blobs. Off by default. Design:
 
 Results (RTX 3050 Laptop, release):
 
-- Brightness: a still test scene (two light nodes, TNT boxes, a
-  shielded character on Doom Shroom) measures 0.452 mean with lights
-  on against 0.456 with the blobs, with matching pools; boxes are lit
-  on the side toward each light and throw shadows away from it.
+- Brightness: in a still test scene (two light nodes, TNT boxes, a
+  shielded character on Doom Shroom) the pools get 95 to 111% of the
+  blobs' light; the frame's mean is 0.450 against 0.456, the
+  difference being box faces turned away and the boxes' shadows. On
+  Hockey Stadium (floor reflection) 0.565 against 0.570; with the
+  lights raised 4 units, 0.439 against 0.442.
 - Cost: about 3% more GPU time per frame in that scene (4.29 to
   4.43ms, measured with the GPU in a slow power state, so only the
   ratio means anything); within noise in the gameplay replay.
