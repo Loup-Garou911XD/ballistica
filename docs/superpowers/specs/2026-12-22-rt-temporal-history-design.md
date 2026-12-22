@@ -1,6 +1,6 @@
 # Ray tracing history: soft shadows and clean ambient occlusion
 
-Status: design, awaiting review. Vulkan renderer only.
+Status: implemented (see "As built" at the end). Vulkan renderer only.
 
 ## Goal
 
@@ -261,3 +261,29 @@ history while moving.
 - Shadow trailing behind fast movers, bounded by the 80 ms cap.
 - Memory: two RGBA16F images plus a multisampled one with MSAA (about
   66 MB at 1080p and 4x).
+
+## As built
+
+Differences from the design above, found while implementing:
+
+- History stores distance to the camera, not linear view depth; the
+  expected value is the distance from last frame's camera. Same check,
+  no view matrix needed.
+- The flag cloth isn't keyed: it's drawn in world space, so its model
+  matrix is identity and a key would add nothing.
+- `SetMotionKey` doesn't start drawing; the component re-emits the key
+  (with its draw count in the low 8 bits) after each config it writes,
+  since each config change writes a new shader command and renderers
+  drop the key there. The key must follow the config values the
+  shader command reads.
+- History-making draws use a third build of the object fragment
+  shader (`-DRAY_HISTORY`), the only one with the second output, so
+  ray-traced draws in scopes without the attachment (texture views)
+  write nothing to a missing attachment.
+- Needs the `independentBlend` device feature (enabled when present);
+  without it there's no history.
+- History images are made or replaced at the end of the frame that
+  needed them, so descriptor sets only change at a frame's start; that
+  frame runs without history.
+- A second debug view, `BA_VULKAN_RT_DEBUG=light`, shows the
+  ray-traced light alone.
