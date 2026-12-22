@@ -37,6 +37,7 @@ from bauiv1lib.settings._graphicsrenderer import (
     AOQuality,
     RAY_STRENGTH_INCREMENT,
     RAY_RADIUS_INCREMENT,
+    RAY_RADIUS_MAX,
     DEVICE_AUTO,
     renderer_label,
     ao_quality_label,
@@ -188,10 +189,12 @@ class GraphicsState(DocUIState, state_id='settings.graphics'):
     vulkan_device: Annotated[str, IOAttrs('vd')] = DEVICE_AUTO
     ray_shadows: Annotated[bool, IOAttrs('rts')] = False
     ray_shadow_strength: Annotated[float, IOAttrs('rtss')] = 0.4
+    ray_shadow_softness: Annotated[float, IOAttrs('rtsf')] = 0.3
     ray_ao: Annotated[bool, IOAttrs('rta')] = False
     ray_ao_strength: Annotated[float, IOAttrs('rtas')] = 0.7
     ray_ao_radius: Annotated[float, IOAttrs('rtar')] = 1.0
     ray_ao_quality: Annotated[AOQuality, IOAttrs('rtaq')] = AOQuality.MEDIUM
+    ray_smoothing: Annotated[bool, IOAttrs('rtsm')] = True
 
 
 #: Config key for each state field that is a plain config mirror (its
@@ -209,10 +212,14 @@ _CONFIG_KEYS: dict[str, str] = {
     GraphicsState.key(
         lambda s: s.ray_shadow_strength
     ): 'Ray Traced Shadow Strength',
+    GraphicsState.key(
+        lambda s: s.ray_shadow_softness
+    ): 'Ray Traced Shadow Softness',
     GraphicsState.key(lambda s: s.ray_ao): 'Ray Traced AO',
     GraphicsState.key(lambda s: s.ray_ao_strength): 'Ray Traced AO Strength',
     GraphicsState.key(lambda s: s.ray_ao_radius): 'Ray Traced AO Radius',
     GraphicsState.key(lambda s: s.ray_ao_quality): 'Ray Traced AO Quality',
+    GraphicsState.key(lambda s: s.ray_smoothing): 'Ray Traced Smoothing',
 }
 
 
@@ -441,6 +448,12 @@ class GraphicsSettingsController(
                 1.0,
                 RAY_STRENGTH_INCREMENT,
             ),
+            ray_shadow_softness=snap_ray_value(
+                config.resolve('Ray Traced Shadow Softness'),
+                0.0,
+                1.0,
+                RAY_STRENGTH_INCREMENT,
+            ),
             ray_ao=bool(config.resolve('Ray Traced AO')),
             ray_ao_strength=snap_ray_value(
                 config.resolve('Ray Traced AO Strength'),
@@ -451,12 +464,13 @@ class GraphicsSettingsController(
             ray_ao_radius=snap_ray_value(
                 config.resolve('Ray Traced AO Radius'),
                 0.25,
-                2.0,
+                RAY_RADIUS_MAX,
                 RAY_RADIUS_INCREMENT,
             ),
             ray_ao_quality=_enum_from_config(
                 AOQuality, 'Ray Traced AO Quality', AOQuality.MEDIUM
             ),
+            ray_smoothing=bool(config.resolve('Ray Traced Smoothing')),
         )
 
         rows: list[dui2.Row] = []
@@ -672,6 +686,17 @@ class GraphicsSettingsController(
                 on_change=apply,
                 disabled=unsupported,
             ),
+            gstate.slider_row(
+                lambda s: s.ray_shadow_softness,
+                min_value=0.0,
+                max_value=1.0,
+                increment=RAY_STRENGTH_INCREMENT,
+                as_percent=True,
+                label=lit('Shadow Softness'),
+                footnote=lit('How wide the sun looks; 0% gives hard shadows.'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
             gstate.checkbox_row(
                 lambda s: s.ray_ao,
                 label=lit('Ray-Traced Ambient Occlusion'),
@@ -695,7 +720,7 @@ class GraphicsSettingsController(
             gstate.slider_row(
                 lambda s: s.ray_ao_radius,
                 min_value=0.25,
-                max_value=2.0,
+                max_value=RAY_RADIUS_MAX,
                 increment=RAY_RADIUS_INCREMENT,
                 label=lit('Occlusion Radius'),
                 on_change=apply,
@@ -705,6 +730,17 @@ class GraphicsSettingsController(
                 lambda s: s.ray_ao_quality,
                 choice_label=ao_quality_label,
                 label=lit('Occlusion Quality'),
+                on_change=apply,
+                disabled=unsupported,
+            ),
+            gstate.checkbox_row(
+                lambda s: s.ray_smoothing,
+                label=lit('Temporal Smoothing'),
+                footnote=lit(
+                    'Averages ray-traced results over frames, for soft'
+                    ' shadows and smooth occlusion. Needs High or Higher'
+                    ' graphics quality.'
+                ),
                 on_change=apply,
                 disabled=unsupported,
             ),

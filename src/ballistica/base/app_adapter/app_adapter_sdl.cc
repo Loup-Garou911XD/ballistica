@@ -328,6 +328,9 @@ auto RayTracingFromAppConfig() -> RendererVK::RayTracingSettings {
   std::string quality =
       config->Resolve(AppConfig::StringID::kRayTracedAOQuality);
   out.ao_rays = quality == "Low" ? 3 : quality == "High" ? 12 : 6;
+  out.shadow_softness =
+      config->Resolve(AppConfig::FloatID::kRayTracedShadowSoftness);
+  out.smoothing = config->Resolve(AppConfig::BoolID::kRayTracedSmoothing);
   return out;
 }
 

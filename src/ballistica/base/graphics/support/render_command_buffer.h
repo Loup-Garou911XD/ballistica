@@ -48,7 +48,11 @@ class RenderCommandBuffer {
     kBeginDebugDrawTriangles,
     kBeginDebugDrawLines,
     kEndDebugDraw,
-    kDebugDrawVertex3
+    kDebugDrawVertex3,
+    /// Tags the draws after it in a component for matching across
+    /// frames (see RenderComponent::SetMotionKey). Kept last so other
+    /// commands' values never shift.
+    kMotionKey
   };
 
   RenderCommandBuffer() = default;

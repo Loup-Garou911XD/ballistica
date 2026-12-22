@@ -148,6 +148,8 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   ray_settings_.ao_strength = std::clamp(settings.ao_strength, 0.0f, 1.0f);
   ray_settings_.ao_radius = std::clamp(settings.ao_radius, 0.1f, 4.0f);
   ray_settings_.ao_rays = std::clamp(settings.ao_rays, 1, 16);
+  ray_settings_.shadow_softness =
+      std::clamp(settings.shadow_softness, 0.0f, 1.0f);
   uint32_t features = 0;
   if (ray_tracing_) {
     features = (ray_settings_.shadows ? kObjectRayShadows : 0)

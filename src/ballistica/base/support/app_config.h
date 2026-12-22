@@ -35,6 +35,7 @@ class AppConfig {
     kRayTracedShadowStrength,
     kRayTracedAOStrength,
     kRayTracedAORadius,
+    kRayTracedShadowSoftness,
     kLast  // Sentinel.
   };
 
@@ -96,6 +97,7 @@ class AppConfig {
     kDisableXInput,
     kRayTracedShadows,
     kRayTracedAO,
+    kRayTracedSmoothing,
     kLast  // Sentinel.
   };
 

@@ -975,6 +975,7 @@ RendererVK::~RendererVK() {
   RunDeferredDeletes_(true);
   if (ray_tracing_) {
     DestroyRayResources_();
+    DestroyHistoryResources_();
   }
   for (auto& i : pipelines_) {
     vkDestroyPipeline(device_, i.second, nullptr);
@@ -993,6 +994,7 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, simple_frag_, nullptr);
   vkDestroyShaderModule(device_, object_vert_, nullptr);
   vkDestroyShaderModule(device_, object_frag_, nullptr);
+  vkDestroyShaderModule(device_, object_history_frag_, nullptr);
   vkDestroyShaderModule(device_, colorize_frag_, nullptr);
   vkDestroyShaderModule(device_, fx_vert_, nullptr);
   vkDestroyShaderModule(device_, fx_frag_, nullptr);
@@ -1316,6 +1318,9 @@ void RendererVK::CreateDevice_() {
 
   VkPhysicalDeviceFeatures enabled{};
   enabled.samplerAnisotropy = supported.samplerAnisotropy;
+  // Ray tracing history needs its attachment's own write mask.
+  supports_independent_blend_ = supported.independentBlend;
+  enabled.independentBlend = supported.independentBlend;
   enabled.textureCompressionBC = supported.textureCompressionBC;
   enabled.textureCompressionETC2 = supported.textureCompressionETC2;
   enabled.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
@@ -1429,6 +1434,10 @@ void RendererVK::FindMSAASampleCounts_() {
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
   counts &=
       format_counts(depth_format_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+  // Ray tracing history goes alongside when it can (else it's off).
+  history_sample_counts_ =
+      device_props_.limits.framebufferColorSampleCounts
+      & format_counts(kHistoryFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
   msaa_sample_counts_.clear();
   for (int s = 2; s <= 64; s *= 2) {
     if (counts & static_cast<VkSampleCountFlags>(s)) {
@@ -1560,22 +1569,35 @@ void RendererVK::CreatePipelineObjects_() {
 
   // Per-frame uniforms: one buffer per frame in flight, with a block
   // written each time the values change, picked by dynamic offset.
-  VkDescriptorSetLayoutBinding ubinding{};
-  ubinding.binding = 0;
-  ubinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-  ubinding.descriptorCount = 1;
-  ubinding.stageFlags =
+  // With ray tracing, also last frame's history and this frame's motion
+  // matrices (see ray_history_vk.cc).
+  VkDescriptorSetLayoutBinding ubindings[3]{};
+  ubindings[0].binding = 0;
+  ubindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+  ubindings[0].descriptorCount = 1;
+  ubindings[0].stageFlags =
       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-  linfo.pBindings = &ubinding;
+  ubindings[1].binding = 1;
+  ubindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  ubindings[1].descriptorCount = 1;
+  ubindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  ubindings[2].binding = 2;
+  ubindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  ubindings[2].descriptorCount = 1;
+  ubindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  linfo.bindingCount = ray_tracing_ ? 3 : 1;
+  linfo.pBindings = ubindings;
   BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
                                           &frame_set_layout_));
-  VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-                             kFramesInFlight};
+  VkDescriptorPoolSize psizes[3] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight}};
   VkDescriptorPoolCreateInfo poolinfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolinfo.maxSets = kFramesInFlight;
-  poolinfo.poolSizeCount = 1;
-  poolinfo.pPoolSizes = &psize;
+  poolinfo.poolSizeCount = linfo.bindingCount;
+  poolinfo.pPoolSizes = psizes;
   BA_VK_CHECK(
       vkCreateDescriptorPool(device_, &poolinfo, nullptr, &frame_pool_));
   VkDeviceSize align = std::max<VkDeviceSize>(
@@ -1611,6 +1633,7 @@ void RendererVK::CreatePipelineObjects_() {
   set_layouts[kFrameSet] = frame_set_layout_;
   if (ray_tracing_) {
     CreateRayResources_();
+    CreateHistoryResources_();
     set_layouts[kRaySet] = ray_set_layout_;
   }
   VkPipelineLayoutCreateInfo pinfo{
@@ -1638,6 +1661,8 @@ void RendererVK::CreatePipelineObjects_() {
         make_module(kVkShaderObjectRtVert, sizeof(kVkShaderObjectRtVert));
     object_frag_ =
         make_module(kVkShaderObjectRtFrag, sizeof(kVkShaderObjectRtFrag));
+    object_history_frag_ = make_module(kVkShaderObjectRtHistoryFrag,
+                                       sizeof(kVkShaderObjectRtHistoryFrag));
   } else {
     object_vert_ =
         make_module(kVkShaderObjectVert, sizeof(kVkShaderObjectVert));
@@ -2350,6 +2375,9 @@ void RendererVK::BeginFrameIfNeeded_() {
   bound_vertex_buffers_[0] = bound_vertex_buffers_[1] = VK_NULL_HANDLE;
   bound_index_buffer_ = VK_NULL_HANDLE;
   dynamic_state_dirty_ = true;
+  if (ray_tracing_) {
+    BeginHistoryFrame_();
+  }
 }
 
 void RendererVK::EndFrame_() {
@@ -2359,6 +2387,9 @@ void RendererVK::EndFrame_() {
 
   EndRendering_();
   FrameResources& frame = frames_[frame_slot_];
+  if (ray_tracing_) {
+    EndHistoryFrame_();
+  }
 
   if (have_swapchain_image_) {
     Transition(cmd_, &swapchain_images_[swapchain_image_index_],
@@ -2593,11 +2624,36 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
     stats()->clears++;
   }
 
+  // Ray tracing history, on the main view's world target: cleared to
+  // "nothing here" the first time in a frame, then kept.
+  VkRenderingAttachmentInfo atts[2] = {
+      color_att, {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}};
+  ImageVK* history = ray_tracing_
+                         ? HistoryAttachment_(target, color, target->samples())
+                         : nullptr;
+  if (history != nullptr) {
+    if (history->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+      AttachmentBarrier_(history);
+    } else {
+      Transition(cmd_, history, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+    atts[1].imageView = history->view;
+    atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    atts[1].loadOp = history_cleared_ ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                      : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    history_cleared_ = true;
+    if (history->samples == VK_SAMPLE_COUNT_1_BIT) {
+      history_wrote_ = true;
+    }
+  }
+  history_scope_ = history != nullptr;
+
   VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
   info.renderArea = {{0, 0}, {color->width, color->height}};
   info.layerCount = 1;
-  info.colorAttachmentCount = 1;
-  info.pColorAttachments = &color_att;
+  info.colorAttachmentCount = history_scope_ ? 2 : 1;
+  info.pColorAttachments = atts;
   if (depth != nullptr) {
     info.pDepthAttachment = &depth_att;
   }
@@ -2615,6 +2671,7 @@ void RendererVK::EndRendering_() {
   }
   g_vk.cmd_end_rendering(cmd_);
   rendering_active_ = false;
+  history_scope_ = false;
   if (current_target_ != nullptr && !current_target_->is_screen()
       && current_target_->samples() == VK_SAMPLE_COUNT_1_BIT) {
     MakeReadable_(current_target_);
@@ -2720,12 +2777,12 @@ void RendererVK::ScissorPop_() {
 // Pipelines and drawing.
 
 // Pipeline cache key: layout (4 bits), blend (2), lines (1), program
-// (4), the color and depth formats (16 each), the feature bits (6) and
-// the sample count's log2 (3).
+// (4), the color and depth formats (16 each), the feature bits (7), the
+// sample count's log2 (3) and whether there's a history attachment (1).
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
                         VkFormat depth_format, VkSampleCountFlagBits samples,
-                        uint32_t features) -> uint64_t {
+                        bool history, uint32_t features) -> uint64_t {
   uint64_t samples_log2 = 0;
   while ((1u << samples_log2) < static_cast<uint32_t>(samples)) {
     samples_log2++;
@@ -2737,7 +2794,8 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          | (static_cast<uint64_t>(program) << 7)
          | (static_cast<uint64_t>(color_format) << 11)
          | (static_cast<uint64_t>(depth_format) << 27)
-         | (static_cast<uint64_t>(features) << 43) | (samples_log2 << 49);
+         | (static_cast<uint64_t>(features) << 43) | (samples_log2 << 50)
+         | (static_cast<uint64_t>(history) << 53);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -2755,8 +2813,8 @@ static void SingleBinding(
 auto RendererVK::GetPipeline_(uint64_t key, Program program,
                               VertexLayout layout, BlendMode blend, bool lines,
                               VkFormat color_format, VkFormat depth_format,
-                              VkSampleCountFlagBits samples, uint32_t features)
-    -> VkPipeline {
+                              VkSampleCountFlagBits samples, bool history,
+                              uint32_t features) -> VkPipeline {
   auto i = pipelines_.find(key);
   if (i != pipelines_.end()) {
     return i->second;
@@ -2890,10 +2948,18 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
     blend_att.colorBlendOp = VK_BLEND_OP_ADD;
     blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
   }
+  // The history attachment (see ray_history_vk.cc) only takes writes
+  // from draws that make history.
+  VkPipelineColorBlendAttachmentState blend_atts[2] = {blend_att, {}};
+  if (features & kObjectRayHistory) {
+    blend_atts[1].colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+        | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+  }
   VkPipelineColorBlendStateCreateInfo cb{
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  cb.attachmentCount = 1;
-  cb.pAttachments = &blend_att;
+  cb.attachmentCount = history ? 2 : 1;
+  cb.pAttachments = blend_atts;
 
   VkDynamicState dynamic_states[] = {
       VK_DYNAMIC_STATE_VIEWPORT,          VK_DYNAMIC_STATE_SCISSOR,
@@ -2915,7 +2981,8 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       break;
     case Program::kObject:
       vert = object_vert_;
-      frag = object_frag_;
+      frag =
+          (features & kObjectRayHistory) ? object_history_frag_ : object_frag_;
       break;
     case Program::kColorize:
       frag = colorize_frag_;
@@ -2972,8 +3039,9 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
 
   VkPipelineRenderingCreateInfo rendering{
       VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-  rendering.colorAttachmentCount = 1;
-  rendering.pColorAttachmentFormats = &color_format;
+  VkFormat color_formats[2] = {color_format, kHistoryFormat};
+  rendering.colorAttachmentCount = history ? 2 : 1;
+  rendering.pColorAttachmentFormats = color_formats;
   rendering.depthAttachmentFormat = depth_format;
 
   VkGraphicsPipelineCreateInfo info{
@@ -3002,6 +3070,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                            VkIndexType index_type, uint32_t element_count,
                            bool lines) {
   ray_draw_pending_ = false;
+  // This draw's identity across frames, if its component has one.
+  uint64_t motion_id = motion_id_;
+  motion_id_ = 0;
   if (material_.skip || element_count == 0) {
     return;
   }
@@ -3014,6 +3085,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   VkSampleCountFlagBits samples = current_target_->samples();
   Program program = material_.program;
   uint32_t features = material_.features;
+  float motion_slot = 0.0f;
   // Only the main view's world goes into the scene (texture views have
   // their own worlds around the origin), and not its mirrored copy.
   if (ray_features_ != 0 && program == Program::kObject && pass_ != nullptr
@@ -3023,21 +3095,26 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     // Opaque triangles go into the scene too (see MeshDataVK::Draw).
     if (!lines && material_.blend == BlendMode::kNone) {
       ray_draw_pending_ = true;
-      memcpy(ray_model_world_,
-             material_.world_space
-                 ? kMatrix44fIdentity.m
-                 : g_base->graphics_server->GetModelWorldMatrix().m,
-             sizeof(ray_model_world_));
+      const Matrix44f& model_world =
+          material_.world_space
+              ? kMatrix44fIdentity
+              : g_base->graphics_server->GetModelWorldMatrix();
+      memcpy(ray_model_world_, model_world.m, sizeof(ray_model_world_));
+      // Only these keep history, so only they get reprojected.
+      if (history_scope_) {
+        features |= kObjectRayHistory;
+        motion_slot = MotionSlot_(motion_id, model_world);
+      }
     }
   }
-  uint64_t key = PipelineKey(static_cast<int>(program), layout,
-                             static_cast<int>(material_.blend), lines,
-                             color_format, depth_format, samples, features);
+  uint64_t key = PipelineKey(
+      static_cast<int>(program), layout, static_cast<int>(material_.blend),
+      lines, color_format, depth_format, samples, history_scope_, features);
   if (key != bound_pipeline_key_) {
     vkCmdBindPipeline(
         cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
         GetPipeline_(key, program, layout, material_.blend, lines, color_format,
-                     depth_format, samples, features));
+                     depth_format, samples, history_scope_, features));
     bound_pipeline_key_ = key;
   }
   if (dynamic_state_dirty_) {
@@ -3124,6 +3201,8 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
            material_.world_space ? kMatrix44fIdentity.m
                                  : gs->GetModelWorldMatrix().m,
            sizeof(push.extra.object.model_world));
+    // Where the shader finds this draw's motion (see MotionSlot_).
+    push.extra.object.params[3] = motion_slot;
     BindFrameUniforms_();
   } else if (program == Program::kSprite) {
     memcpy(push.extra.sprite.cam_orient, gs->GetCamOrientMatrix().m,
@@ -3500,6 +3579,32 @@ void RendererVK::BindFrameUniforms_() {
     u.ray_params[1] = ray_settings_.ao_strength;
     u.ray_params[2] = ray_settings_.ao_radius;
     u.ray_params[3] = static_cast<float>(ray_settings_.ao_rays);
+    memcpy(u.prev_view_proj, view_proj_prev_.m, sizeof(u.prev_view_proj));
+    u.prev_cam_pos[0] = cam_prev_.x;
+    u.prev_cam_pos[1] = cam_prev_.y;
+    u.prev_cam_pos[2] = cam_prev_.z;
+    u.prev_cam_pos[3] = history_valid_ ? 1.0f : 0.0f;
+    // History spans about 80ms of shadows and 160ms of occlusion.
+    auto cap = [this](double seconds) {
+      return static_cast<float>(
+          std::clamp(seconds / history_frame_seconds_, 2.0, 16.0));
+    };
+    u.history[0] = static_cast<float>(frame_number_ % 64);
+    u.history[1] = std::tan(ray_settings_.shadow_softness * 5.0f * 0.01745329f);
+    u.history[2] = cap(0.08);
+    u.history[3] = cap(0.16);
+    u.history_size[0] = static_cast<float>(history_[0].width);
+    u.history_size[1] = static_cast<float>(history_[0].height);
+    // BA_VULKAN_RT_DEBUG=history shows history length instead of
+    // shading, and =light the ray-traced light alone.
+    static const float debug_view = [] {
+      auto env = g_core->platform->GetEnv("BA_VULKAN_RT_DEBUG");
+      if (!env) {
+        return 0.0f;
+      }
+      return *env == "history" ? 1.0f : *env == "light" ? 2.0f : 0.0f;
+    }();
+    u.history_size[2] = debug_view;
   }
   if (uniforms_bound_ && memcmp(&u, &bound_uniforms_, sizeof(u)) == 0) {
     return;
@@ -3732,6 +3837,18 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
   draw_target_ = target;
   pass_ = &pass;
   auto* gs = g_base->graphics_server;
+  // Draws of a component with a motion key are numbered from it (see
+  // RenderComponent::SetMotionKey); others get 0.
+  motion_base_ = 0;
+  motion_count_ = 0;
+  auto next_motion_id = [this]() -> uint64_t {
+    uint64_t id = 0;
+    if (motion_base_ != 0 && (motion_base_ & 0xFF) + motion_count_ <= 0xFF) {
+      id = motion_base_ + motion_count_;
+    }
+    motion_count_++;
+    return id;
+  };
 
   buffer->ReadBegin();
   RenderCommandBuffer::Command cmd;
@@ -3740,8 +3857,18 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
       case RenderCommandBuffer::Command::kEnd:
         break;
       case RenderCommandBuffer::Command::kShader:
+        // A new component, or the same one after a config change (which
+        // puts its key back after this).
+        motion_base_ = 0;
         ReadShading_(buffer);
         break;
+      case RenderCommandBuffer::Command::kMotionKey: {
+        auto low = static_cast<uint32_t>(buffer->GetInt());
+        auto high = static_cast<uint32_t>(buffer->GetInt());
+        motion_base_ = (static_cast<uint64_t>(high) << 32) | low;
+        motion_count_ = 0;
+        break;
+      }
       case RenderCommandBuffer::Command::kSimpleComponentInlineColor:
       case RenderCommandBuffer::Command::kObjectComponentInlineColor: {
         buffer->GetFloats(&material_.color[0], &material_.color[1],
@@ -3759,10 +3886,13 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
       case RenderCommandBuffer::Command::kDrawMeshAsset: {
         int flags = buffer->GetInt();
         const MeshAsset* m = buffer->GetMesh();
+        uint64_t motion_id = next_motion_id();
         if ((flags & kMeshDrawFlagNoReflection) && drawing_reflection()) {
           break;
         }
+        motion_id_ = motion_id;
         static_cast<MeshAssetDataVK*>(m->renderer_data())->Draw();
+        motion_id_ = 0;
         break;
       }
       case RenderCommandBuffer::Command::kDrawMeshAssetInstanced: {
@@ -3770,6 +3900,8 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
         const MeshAsset* m = buffer->GetMesh();
         int count;
         Matrix44f* mats = buffer->GetMatrices(&count);
+        // Instances aren't told apart; they count as static.
+        next_motion_id();
         if ((flags & kMeshDrawFlagNoReflection) && drawing_reflection()) {
           break;
         }
@@ -3785,10 +3917,13 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
       case RenderCommandBuffer::Command::kDrawMesh: {
         int flags = buffer->GetInt();
         auto* mesh = buffer->GetMeshRendererData<MeshDataVK>();
+        uint64_t motion_id = next_motion_id();
         if ((flags & kMeshDrawFlagNoReflection) && drawing_reflection()) {
           break;
         }
+        motion_id_ = motion_id;
         mesh->Draw((flags & kMeshDrawFlagLines) != 0);
+        motion_id_ = 0;
         break;
       }
       case RenderCommandBuffer::Command::kDrawScreenQuad: {
@@ -4238,11 +4373,31 @@ void RendererVK::ResolveMultisampled_(RenderTargetVK* src, RenderTargetVK* dst,
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   }
 
+  // Ray tracing history drawn alongside gets averaged into this frame's
+  // history image the same way.
+  VkRenderingAttachmentInfo atts[2] = {
+      color_att, {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}};
+  bool history = history_cleared_ && history_ms_.image != VK_NULL_HANDLE
+                 && src == HistoryTarget_();
+  if (history) {
+    ImageVK* write = &history_[history_write_];
+    AttachmentBarrier_(&history_ms_);
+    Transition(cmd_, write, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    atts[1].imageView = history_ms_.view;
+    atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    atts[1].storeOp = color_att.storeOp;
+    atts[1].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+    atts[1].resolveImageView = write->view;
+    atts[1].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    history_wrote_ = true;
+  }
+
   VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
   info.renderArea = {{0, 0}, {src_color->width, src_color->height}};
   info.layerCount = 1;
-  info.colorAttachmentCount = 1;
-  info.pColorAttachments = &color_att;
+  info.colorAttachmentCount = history ? 2 : 1;
+  info.pColorAttachments = atts;
   if (src_depth != nullptr) {
     info.pDepthAttachment = &depth_att;
   }

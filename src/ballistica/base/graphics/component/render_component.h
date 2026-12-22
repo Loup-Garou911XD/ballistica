@@ -3,6 +3,7 @@
 #ifndef BALLISTICA_BASE_GRAPHICS_COMPONENT_RENDER_COMPONENT_H_
 #define BALLISTICA_BASE_GRAPHICS_COMPONENT_RENDER_COMPONENT_H_
 
+#include <algorithm>
 #include <vector>
 
 #include "ballistica/base/assets/mesh_asset.h"
@@ -93,6 +94,7 @@ class RenderComponent {
     cmd_buffer_->PutCommand(RenderCommandBuffer::Command::kDrawMeshAsset);
     cmd_buffer_->PutInt(flags);
     cmd_buffer_->PutMeshAsset(mesh);
+    motion_draws_++;
   }
 
   void DrawMeshAssetInstanced(MeshAsset* mesh,
@@ -105,6 +107,7 @@ class RenderComponent {
     cmd_buffer_->PutInt(flags);
     cmd_buffer_->PutMeshAsset(mesh);
     cmd_buffer_->PutMatrices(matrices);
+    motion_draws_++;
   }
 
   void DrawMesh(Mesh* m, int flags = 0) {
@@ -118,6 +121,7 @@ class RenderComponent {
       cmd_buffer_->PutCommand(RenderCommandBuffer::Command::kDrawMesh);
       cmd_buffer_->PutInt(flags);
       cmd_buffer_->PutMeshData(m->mesh_data_client_handle()->mesh_data);
+      motion_draws_++;
     }
   }
 
@@ -148,6 +152,28 @@ class RenderComponent {
   void End() {
     EnsureDrawing();
     cmd_buffer_->PutCommand(RenderCommandBuffer::Command::kEndDebugDraw);
+  }
+
+  /// A key for SetMotionKey: a node's id plus a slot for each of its
+  /// components (0 to 254).
+  static auto MotionKey(int64_t node_id, int slot) -> uint64_t {
+    assert(slot >= 0 && slot < 255);
+    return (static_cast<uint64_t>(node_id) << 16)
+           | (static_cast<uint64_t>(slot + 1) << 8);
+  }
+
+  /// Tags the draws that follow in this component, so a renderer can
+  /// tell the same draws apart from frame to frame (the Vulkan
+  /// renderer uses this for per-object motion). Each draw is identified
+  /// by the key plus how many draws came before it since the key was
+  /// set, so the key should come from something stable, such as
+  /// MotionKey().
+  void SetMotionKey(uint64_t key) {
+    motion_key_ = key;
+    motion_draws_ = 0;
+    if (state_ == State::kDrawing) {
+      PutMotionKey_();
+    }
   }
 
   void PushTransform() {
@@ -329,6 +355,12 @@ class RenderComponent {
   void EnsureDrawing() {
     if (state_ != State::kDrawing) {
       WriteConfig();
+      // Renderers drop the motion key at each shader command (other
+      // components' draws follow in the same buffer), so put ours back,
+      // after the config values the shader command reads.
+      if (motion_key_ != 0) {
+        PutMotionKey_();
+      }
       state_ = State::kDrawing;
 #if BA_DEBUG_BUILD
       // Let the frame-def know we're the active component drawing to it now.
@@ -341,7 +373,19 @@ class RenderComponent {
   // stream.
   virtual void WriteConfig() = 0;
 
+  /// The key and the draw count so far go in the low bits (MotionKey()
+  /// leaves 8 for them), so draws keep their numbers across config
+  /// changes.
+  void PutMotionKey_() {
+    uint64_t key = motion_key_ | std::min<uint64_t>(motion_draws_, 0xFF);
+    cmd_buffer_->PutCommand(RenderCommandBuffer::Command::kMotionKey);
+    cmd_buffer_->PutInt(static_cast<int>(key & 0xFFFFFFFFu));
+    cmd_buffer_->PutInt(static_cast<int>(key >> 32));
+  }
+
   State state_{State::kConfiguring};
+  uint64_t motion_key_{};
+  uint32_t motion_draws_{};
   RenderCommandBuffer* cmd_buffer_{};
   RenderPass* pass_;
 

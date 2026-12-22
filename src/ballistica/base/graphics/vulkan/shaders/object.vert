@@ -25,6 +25,10 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   vec4 cam_pos;
   vec4 sun_dir;
   vec4 ray_params;
+  mat4 prev_view_proj;
+  vec4 prev_cam_pos;
+  vec4 history;
+  vec4 history_size;
 } frame;
 
 // See RendererVK::kObjectFacingRatio.

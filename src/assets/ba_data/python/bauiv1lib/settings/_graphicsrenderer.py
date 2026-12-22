@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 #: Step sizes for the ray-tracing sliders.
 RAY_STRENGTH_INCREMENT = 0.05
 RAY_RADIUS_INCREMENT = 0.25
+#: The occlusion radius slider's top (world units).
+RAY_RADIUS_MAX = 3.0
 
 #: The 'Vulkan Device' value that picks the best GPU.
 DEVICE_AUTO = 'Auto'

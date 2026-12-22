@@ -70,6 +70,7 @@ below). Environment variables override the settings, for testing:
 | `BA_VULKAN_RT_SHADOWS=0/1` | Ray-traced shadows on or off, over the setting (needs ray query support; RTX and similar). |
 | `BA_VULKAN_RT_AO=0/1` | Ray-traced ambient occlusion on or off, over the setting. |
 | `BA_VULKAN_RAY_TRACING=0` | Don't set up ray tracing at all, even on capable devices. |
+| `BA_VULKAN_RT_DEBUG=history/light` | Show each ray-traced pixel's history length (white at the cap) or the ray-traced light alone, instead of shading. |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
 | `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
@@ -624,10 +625,12 @@ in the app config like the other graphics settings:
 | GPU | `Vulkan Device` | Auto or a device name | next launch |
 | Ray-Traced Shadows | `Ray Traced Shadows` | on/off | at once |
 | Shadow Strength | `Ray Traced Shadow Strength` | 0 to 1 | at once |
+| Shadow Softness | `Ray Traced Shadow Softness` | 0 to 1 (1 is 5 degrees) | at once |
 | Ray-Traced Ambient Occlusion | `Ray Traced AO` | on/off | at once |
 | Occlusion Strength | `Ray Traced AO Strength` | 0 to 1 | at once |
-| Occlusion Radius | `Ray Traced AO Radius` | 0.25 to 2 | at once |
+| Occlusion Radius | `Ray Traced AO Radius` | 0.25 to 3 | at once |
 | Occlusion Quality | `Ray Traced AO Quality` | Low, Medium, High | at once |
+| Temporal Smoothing | `Ray Traced Smoothing` | on/off (on) | at once |
 
 - The Renderer row shows in builds with Vulkan support; the rest only
   while running on Vulkan, the GPU row only with more than one usable
@@ -658,18 +661,22 @@ Two optional effects for object draws in the beauty pass (the world;
 not the background, overlays or UI), traced from the object fragment
 shader with ray queries:
 
-- Shadows: one ray toward the light. The direction is the
-  light/shadow pass's own light (pitched 80 degrees, nearly overhead,
-  or the view's light pitch and heading), so the new shadows fall the
-  same way as the engine's soft blob shadows rather than fighting
-  them. Full shadow darkens by the shadow strength (40% by default).
+- Shadows: a ray toward a point on the sun's disc. The direction is
+  the light/shadow pass's own light (pitched 80 degrees, nearly
+  overhead, or the view's light pitch and heading), so the new shadows
+  fall the same way as the engine's soft blob shadows rather than
+  fighting them. The disc's size is the shadow softness (30% of 5
+  degrees by default; 0 is a single hard ray). Full shadow darkens by
+  the shadow strength (40% by default).
 - Ambient occlusion: cosine-weighted rays (3, 6 or 12 for Low, Medium
   or High quality; Medium by default) within the occlusion radius
   (one world unit by default; a character is a bit over one), nearer
   hits occluding more, darkening by at most the occlusion strength
-  (70% by default). The ray pattern is fixed per
-  pixel (interleaved gradient noise) so its slight grain doesn't
-  crawl; there's no temporal accumulation or denoiser.
+  (70% by default).
+- With Temporal Smoothing (see "Ray tracing history"), results get
+  averaged over frames, so soft shadows and occlusion come out smooth.
+  Without it, or below High quality, the ray pattern is fixed per
+  pixel (interleaved gradient noise), so its grain doesn't crawl.
 
 How it works:
 
@@ -725,6 +732,84 @@ and characters cast them; occlusion darkens wall corners and crevices.
 
 Possible later work: compacting bottom-level structures.
 
+### Ray tracing history
+
+Temporal Smoothing averages each pixel's shadow and occlusion over
+frames, so each frame can trace differently (other points on the
+sun's disc, other occlusion directions) and the average converges
+without grain. Design and reasoning in
+`docs/superpowers/specs/2026-12-22-rt-temporal-history-design.md`;
+code in `ray_history_vk.cc`.
+
+- Two RGBA16F images the size of the main view's world target hold
+  (shadow, occlusion, distance to the camera, frames averaged); each
+  frame reads one and writes the other. The world target's rendering
+  scopes get the write image as a second color attachment, cleared to
+  zeros the first time in a frame. With MSAA it's a multisampled
+  image, averaged into the write image by the same empty-scope resolve
+  as color and depth.
+- Only the main view's camera target gets it, so High and Higher
+  quality (below that the world draws straight into the backing, with
+  the UI). Texture views and the mirrored reflection never take part.
+  Nothing is allocated while smoothing or both effects are off, when
+  RGBA16F can't do the current MSAA sample count, or without the
+  `independentBlend` feature (only history-making draws write the
+  second attachment, so its write mask differs).
+- Images are made at the end of a frame that wanted different ones
+  (size, MSAA), so the frame descriptor set is only ever changed at a
+  frame's start, before anything binds it; that frame goes without
+  history.
+- Opaque ray-traced draws in such a scope use a pipeline with the
+  `kObjectRayHistory` feature and a third build of the object fragment
+  shader (`-DRAY_HISTORY`), the only one with the second output.
+- Reprojection: the draw's motion matrix (world space to last frame's
+  world space) and last frame's camera give the pixel last frame and
+  the distance it should hold. History is dropped where the draw is
+  new, the point was off screen, nothing was there, or the stored
+  distance differs by over 3%. Distance to the camera, rather than
+  view depth, needs no view matrix in the shader.
+- Blending: `mix(history, fresh, 1 / n)`, with `n` capped so history
+  spans about 80ms for shadows and 160ms for occlusion (2 to 16
+  frames, from the measured frame time): a moving shadow trails by at
+  most that. Pixels without history trace twice the occlusion rays (up
+  to 16) and two shadow rays.
+
+Draw keys. Characters move every frame, so history needs per-draw
+motion, and the engine had no way to tell a draw from one frame to the
+next. `RenderComponent::SetMotionKey` adds one: a new render command
+(`kMotionKey`, last in the enum) with a key from the node id and a
+component slot. Draws after it are numbered from it; the component
+puts the key and its draw count back after every config change (each
+writes a new shader command, after whose config values the key must
+come). GL reads it and ignores it; render commands are never sent or
+saved, so replays and netplay don't change. `SpazNode` (body, eyes,
+wings, gloves), `PropNode` and `FlagNode`'s pole set keys; the flag
+cloth is drawn in world space, where a key adds nothing. The renderer
+keeps each keyed draw's model matrix from last frame and computes
+`inverse(this frame's) * last frame's` on the CPU into a per-frame
+storage buffer; the draw's slot goes in the object push constants'
+spare `params.w`. In the gameplay replay about 97 to 98% of keyed
+draws find themselves in last frame's list; the rest are spawns and
+draws whose count shifted.
+
+Results (RTX 3050 Laptop, release):
+
+- Grain: in the ray-traced light alone (`BA_VULKAN_RT_DEBUG=light`,
+  occlusion Low), the menu's bushes are smooth with history and
+  stippled without; high-pass energy 3.05 against 4.57 (texture edges
+  included in both).
+- Motion: with the history debug view, the map and characters keep
+  full history; fast limbs and silhouettes lose it for a frame.
+- Softness: at 100%, shadows stay sharp at contact and blur with
+  distance from the caster, without grain.
+- Cost: GPU time per frame in the gameplay replay at Higher quality:
+  about 140us with ray tracing off, 405 to 425us with shadows and
+  occlusion on, with or without smoothing (no measurable difference).
+- Validation and synchronization validation clean on both GPUs, with
+  MSAA off, 4x and 8x, at High, Higher and Medium, through
+  `BA_VULKAN_CORE13=0`, and while changing MSAA, resolution scale,
+  smoothing and quality in play with texture views on screen.
+
 ### Ideas for more ray-traced effects
 
 Not started. Today a ray only answers "is something in the way": the
@@ -734,13 +819,13 @@ above.
 
 Cheap, building on what's there:
 
-1. Soft shadows: aim each shadow ray at a slightly different point on
+1. Soft shadows (done; see "Ray tracing history"): aim each shadow ray at a slightly different point on
    the sun's disc and average over frames, so shadows are sharp at the
    contact and blur with distance. Probably the biggest visual gain for
    this art style. The averaging needs care so moving objects don't
    smear (reproject with the previous frame's matrices, and drop history
    where depth disagrees).
-2. Cleaner, wider ambient occlusion: the same averaging over frames
+2. Cleaner, wider ambient occlusion (done, with a radius up to 3): the same averaging over frames
    removes the grain, which then pays for a longer radius, so objects
    darken the ground around them and not only their own creases.
 3. More things that block light: shields, flashes and partly

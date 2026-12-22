@@ -199,13 +199,16 @@ void AppConfig::SetupEntries_() {
 
   // Vulkan ray tracing (see the 'Ray Traced Shadows' and 'Ray Traced AO'
   // bools): how much full shadow darkens (0-1), how much full occlusion
-  // darkens (0-1), and how far occlusion rays look (world units).
+  // darkens (0-1), how far occlusion rays look (world units), and how
+  // wide the sun looks to shadows (0-1, 1 being 5 degrees).
   float_entries_[FloatID::kRayTracedShadowStrength] =
       FloatEntry("Ray Traced Shadow Strength", 0.4f);
   float_entries_[FloatID::kRayTracedAOStrength] =
       FloatEntry("Ray Traced AO Strength", 0.7f);
   float_entries_[FloatID::kRayTracedAORadius] =
       FloatEntry("Ray Traced AO Radius", 1.0f);
+  float_entries_[FloatID::kRayTracedShadowSoftness] =
+      FloatEntry("Ray Traced Shadow Softness", 0.3f);
 
   optional_float_entries_[OptionalFloatID::kIdleExitMinutes] =
       OptionalFloatEntry("Idle Exit Minutes", std::optional<float>());
@@ -334,6 +337,10 @@ void AppConfig::SetupEntries_() {
   bool_entries_[BoolID::kRayTracedShadows] =
       BoolEntry("Ray Traced Shadows", false);
   bool_entries_[BoolID::kRayTracedAO] = BoolEntry("Ray Traced AO", false);
+  // Average ray-traced results over frames (soft shadows, clean
+  // occlusion), where there's a camera target (High quality and up).
+  bool_entries_[BoolID::kRayTracedSmoothing] =
+      BoolEntry("Ray Traced Smoothing", true);
 
   // Now add everything to our name map and make sure all is kosher.
   CompleteMap_(float_entries_);

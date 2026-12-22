@@ -5283,6 +5283,9 @@ void SpazNode::Draw(base::FrameDef* frame_def) {
   if (!debug_draw) {
     {
       base::ObjectComponent c(beauty_pass);
+      // Motion keys let the Vulkan renderer follow our parts from frame
+      // to frame (see RenderComponent::SetMotionKey).
+      c.SetMotionKey(base::RenderComponent::MotionKey(id(), 0));
       DrawBodyParts(&c, true, death_fade, death_scale, add_color);
       SetupEyeLidShading(&c, death_fade, add_color);
       DrawEyeLids(&c, death_fade, death_scale);
@@ -5290,6 +5293,7 @@ void SpazNode::Draw(base::FrameDef* frame_def) {
     }
     {
       base::ObjectComponent c(beauty_pass);
+      c.SetMotionKey(base::RenderComponent::MotionKey(id(), 1));
       DrawEyeBalls(&c, &c, true, death_fade, death_scale, add_color);
       c.Submit();
     }
@@ -5311,6 +5315,7 @@ void SpazNode::Draw(base::FrameDef* frame_def) {
   // DrawBodyParts).
   if (wings_ && !CharacterForm_() && !debug_draw) {
     base::ObjectComponent c(beauty_pass);
+    c.SetMotionKey(base::RenderComponent::MotionKey(id(), 2));
     c.SetTransparent(false);
     c.SetColor(1, 1, 1, 1.0f);
     c.SetReflection(base::ReflectionType::kSoft);
@@ -5384,6 +5389,7 @@ void SpazNode::Draw(base::FrameDef* frame_def) {
   // Boxing gloves.
   if (have_boxing_gloves_ && !debug_draw) {
     base::ObjectComponent c(beauty_pass);
+    c.SetMotionKey(base::RenderComponent::MotionKey(id(), 3));
     // The custom tint multiplies whatever color the gloves would
     // otherwise draw with.
     float gr = boxing_gloves_color_[0];

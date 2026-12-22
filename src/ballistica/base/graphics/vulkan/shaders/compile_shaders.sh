@@ -45,6 +45,10 @@ trap 'rm -rf "$TMP"' EXIT
   # devices; ray queries need SPIR-V 1.4).
   emit object.vert kVkShaderObjectRtVert --target-env=vulkan1.2 -DRAY_QUERY
   emit object.frag kVkShaderObjectRtFrag --target-env=vulkan1.2 -DRAY_QUERY
+  # And with ray tracing history (a second output; see
+  # ray_history_vk.cc).
+  emit object.frag kVkShaderObjectRtHistoryFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_HISTORY
   echo ""
   echo "}  // namespace ballistica::base"
   echo ""

@@ -16,6 +16,8 @@ layout(push_constant) uniform PushConstants {
   // x: 1 if color and texture are premultiplied (transparent draws).
   // y: unused (light/shadow is the kLightShadow constant).
   // z: 1 for transparent draws.
+  // w: with kRayHistory, the draw's motion slot (0 static, -1 new; see
+  // RendererVK::MotionSlot_).
   vec4 params;
   // Reflection color (used when kReflect is on).
   vec4 reflect;
@@ -28,9 +30,15 @@ layout(constant_id = 1) const bool kLightShadow = true;
 layout(constant_id = 2) const bool kColorize = true;
 layout(constant_id = 5) const bool kFacingRatio = false;
 #ifdef RAY_QUERY
-// RendererVK::kObjectRayShadows and kObjectRayAO.
+// RendererVK::kObjectRayShadows, kObjectRayAO and kObjectRayHistory.
 layout(constant_id = 3) const bool kRayShadows = false;
 layout(constant_id = 4) const bool kRayAO = false;
+// RendererVK::kObjectRayHistory picks the build with this on.
+#ifdef RAY_HISTORY
+const bool kRayHistory = true;
+#else
+const bool kRayHistory = false;
+#endif
 
 // Keep in step with RendererVK::FrameUniforms.
 layout(set = 5, binding = 0) uniform FrameUniforms {
@@ -41,10 +49,31 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   // Shadow multiplier, occlusion strength, occlusion radius (world
   // units; a character is a bit over one), occlusion rays per pixel.
   vec4 ray_params;
+  // Last frame's world to clip and camera (w: 1 if there's history).
+  mat4 prev_view_proj;
+  vec4 prev_cam_pos;
+  // Frame index, shadow cone tangent, most frames averaged for shadows
+  // and for occlusion.
+  vec4 history;
+  // History image size; z picks a debug view (1: history length, 2:
+  // the ray-traced light alone; see RendererVK::BindFrameUniforms_).
+  vec4 history_size;
 } frame;
+
+// Last frame's (shadow, occlusion, distance to camera, frames).
+layout(set = 5, binding = 1) uniform sampler2D history_tex;
+// World space to last frame's world space, by motion slot.
+layout(std430, set = 5, binding = 2) readonly buffer Motion {
+  mat4 motion[];
+};
 
 layout(set = 6, binding = 0) uniform accelerationStructureEXT scene;
 layout(location = 4) in vec3 v_world;
+
+#ifdef RAY_HISTORY
+// This frame's history.
+layout(location = 1) out vec4 out_history;
+#endif
 
 // Distance to the first opaque hit, or -1 for none.
 float TraceHit(vec3 origin, vec3 dir, float t_max) {
@@ -61,11 +90,100 @@ float TraceHit(vec3 origin, vec3 dir, float t_max) {
   return -1.0;
 }
 
-// A fixed per-pixel value in [0, 1) (interleaved gradient noise), so the
-// ambient occlusion pattern doesn't crawl from frame to frame.
-float PixelNoise(vec2 p) {
+// A per-pixel value in [0, 1) (interleaved gradient noise). Fixed
+// without history, so the pattern doesn't crawl; with history, it moves
+// each frame so frames trace differently and average out.
+float PixelNoise(vec2 offset) {
+  vec2 p = gl_FragCoord.xy + offset;
+  if (kRayHistory) {
+    p += 5.588238 * frame.history.x;
+  }
   return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
+
+// Two directions perpendicular to n.
+void Basis(vec3 n, out vec3 t, out vec3 b) {
+  t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0))
+                               : cross(n, vec3(1.0, 0.0, 0.0)));
+  b = cross(n, t);
+}
+
+// How much of the sun this point sees (0-1), from `rays` rays at points
+// on its disc.
+float ShadowVisibility(vec3 origin, int rays) {
+  vec3 sun = frame.sun_dir.xyz;
+  float cone = frame.history.y;
+  vec3 t, b;
+  Basis(sun, t, b);
+  float spin = PixelNoise(vec2(31.0, 7.0));
+  float jitter = PixelNoise(vec2(3.0, 53.0));
+  float lit = 0.0;
+  for (int i = 0; i < rays; i++) {
+    vec3 dir = sun;
+    if (cone > 0.0) {
+      float r = cone * sqrt((float(i) + jitter) / float(rays));
+      float phi = 6.2831853 * fract(float(i) * 0.618034 + spin);
+      dir = normalize(sun + t * (r * cos(phi)) + b * (r * sin(phi)));
+    }
+    if (TraceHit(origin, dir, 100.0) < 0.0) {
+      lit += 1.0;
+    }
+  }
+  return lit / float(rays);
+}
+
+// How open this point is (0-1): cosine-weighted rays around the normal,
+// a nearer hit occluding more.
+float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
+  vec3 t, b;
+  Basis(n, t, b);
+  float spin = PixelNoise(vec2(0.0));
+  float jitter = PixelNoise(vec2(17.0));
+  float radius = frame.ray_params.z;
+  float occlusion = 0.0;
+  for (int i = 0; i < rays; i++) {
+    float u = (float(i) + jitter) / float(rays);
+    float phi = 6.2831853 * fract(float(i) * 0.618034 + spin);
+    float r = sqrt(u);
+    vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
+                         + n * sqrt(1.0 - u));
+    float hit = TraceHit(origin, dir, radius);
+    if (hit >= 0.0) {
+      occlusion += 1.0 - hit / radius;
+    }
+  }
+  return 1.0 - occlusion / float(rays);
+}
+
+// Last frame's history for this surface, or a = 0 for none: the draw
+// is new, there's no history this frame, the point was off screen, or
+// what was there wasn't this surface.
+vec4 ReadHistory() {
+  if (frame.prev_cam_pos.w < 0.5 || pc.params.w < 0.0) {
+    return vec4(0.0);
+  }
+  vec3 prev_world =
+      (motion[int(pc.params.w)] * vec4(v_world, 1.0)).xyz;
+  vec4 clip = frame.prev_view_proj * vec4(prev_world, 1.0);
+  if (clip.w <= 0.0) {
+    return vec4(0.0);
+  }
+  // Offscreen targets are drawn bottom-up, as are their texels.
+  vec2 pixel = (0.5 * clip.xy / clip.w + 0.5) * frame.history_size.xy;
+  if (any(lessThan(pixel, vec2(0.0)))
+      || any(greaterThanEqual(pixel, frame.history_size.xy))) {
+    return vec4(0.0);
+  }
+  vec4 h = texelFetch(history_tex, ivec2(pixel), 0);
+  float expected = length(frame.prev_cam_pos.xyz - prev_world);
+  if (abs(h.b - expected) > 0.03 * expected) {
+    return vec4(0.0);
+  }
+  return h;
+}
+
+// For the history-length debug view.
+float g_history_frames = 0.0;
 
 // Shadow and occlusion multiplier for this fragment.
 float RayLight() {
@@ -78,35 +196,37 @@ float RayLight() {
   }
   // Off the surface a little more with distance, against self-hits.
   vec3 origin = v_world + n * (0.01 + 0.002 * length(to_cam));
-  float k = 1.0;
-  if (kRayShadows && TraceHit(origin, frame.sun_dir.xyz, 100.0) >= 0.0) {
-    k *= frame.ray_params.x;
+
+  vec4 h = vec4(0.0);
+  if (kRayHistory) {
+    h = ReadHistory();
+  }
+  // Without history to lean on, trace more.
+  bool fresh = kRayHistory && h.a == 0.0;
+  int shadow_rays = fresh && frame.history.y > 0.0 ? 2 : 1;
+  int ao_rays = int(frame.ray_params.w);
+  if (fresh) {
+    ao_rays = min(2 * ao_rays, 16);
+  }
+  vec2 vis = vec2(1.0);
+  if (kRayShadows) {
+    vis.x = ShadowVisibility(origin, shadow_rays);
   }
   if (kRayAO) {
-    // Cosine-weighted directions around the normal, a nearer hit
-    // occluding more.
-    vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0))
-                                      : cross(n, vec3(1.0, 0.0, 0.0)));
-    vec3 b = cross(n, t);
-    float spin = PixelNoise(gl_FragCoord.xy);
-    float jitter = PixelNoise(gl_FragCoord.yx + 17.0);
-    int rays = int(frame.ray_params.w);
-    float radius = frame.ray_params.z;
-    float occlusion = 0.0;
-    for (int i = 0; i < rays; i++) {
-      float u = (float(i) + jitter) / float(rays);
-      float phi = 6.2831853 * fract(float(i) * 0.618034 + spin);
-      float r = sqrt(u);
-      vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
-                           + n * sqrt(1.0 - u));
-      float hit = TraceHit(origin, dir, radius);
-      if (hit >= 0.0) {
-        occlusion += 1.0 - hit / radius;
-      }
-    }
-    k *= 1.0 - frame.ray_params.y * occlusion / float(rays);
+    vis.y = OcclusionVisibility(origin, n, ao_rays);
   }
-  return k;
+  if (kRayHistory) {
+    float frames = h.a + 1.0;
+    if (h.a > 0.0) {
+      vis = mix(h.rg, vis, 1.0 / min(vec2(frames), frame.history.zw));
+    }
+#ifdef RAY_HISTORY
+    out_history = vec4(vis, length(to_cam), min(frames, 16.0));
+#endif
+    g_history_frames = frames;
+  }
+  return mix(frame.ray_params.x, 1.0, vis.x)
+         * (1.0 - frame.ray_params.y * (1.0 - vis.y));
 }
 #endif
 
@@ -155,7 +275,16 @@ void main() {
 
 #ifdef RAY_QUERY
   if (kRayShadows || kRayAO) {
-    c.rgb *= RayLight();
+    float k = RayLight();
+    if (frame.history_size.z > 0.5) {
+      // Debug views: history length (white at the cap), or the light.
+      float v = frame.history_size.z < 1.5
+                    ? min(g_history_frames, frame.history.z) / frame.history.z
+                    : k;
+      out_color = vec4(vec3(v), 1.0);
+      return;
+    }
+    c.rgb *= k;
   }
 #endif
 

@@ -17,6 +17,7 @@
 #include "ballistica/base/graphics/renderer/renderer.h"
 #include "ballistica/base/graphics/vulkan/vulkan_functions_vk.h"
 #include "ballistica/shared/foundation/object.h"
+#include "ballistica/shared/math/matrix44f.h"
 #include "ballistica/shared/math/rect.h"
 
 // Forward-declared so the header doesn't pull in the allocator.
@@ -84,6 +85,11 @@ class RendererVK : public Renderer {
     /// How far occlusion rays look, in world units.
     float ao_radius{1.0f};
     int ao_rays{6};
+    /// How wide the sun looks to shadow rays (0-1; 1 is 5 degrees).
+    float shadow_softness{0.3f};
+    /// Average each pixel's ray results over frames (see
+    /// ray_history_vk.cc).
+    bool smoothing{true};
   };
 
   explicit RendererVK(SurfaceProvider surface_provider);
@@ -331,6 +337,15 @@ class RendererVK : public Renderer {
     /// Shadow multiplier, occlusion strength, occlusion radius and
     /// occlusion ray count (see RayTracingSettings).
     float ray_params[4];
+    /// Last frame's main view: world to clip (GL-style) and camera
+    /// position, whose w is 1 when there's history to use.
+    float prev_view_proj[16];
+    float prev_cam_pos[4];
+    /// Frame index (for noise), the shadow cone's tangent, and the most
+    /// frames the history averages for shadows and for occlusion.
+    float history[4];
+    /// The history images' size, in xy.
+    float history_size[4];
   };
 
   /// Program features, baked into pipelines as fragment-shader
@@ -350,7 +365,14 @@ class RendererVK : public Renderer {
   /// Debug facing-ratio shading (collision meshes and such): darker
   /// edge-on, flat across each face. Read by the vertex shader too.
   static constexpr uint32_t kObjectFacingRatio = 32;
-  static constexpr int kFeatureBits = 6;
+  /// Ray-traced results get blended with and written into the history
+  /// (opaque object draws in a rendering scope with the history
+  /// attachment; see ray_history_vk.cc).
+  static constexpr uint32_t kObjectRayHistory = 64;
+  static constexpr int kFeatureBits = 7;
+  /// Motion matrices a frame can hold (see MotionSlot_).
+  static constexpr uint32_t kMaxMotionSlots = 4096;
+  static constexpr VkFormat kHistoryFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
   struct Material {
     Program program{Program::kSimple};
@@ -386,6 +408,12 @@ class RendererVK : public Renderer {
     VkDeviceSize uniform_used{};
     /// Whether this frame's command buffer wrote GPU timestamps.
     bool timed{};
+    /// Motion matrices for this frame's draws (see MotionSlot_); slot 0
+    /// is identity.
+    BufferVK motion;
+    uint32_t motion_used{};
+    /// What uniform_set's history binding points at.
+    VkImageView history_bound{};
     /// Uploads for this frame, submitted just ahead of `cmd`.
     VkCommandBuffer upload_cmd{};
   };
@@ -500,6 +528,29 @@ class RendererVK : public Renderer {
   /// Frame start: grow this slot's top-level structure if last frame
   /// overflowed it, and bind it.
   void BeginRayFrame_(VkCommandBuffer cmd);
+  // Ray tracing history (ray_history_vk.cc).
+  void CreateHistoryResources_();
+  void DestroyHistoryResources_();
+  /// Swap the history images and get last frame's ready to read; once
+  /// per frame, outside rendering.
+  void BeginHistoryFrame_();
+  /// (Re)create or drop the history images for what this frame wanted.
+  void EndHistoryFrame_();
+  /// Whether ray-traced effects should keep history right now.
+  auto HistoryWanted_() const -> bool;
+  /// The target the main view's world draws into, if it has one.
+  auto HistoryTarget_() -> RenderTarget*;
+  /// The image a rendering scope on `target` (with this color image and
+  /// sample count) should write history to as its second color
+  /// attachment, or null for none.
+  auto HistoryAttachment_(RenderTarget* target, const ImageVK* color,
+                          VkSampleCountFlagBits samples) -> ImageVK*;
+  /// The motion-buffer slot for a draw with identity `id` (0 for none):
+  /// 0 for static, -1 for no history (new this frame), else a slot
+  /// holding world space to last frame's world space. Also records the
+  /// main view's camera the first time in a frame.
+  auto MotionSlot_(uint64_t id, const Matrix44f& model_world) -> float;
+  void LogMotionStats_();
   /// After DrawMesh_: whether that draw goes into the scene.
   auto RayDrawPending_() const -> bool { return ray_draw_pending_; }
   void AddRayInstance_(RayMeshVK* mesh, const RayGeometryVK& geometry);
@@ -523,7 +574,7 @@ class RendererVK : public Renderer {
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
                     VkFormat depth_format, VkSampleCountFlagBits samples,
-                    uint32_t features) -> VkPipeline;
+                    bool history, uint32_t features) -> VkPipeline;
   /// Resolve a multisampled target into a same-size single-sample one,
   /// color averaged and (optionally) depth from sample 0, in an empty
   /// rendering scope (a transfer can't resolve depth).
@@ -623,6 +674,7 @@ class RendererVK : public Renderer {
   /// For VMA: the device's version, capped at what we're built for.
   uint32_t device_api_version_{};
   bool supports_anisotropy_{};
+  bool supports_independent_blend_{};
   bool supports_bc_{};
   bool supports_etc2_{};
   bool supports_astc_{};
@@ -646,6 +698,8 @@ class RendererVK : public Renderer {
   /// Sample counts our color and depth formats both support (above 1),
   /// ascending; filled in by CreateDevice_.
   std::vector<int> msaa_sample_counts_;
+  /// Sample counts kHistoryFormat attachments allow.
+  VkSampleCountFlags history_sample_counts_{};
   /// What the camera's MSAA target uses; 1 for none (see
   /// UpdateMSAAEnabled_).
   VkSampleCountFlagBits msaa_samples_{VK_SAMPLE_COUNT_1_BIT};
@@ -725,6 +779,8 @@ class RendererVK : public Renderer {
   VkShaderModule simple_frag_{};
   VkShaderModule object_vert_{};
   VkShaderModule object_frag_{};
+  /// The ray tracing build with history (kObjectRayHistory).
+  VkShaderModule object_history_frag_{};
   VkShaderModule colorize_frag_{};
   VkShaderModule fx_vert_{};
   VkShaderModule fx_frag_{};
@@ -754,6 +810,52 @@ class RendererVK : public Renderer {
   VkDescriptorPool ray_pool_{};
   RayFrameVK ray_frames_[kFramesInFlight]{};
   std::vector<RayBuildVK> ray_builds_;
+  // Ray tracing history; see ray_history_vk.cc.
+  /// This frame writes history_[history_write_] and reads the other.
+  ImageVK history_[2];
+  int history_write_{};
+  /// Drawn into in place of history_[history_write_] with MSAA, then
+  /// resolved into it.
+  ImageVK history_ms_;
+  /// All zeros; what the history binding holds while there's none.
+  ImageVK history_empty_;
+  /// The read image holds last frame's history.
+  bool history_valid_{};
+  /// This frame's write image got history (cleared, drawn or resolved).
+  bool history_wrote_{};
+  /// The history attachment has been cleared this frame.
+  bool history_cleared_{};
+  /// The current rendering scope has the history attachment.
+  bool history_scope_{};
+  /// What the history target needed this frame (0 width for nothing).
+  uint32_t history_need_w_{};
+  uint32_t history_need_h_{};
+  VkSampleCountFlagBits history_need_samples_{VK_SAMPLE_COUNT_1_BIT};
+  /// Smoothed time between frames, which sets how many frames history
+  /// spans.
+  double history_frame_seconds_{1.0 / 60.0};
+  double history_last_frame_time_{};
+  /// The motion key and draw count from the commands being processed
+  /// (see RenderComponent::SetMotionKey), and the draw about to happen.
+  uint64_t motion_base_{};
+  uint32_t motion_count_{};
+  uint64_t motion_id_{};
+  /// Model-to-world matrices of keyed draws, this frame and last.
+  std::unordered_map<uint64_t, Matrix44f> motion_now_;
+  std::unordered_map<uint64_t, Matrix44f> motion_prev_;
+  /// The main view's world to clip and camera position, this frame and
+  /// last (once a ray-traced draw has recorded them).
+  Matrix44f view_proj_now_;
+  Matrix44f view_proj_prev_;
+  Vector3f cam_now_{};
+  Vector3f cam_prev_{};
+  bool view_now_set_{};
+  bool view_prev_set_{};
+  /// For LogMotionStats_.
+  int motion_keyed_{};
+  int motion_matched_{};
+  int motion_new_{};
+  double motion_log_time_{};
   /// Instances last frame wanted; slots grow to this.
   uint32_t ray_instances_wanted_{};
   VkDeviceSize ray_scratch_alignment_{1};

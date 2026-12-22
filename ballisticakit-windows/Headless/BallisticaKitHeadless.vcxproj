@@ -421,6 +421,7 @@
     <ClInclude Include="..\..\src\ballistica\base\graphics\texture\ktx.h" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\texture\ktx2.cc" />
     <ClInclude Include="..\..\src\ballistica\base\graphics\texture\ktx2.h" />
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_history_vk.cc" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_tracing_vk.cc" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.cc" />
     <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.h" />

@@ -127,6 +127,8 @@ void PropNode::Draw(base::FrameDef* frame_def) {
     return;
   }
   base::ObjectComponent c(frame_def->beauty_pass());
+  // Lets the Vulkan renderer follow us between frames.
+  c.SetMotionKey(base::RenderComponent::MotionKey(id(), 0));
   c.SetTransparent(transparent);
   c.SetTexture(color_texture_.exists() ? color_texture_->texture_data()
                                        : nullptr);
