@@ -848,8 +848,13 @@ Medium, new light sources:
    powerups light the scene, but that light goes through everything.
    Shadow rays toward these lights would make each blast throw moving
    shadows from characters and props, likely the most dramatic effect
-   in play. Needs the light positions sent to the shader each frame;
-   not yet checked whether the frame data exposes them cleanly.
+   in play. Designed as real point lights behind a "Ray Traced Lights"
+   toggle (docs/superpowers/specs/2026-12-22-rt-dynamic-lights-design.md):
+   the engine has no light positions today (lights are soft blobs in a
+   top-down texture), so it gains a per-frame light list.
+   Deferred alternative, to build and compare later: keep the blobs and
+   subtract each nearby light's blocked share per pixel, which keeps
+   today's tuned look where nothing is in the way.
 
 Bigger, needs to know what a ray hit. These need per-instance data
 the shader can look up at a hit (texture, UVs, color): an instance
