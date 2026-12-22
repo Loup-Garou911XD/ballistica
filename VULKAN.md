@@ -784,6 +784,15 @@ code in `ray_history_vk.cc`.
   frames, from the measured frame time), except near moving things
   (above). Pixels without history trace twice the occlusion rays (up
   to 16) and two shadow rays.
+- Settled pixels: where history is at the occlusion cap, two occlusion
+  rays a frame do instead of the quality setting's count, unless a
+  shadow ray or one of those two hits something moving (such a frame
+  counts for half of the result, so it needs them all). Their directions
+  follow a low-discrepancy (R2) sequence across frames: with the usual
+  noise, few rays a frame keep missing the same directions, which left
+  wrong, hard-edged occlusion on walls. One ray showed a faint dot
+  pattern at full strength and the largest radius. In the replay at
+  1080p this takes GPU time from about 3.4 to 2.2 ms (Medium quality).
 
 Draw keys. Characters move every frame, so history needs per-draw
 motion, and the engine had no way to tell a draw from one frame to the

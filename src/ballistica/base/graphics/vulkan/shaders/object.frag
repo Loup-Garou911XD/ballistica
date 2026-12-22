@@ -121,15 +121,21 @@ float TraceHit(vec3 origin, vec3 dir, float t_max) {
   return -1.0;
 }
 
-// A per-pixel value in [0, 1) (interleaved gradient noise). Fixed
-// without history, so the pattern doesn't crawl; with history, it moves
-// each frame so frames trace differently and average out.
+// A value in [0, 1) for a position in pixels (interleaved gradient
+// noise).
+float GradientNoise(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// A per-pixel value in [0, 1). Fixed without history, so the pattern
+// doesn't crawl; with history, it moves each frame so frames trace
+// differently and average out.
 float PixelNoise(vec2 offset) {
   vec2 p = gl_FragCoord.xy + offset;
   if (kRayHistory) {
     p += 5.588238 * frame.history.x;
   }
-  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+  return GradientNoise(p);
 }
 
 // Two directions perpendicular to n.
@@ -163,27 +169,55 @@ float ShadowVisibility(vec3 origin, int rays) {
   return lit / float(rays);
 }
 
-// How open this point is (0-1): cosine-weighted rays around the normal,
-// a nearer hit occluding more.
+// How much one ray finds this point occluded (0-1), a nearer hit
+// occluding more. s (each 0-1) picks its direction, cosine-weighted
+// around the normal n: how far it tilts from n (x) and which way (y); t
+// and b are n's Basis.
+float Occlusion(vec3 origin, vec3 n, vec3 t, vec3 b, vec2 s) {
+  float radius = frame.ray_params.z;
+  float phi = 6.2831853 * s.y;
+  float r = sqrt(s.x);
+  vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
+                       + n * sqrt(1.0 - s.x));
+  float hit = TraceHit(origin, dir, radius);
+  return hit >= 0.0 ? 1.0 - hit / radius : 0.0;
+}
+
+// How open this point is (0-1), from `rays` rays spread over the
+// hemisphere.
 float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
   vec3 t, b;
   Basis(n, t, b);
   float spin = PixelNoise(vec2(0.0));
   float jitter = PixelNoise(vec2(17.0));
-  float radius = frame.ray_params.z;
   float occlusion = 0.0;
   for (int i = 0; i < rays; i++) {
-    float u = (float(i) + jitter) / float(rays);
-    float phi = 6.2831853 * fract(float(i) * 0.618034 + spin);
-    float r = sqrt(u);
-    vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
-                         + n * sqrt(1.0 - u));
-    float hit = TraceHit(origin, dir, radius);
-    if (hit >= 0.0) {
-      occlusion += 1.0 - hit / radius;
-    }
+    occlusion += Occlusion(origin, n, t, b,
+                           vec2((float(i) + jitter) / float(rays),
+                                fract(float(i) * 0.618034 + spin)));
   }
   return 1.0 - occlusion / float(rays);
+}
+
+// The same where history already averages all the frames it may: a few
+// rays, which spread over the hemisphere across frames instead (the R2
+// sequence, from a different start per pixel). PixelNoise doesn't do for
+// this: its values at two offsets move together, so single rays would
+// miss most directions and get the occlusion wrong.
+const int kSettledOcclusionRays = 2;
+float SettledOcclusionVisibility(vec3 origin, vec3 n) {
+  vec3 t, b;
+  Basis(n, t, b);
+  vec2 start = vec2(GradientNoise(gl_FragCoord.xy),
+                    GradientNoise(gl_FragCoord.yx + 17.0));
+  float first = frame.history.x * float(kSettledOcclusionRays);
+  float occlusion = 0.0;
+  for (int i = 0; i < kSettledOcclusionRays; i++) {
+    occlusion += Occlusion(
+        origin, n, t, b,
+        fract(start + (first + float(i)) * vec2(0.7548777, 0.5698403)));
+  }
+  return 1.0 - occlusion / float(kSettledOcclusionRays);
 }
 
 // Last frame's history for this surface, or a = 0 for none: the draw
@@ -356,7 +390,16 @@ float RayLight() {
     vis.x = ShadowVisibility(origin, shadow_rays);
   }
   if (kRayAO) {
-    vis.y = OcclusionVisibility(origin, n, ao_rays);
+    // With something moving in reach, this frame counts for half of the
+    // result (below), so it takes all its rays.
+    bool settled = kRayHistory && h.a >= frame.history.w - 1.0
+                   && ao_rays > kSettledOcclusionRays && !g_hit_moving;
+    if (settled) {
+      vis.y = SettledOcclusionVisibility(origin, n);
+    }
+    if (!settled || g_hit_moving) {
+      vis.y = OcclusionVisibility(origin, n, ao_rays);
+    }
   }
   if (kRayHistory) {
     float frames = h.a + 1.0;
