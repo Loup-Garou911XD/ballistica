@@ -381,11 +381,16 @@ class RendererVK::RenderTargetVK : public RenderTarget {
 
   // Offscreen target.
   RenderTargetVK(RendererVK* renderer, int width, int height,
-                 bool linear_interp, bool depth, bool depth_texture, bool alpha)
+                 bool linear_interp, bool depth, bool depth_texture, bool alpha,
+                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
       : RenderTarget(Type::kFramebuffer), renderer_(renderer) {
     physical_width_ = static_cast<float>(width);
     physical_height_ = static_cast<float>(height);
     depth_ = depth;
+    if (samples != VK_SAMPLE_COUNT_1_BIT) {
+      InitMultisampled_(width, height, samples);
+      return;
+    }
     color_ = renderer->CreateImage(
         static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1,
         VK_FORMAT_R8G8B8A8_UNORM,
@@ -441,7 +446,9 @@ class RendererVK::RenderTargetVK : public RenderTarget {
     if (type_ == Type::kFramebuffer) {
       renderer_->stats_counts()->target_pixels -=
           static_cast<int64_t>(physical_width_) * physical_height_;
-      renderer_->FreeTextureSetDeferred(set_);
+      if (set_ != VK_NULL_HANDLE) {
+        renderer_->FreeTextureSetDeferred(set_);
+      }
       if (depth_set_ != VK_NULL_HANDLE) {
         renderer_->FreeTextureSetDeferred(depth_set_);
       }
@@ -489,7 +496,11 @@ class RendererVK::RenderTargetVK : public RenderTarget {
     return &depth_image_;
   }
 
+  /// For sampling color; null for multisampled targets.
   auto set() const -> VkDescriptorSet { return set_; }
+  auto samples() const -> VkSampleCountFlagBits {
+    return is_screen() ? VK_SAMPLE_COUNT_1_BIT : color_.samples;
+  }
   /// For sampling depth; null unless asked for.
   auto depth_set() const -> VkDescriptorSet { return depth_set_; }
   /// Whether the last pass on this target dropped its depth instead of
@@ -497,6 +508,30 @@ class RendererVK::RenderTargetVK : public RenderTarget {
   bool depth_discarded{};
 
  private:
+  /// Multisampled color (and depth): drawn into, then resolved into a
+  /// single-sample target (see RendererVK::ResolveMultisampled_), so
+  /// attachment use only, staying in attachment layouts.
+  void InitMultisampled_(int width, int height, VkSampleCountFlagBits samples) {
+    auto w = static_cast<uint32_t>(width);
+    auto h = static_cast<uint32_t>(height);
+    color_ = renderer_->CreateImage(w, h, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                    VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+    VkCommandBuffer cmd = renderer_->UploadCommands();
+    renderer_->Transition(cmd, &color_,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (depth_) {
+      depth_image_ =
+          renderer_->CreateImage(w, h, 1, renderer_->depth_format_,
+                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_DEPTH_BIT, 1, samples);
+      renderer_->Transition(cmd, &depth_image_,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
+    renderer_->stats_counts()->target_pixels +=
+        static_cast<int64_t>(width) * height;
+  }
+
   RendererVK* renderer_{};
   ImageVK color_;
   ImageVK depth_image_;
@@ -1371,6 +1406,35 @@ void RendererVK::CreateDevice_() {
   if (depth_format_ == VK_FORMAT_UNDEFINED) {
     FatalError("No usable Vulkan depth format.");
   }
+  FindMSAASampleCounts_();
+}
+
+void RendererVK::FindMSAASampleCounts_() {
+  // Counts the device allows for both of the camera MSAA target's
+  // attachments, in our formats.
+  VkSampleCountFlags counts =
+      device_props_.limits.framebufferColorSampleCounts
+      & device_props_.limits.framebufferDepthSampleCounts;
+  auto format_counts = [this](VkFormat format, VkImageUsageFlags usage) {
+    VkImageFormatProperties props{};
+    if (vkGetPhysicalDeviceImageFormatProperties(
+            physical_device_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            usage, 0, &props)
+        != VK_SUCCESS) {
+      return VkSampleCountFlags{VK_SAMPLE_COUNT_1_BIT};
+    }
+    return props.sampleCounts;
+  };
+  counts &= format_counts(VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+  counts &=
+      format_counts(depth_format_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+  msaa_sample_counts_.clear();
+  for (int s = 2; s <= 64; s *= 2) {
+    if (counts & static_cast<VkSampleCountFlags>(s)) {
+      msaa_sample_counts_.push_back(s);
+    }
+  }
 }
 
 void RendererVK::LoadEntryPoints_() {
@@ -1809,9 +1873,10 @@ void RendererVK::DestroyBufferNow(BufferVK* buffer) {
 
 auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
                              VkFormat format, VkImageUsageFlags usage,
-                             VkImageAspectFlags aspect, uint32_t layers)
-    -> ImageVK {
+                             VkImageAspectFlags aspect, uint32_t layers,
+                             VkSampleCountFlagBits samples) -> ImageVK {
   ImageVK out;
+  out.samples = samples;
   out.width = width;
   out.height = height;
   out.mip_levels = mips;
@@ -1827,7 +1892,7 @@ auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
   if (layers == 6) {
     info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
   }
-  info.samples = VK_SAMPLE_COUNT_1_BIT;
+  info.samples = samples;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
   info.usage = usage;
   info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2476,6 +2541,14 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   ImageVK* depth = target->depth_image();
   stats()->target_begins++;
 
+  if (target->samples() != VK_SAMPLE_COUNT_1_BIT) {
+    // These stay in attachment layouts, so nothing else orders this
+    // pass after the last one on them.
+    AttachmentBarrier_(color);
+    if (depth != nullptr) {
+      AttachmentBarrier_(depth);
+    }
+  }
   Transition(cmd_, color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   VkRenderingAttachmentInfo color_att{
       VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2508,7 +2581,9 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
     bool reload_depth = !clear_depth && !target->depth_discarded;
     depth_att.loadOp =
         reload_depth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-    bool keep_depth = target->depth_set() != VK_NULL_HANDLE;
+    // Multisampled depth gets resolved later, so it's kept too.
+    bool keep_depth = target->depth_set() != VK_NULL_HANDLE
+                      || target->samples() != VK_SAMPLE_COUNT_1_BIT;
     depth_att.storeOp = keep_depth ? VK_ATTACHMENT_STORE_OP_STORE
                                    : VK_ATTACHMENT_STORE_OP_DONT_CARE;
     target->depth_discarded = !keep_depth;
@@ -2540,7 +2615,8 @@ void RendererVK::EndRendering_() {
   }
   g_vk.cmd_end_rendering(cmd_);
   rendering_active_ = false;
-  if (current_target_ != nullptr && !current_target_->is_screen()) {
+  if (current_target_ != nullptr && !current_target_->is_screen()
+      && current_target_->samples() == VK_SAMPLE_COUNT_1_BIT) {
     MakeReadable_(current_target_);
   }
 }
@@ -2643,12 +2719,17 @@ void RendererVK::ScissorPop_() {
 // ---------------------------------------------------------------------------
 // Pipelines and drawing.
 
-// Pipeline cache key: layout, blend, lines, program (3 bits) and the
-// color and depth formats (24 bits each, plenty for core formats) and
-// the feature bits (5 left).
+// Pipeline cache key: layout (4 bits), blend (2), lines (1), program
+// (4), the color and depth formats (16 each), the feature bits (6) and
+// the sample count's log2 (3).
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
-                        VkFormat depth_format, uint32_t features) -> uint64_t {
+                        VkFormat depth_format, VkSampleCountFlagBits samples,
+                        uint32_t features) -> uint64_t {
+  uint64_t samples_log2 = 0;
+  while ((1u << samples_log2) < static_cast<uint32_t>(samples)) {
+    samples_log2++;
+  }
   // Core format values; ours are all far below 2^16.
   assert(color_format < 0x10000 && depth_format < 0x10000);
   return static_cast<uint64_t>(layout) | (static_cast<uint64_t>(blend) << 4)
@@ -2656,7 +2737,7 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          | (static_cast<uint64_t>(program) << 7)
          | (static_cast<uint64_t>(color_format) << 11)
          | (static_cast<uint64_t>(depth_format) << 27)
-         | (static_cast<uint64_t>(features) << 43);
+         | (static_cast<uint64_t>(features) << 43) | (samples_log2 << 49);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -2674,7 +2755,8 @@ static void SingleBinding(
 auto RendererVK::GetPipeline_(uint64_t key, Program program,
                               VertexLayout layout, BlendMode blend, bool lines,
                               VkFormat color_format, VkFormat depth_format,
-                              uint32_t features) -> VkPipeline {
+                              VkSampleCountFlagBits samples, uint32_t features)
+    -> VkPipeline {
   auto i = pipelines_.find(key);
   if (i != pipelines_.end()) {
     return i->second;
@@ -2787,7 +2869,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
 
   VkPipelineMultisampleStateCreateInfo ms{
       VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  ms.rasterizationSamples = samples;
 
   VkPipelineDepthStencilStateCreateInfo ds{
       VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -2929,6 +3011,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   VkFormat color_format = current_target_->color_image()->format;
   ImageVK* depth = current_target_->depth_image();
   VkFormat depth_format = depth ? depth->format : VK_FORMAT_UNDEFINED;
+  VkSampleCountFlagBits samples = current_target_->samples();
   Program program = material_.program;
   uint32_t features = material_.features;
   // Only the main view's world goes into the scene (texture views have
@@ -2949,11 +3032,12 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   }
   uint64_t key = PipelineKey(static_cast<int>(program), layout,
                              static_cast<int>(material_.blend), lines,
-                             color_format, depth_format, features);
+                             color_format, depth_format, samples, features);
   if (key != bound_pipeline_key_) {
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      GetPipeline_(key, program, layout, material_.blend, lines,
-                                   color_format, depth_format, features));
+    vkCmdBindPipeline(
+        cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        GetPipeline_(key, program, layout, material_.blend, lines, color_format,
+                     depth_format, samples, features));
     bound_pipeline_key_ = key;
   }
   if (dynamic_state_dirty_) {
@@ -3842,6 +3926,10 @@ void RendererVK::BlitBuffer(RenderTarget* src_in, RenderTarget* dst_in,
     return;
   }
   stats()->blits++;
+  if (src->samples() != VK_SAMPLE_COUNT_1_BIT) {
+    ResolveMultisampled_(src, dst, depth, invalidate_source);
+    return;
+  }
   if (dst->is_screen() && !src->is_screen() && !swapchain_transfer_dst_) {
     BlitByDrawing_(src, dst);
     return;
@@ -4072,6 +4160,123 @@ void RendererVK::GenerateCameraBufferBlurPasses() {
     src = dst;
   }
 }
+void RendererVK::AttachmentBarrier_(ImageVK* image) {
+  VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+  LayoutUse(image->layout, &b.srcStageMask, &b.srcAccessMask);
+  // Resolves read and write in the color output stage, even for depth.
+  b.srcStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  b.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                     | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+  b.dstStageMask = b.srcStageMask;
+  b.dstAccessMask = b.srcAccessMask;
+  b.oldLayout = b.newLayout = image->layout;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.image = image->image;
+  b.subresourceRange = {image->aspect, 0, 1, 0, 1};
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.imageMemoryBarrierCount = 1;
+  dep.pImageMemoryBarriers = &b;
+  g_vk.cmd_pipeline_barrier2(cmd_, &dep);
+}
+
+void RendererVK::ResolveMultisampled_(RenderTargetVK* src, RenderTargetVK* dst,
+                                      bool depth, bool invalidate_source) {
+  ImageVK* src_color = src->color_image();
+  ImageVK* dst_color = dst->color_image();
+  // Only the camera's MSAA target gets here, into its same-size twin.
+  BA_PRECONDITION(!dst->is_screen() && dst->samples() == VK_SAMPLE_COUNT_1_BIT
+                  && src_color->width == dst_color->width
+                  && src_color->height == dst_color->height);
+  ImageVK* src_depth = depth ? src->depth_image() : nullptr;
+  ImageVK* dst_depth = depth ? dst->depth_image() : nullptr;
+  if (src_depth == nullptr || dst_depth == nullptr) {
+    src_depth = dst_depth = nullptr;
+  }
+
+  AttachmentBarrier_(src_color);
+  Transition(cmd_, dst_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  VkRenderingAttachmentInfo color_att{
+      VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  color_att.imageView = src_color->view;
+  color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  color_att.storeOp = invalidate_source ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+                                        : VK_ATTACHMENT_STORE_OP_STORE;
+  color_att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+  color_att.resolveImageView = dst_color->view;
+  color_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+  VkRenderingAttachmentInfo depth_att{
+      VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  if (src_depth != nullptr) {
+    AttachmentBarrier_(src_depth);
+    // The resolve writes depth in the color output stage, so the usual
+    // depth-layout barrier doesn't cover it.
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    LayoutUse(dst_depth->layout, &b.srcStageMask, &b.srcAccessMask);
+    b.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    b.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    b.oldLayout = dst_depth->layout;
+    b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = dst_depth->image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &b;
+    g_vk.cmd_pipeline_barrier2(cmd_, &dep);
+    dst_depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    depth_att.imageView = src_depth->view;
+    depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth_att.storeOp = color_att.storeOp;
+    // Every device can resolve depth from sample 0.
+    depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    depth_att.resolveImageView = dst_depth->view;
+    depth_att.resolveImageLayout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  }
+
+  VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+  info.renderArea = {{0, 0}, {src_color->width, src_color->height}};
+  info.layerCount = 1;
+  info.colorAttachmentCount = 1;
+  info.pColorAttachments = &color_att;
+  if (src_depth != nullptr) {
+    info.pDepthAttachment = &depth_att;
+  }
+  g_vk.cmd_begin_rendering(cmd_, &info);
+  g_vk.cmd_end_rendering(cmd_);
+  if (invalidate_source) {
+    src->depth_discarded = true;
+  }
+
+  if (dst_depth != nullptr) {
+    // Back to readable, waiting on the resolve's writes.
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    b.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    VkImageLayout to = dst->depth_set() != VK_NULL_HANDLE
+                           ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                           : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    LayoutUse(to, &b.dstStageMask, &b.dstAccessMask);
+    b.oldLayout = dst_depth->layout;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = dst_depth->image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &b;
+    g_vk.cmd_pipeline_barrier2(cmd_, &dep);
+    dst_depth->layout = to;
+    // It now holds depth worth keeping.
+    dst->depth_discarded = false;
+  }
+  Transition(cmd_, dst_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
 void RendererVK::BlitByDrawing_(RenderTargetVK* src, RenderTargetVK* dst) {
   Material saved_material = material_;
   bool saved_depth_testing = depth_testing_;
@@ -4106,9 +4311,32 @@ void RendererVK::BlitByDrawing_(RenderTargetVK* src, RenderTargetVK* dst) {
   gs->SetProjectionMatrix(saved_proj);
 }
 
-auto RendererVK::IsMSAAEnabled() const -> bool { return false; }
-void RendererVK::UpdateMSAAEnabled_() {}
-auto RendererVK::GetMSAASampleCounts() -> std::vector<int> { return {}; }
+auto RendererVK::IsMSAAEnabled() const -> bool {
+  return msaa_samples_ != VK_SAMPLE_COUNT_1_BIT;
+}
+
+void RendererVK::UpdateMSAAEnabled_() {
+  // As RendererGL: an explicit request gets the most samples we can do
+  // without exceeding it; auto means off on desktop.
+  int requested = msaa_samples_requested();
+  int samples = 1;
+  if (requested != Graphics::kMSAASamplesAuto) {
+    for (int s : msaa_sample_counts_) {
+      if (s <= requested) {
+        samples = s;
+      }
+    }
+  }
+  msaa_samples_ = static_cast<VkSampleCountFlagBits>(samples);
+  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
+                       "MSAA: " + std::to_string(requested)
+                           + " sample(s) requested; using "
+                           + std::to_string(samples) + ".");
+}
+
+auto RendererVK::GetMSAASampleCounts() -> std::vector<int> {
+  return msaa_sample_counts_;
+}
 void RendererVK::VREyeRenderBegin() {}
 void RendererVK::CardboardDisableScissor() {}
 void RendererVK::CardboardEnableScissor() {}
@@ -4145,7 +4373,8 @@ auto RendererVK::NewFramebufferRenderTarget(int width, int height,
                                             bool alpha)
     -> Object::Ref<RenderTarget> {
   return Object::New<RenderTarget, RenderTargetVK>(
-      this, width, height, linear_interp, depth, depth_texture, alpha);
+      this, width, height, linear_interp, depth, depth_texture, alpha,
+      msaa ? msaa_samples_ : VK_SAMPLE_COUNT_1_BIT);
 }
 
 auto RendererVK::NewMeshAssetData(const MeshAsset& mesh)

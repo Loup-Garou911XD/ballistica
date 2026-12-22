@@ -173,6 +173,9 @@ class RendererVK : public Renderer {
     uint32_t mip_levels{1};
     /// 6 for cube maps.
     uint32_t layers{1};
+    /// Above 1 for multisampled (MSAA) attachments, which only get
+    /// drawn into and resolved, never sampled.
+    VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
   };
 
  protected:
@@ -519,7 +522,18 @@ class RendererVK : public Renderer {
   void DestroyAccelerationStructure_(VkAccelerationStructureKHR handle);
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
-                    VkFormat depth_format, uint32_t features) -> VkPipeline;
+                    VkFormat depth_format, VkSampleCountFlagBits samples,
+                    uint32_t features) -> VkPipeline;
+  /// Resolve a multisampled target into a same-size single-sample one,
+  /// color averaged and (optionally) depth from sample 0, in an empty
+  /// rendering scope (a transfer can't resolve depth).
+  void ResolveMultisampled_(RenderTargetVK* src, RenderTargetVK* dst,
+                            bool depth, bool invalidate_source);
+  /// Order a new rendering scope's use of an attachment that stays in
+  /// its layout (multisampled ones) after the previous scope's.
+  void AttachmentBarrier_(ImageVK* image);
+  /// Fill in msaa_sample_counts_.
+  void FindMSAASampleCounts_();
   auto TextureSet_(const TextureAsset* t) -> VkDescriptorSet;
   /// The light/shadow buffer objects sample; null for none.
   auto LightShadowSet_(LightShadowType type) -> VkDescriptorSet;
@@ -557,7 +571,9 @@ class RendererVK : public Renderer {
   /// Six layers make a cube map.
   auto CreateImage(uint32_t width, uint32_t height, uint32_t mips,
                    VkFormat format, VkImageUsageFlags usage,
-                   VkImageAspectFlags aspect, uint32_t layers = 1) -> ImageVK;
+                   VkImageAspectFlags aspect, uint32_t layers = 1,
+                   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
+      -> ImageVK;
   auto CreateView(VkImage image, VkFormat format, VkImageAspectFlags aspect,
                   uint32_t mips, uint32_t layers = 1, bool opaque_alpha = false)
       -> VkImageView;
@@ -627,6 +643,12 @@ class RendererVK : public Renderer {
   bool swapchain_dirty_{true};
   /// Whether swapchain images can be blitted and cleared into.
   bool swapchain_transfer_dst_{true};
+  /// Sample counts our color and depth formats both support (above 1),
+  /// ascending; filled in by CreateDevice_.
+  std::vector<int> msaa_sample_counts_;
+  /// What the camera's MSAA target uses; 1 for none (see
+  /// UpdateMSAAEnabled_).
+  VkSampleCountFlagBits msaa_samples_{VK_SAMPLE_COUNT_1_BIT};
 
   // Frames. Three in flight lets the CPU record a frame while the GPU
   // works through the two before it. With two, the CPU often sat waiting

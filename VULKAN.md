@@ -564,6 +564,55 @@ suboptimal recreates the swapchain, which would then happen every
 frame. Which extent to use depends on how the device reports it, so
 this wants a device to test on.
 
+## MSAA
+
+The existing MSAA setting works on Vulkan as on GL: the shared
+`Renderer` draws the world into a multisampled camera target and
+copies it into the normal camera target with `BlitBuffer`, so it
+applies in High and Higher graphics quality (the ones with a camera
+target), and Auto means off on desktop, as with GL.
+
+- `GetMSAASampleCounts` offers the counts the device allows for both
+  our color format (RGBA8) and depth format, from the framebuffer
+  limits and each format's own sample counts (2, 4 and 8 on both GPUs
+  here).
+- Multisampled targets are attachment-only images (never sampled), so
+  they stay in attachment layouts; resuming one gets an explicit
+  barrier, since there's no layout change to carry one. They keep
+  their depth between rendering scopes, since it gets resolved.
+- Pipelines carry the target's sample count (3 bits of the key, as a
+  power of two).
+- `BlitBuffer` from a multisampled source resolves inside an empty
+  rendering scope: load the MSAA attachments, draw nothing, resolve
+  color by averaging and depth from sample 0 (which every device
+  supports) into the camera target. A transfer can't resolve depth,
+  and depth of field and blur sample the camera target's depth.
+  Depth resolves count as color-output writes, so the destination
+  depth's barriers say so. `invalidate_source` drops the MSAA contents
+  instead of storing them.
+
+GPU time per frame (timestamp queries, release, the replay in a
+1024x576 window; whole-run fps was too noisy to use while the machine
+was busy):
+
+| MSAA | RTX 3050 Laptop | Iris Xe |
+| --- | --- | --- |
+| Off | 331us | 284us |
+| 2x | 408us | 534us |
+| 4x | 456us | 685us |
+| 8x | 545us | 1257us |
+
+The resolve reloads the whole MSAA target once more after the world
+is drawn. Resolving at the end of the world's last rendering scope
+instead (and not storing the samples) would save that, worth trying
+if Intel's cost matters.
+
+Verified: validation and synchronization validation clean at 4x and
+8x and switching between 4x, 8x and off while running, on both GPUs,
+with ray tracing on (NVIDIA) and with 3D viewers (texture views) on
+screen; with depth of field off, edges that step at 1x come out
+blended at 4x.
+
 ## Graphics settings
 
 Settings > Graphics has rows for the renderer and its features, stored
@@ -583,8 +632,8 @@ in the app config like the other graphics settings:
 - The Renderer row shows in builds with Vulkan support; the rest only
   while running on Vulkan, the GPU row only with more than one usable
   device, and the ray tracing rows greyed out (with a note) on devices
-  without ray queries. MSAA, vsync and max fps were already shared
-  with GL.
+  without ray queries. MSAA, vsync and max fps are the existing rows,
+  shared with GL (see "MSAA" for Vulkan's).
 - The page learns what to show from `get_renderer_info()` (backend,
   usable device names, the device in use, ray tracing support), which
   reads the `GraphicsClientContext` the renderer fills in through new

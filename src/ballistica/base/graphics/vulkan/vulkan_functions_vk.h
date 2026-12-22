@@ -36,6 +36,7 @@ namespace ballistica::base {
   X(vkGetPhysicalDeviceFeatures)               \
   X(vkGetPhysicalDeviceFeatures2)              \
   X(vkGetPhysicalDeviceFormatProperties)       \
+  X(vkGetPhysicalDeviceImageFormatProperties)  \
   X(vkGetPhysicalDeviceMemoryProperties)       \
   X(vkGetPhysicalDeviceProperties)             \
   X(vkGetPhysicalDeviceProperties2)            \
