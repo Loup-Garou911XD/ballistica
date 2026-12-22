@@ -1624,6 +1624,71 @@ void Graphics::set_debug_draw(bool val) {
   }
 }
 
+auto Graphics::render_profile() -> bool {
+  assert(g_base->InLogicThread());
+  if (!render_profile_checked_) {
+    render_profile_checked_ = true;
+    render_profile_ = (getenv("BA_RENDER_PROFILE") != nullptr);
+  }
+  return render_profile_;
+}
+
+void Graphics::set_render_profile(bool val) {
+  assert(g_base->InLogicThread());
+  render_profile();
+  render_profile_ = val;
+  render_profile_frames_ = 0;
+  render_profile_build_ms_ = 0.0;
+  render_profile_world_ms_ = 0.0;
+  render_profile_ui_ms_ = 0.0;
+  render_profile_window_start_ = 0.0;
+  g_base->app_adapter->PushGraphicsContextCall([val] {
+    assert(g_base->app_adapter->InGraphicsContext());
+    g_base->graphics_server->SetRenderProfile(val);
+  });
+}
+
+namespace {
+// Internal views by name; the index is what renderers get.
+const char* const kRenderDebugViews[] = {"off", "history", "light", "lights"};
+}  // namespace
+
+auto Graphics::render_debug_view() -> const std::string& {
+  assert(g_base->InLogicThread());
+  if (render_debug_view_.empty()) {
+    render_debug_view_ = "off";
+    if (const char* env = getenv("BA_VULKAN_RT_DEBUG")) {
+      for (const char* name : kRenderDebugViews) {
+        if (std::string(env) == name) {
+          render_debug_view_ = name;
+        }
+      }
+    }
+  }
+  return render_debug_view_;
+}
+
+auto Graphics::set_render_debug_view(const std::string& name) -> bool {
+  assert(g_base->InLogicThread());
+  int index{-1};
+  for (int i = 0; i < 4; ++i) {
+    if (name == kRenderDebugViews[i]) {
+      index = i;
+    }
+  }
+  if (index < 0) {
+    return false;
+  }
+  render_debug_view_ = name;
+  g_base->app_adapter->PushGraphicsContextCall([index] {
+    assert(g_base->app_adapter->InGraphicsContext());
+    if (auto* renderer = g_base->graphics_server->renderer()) {
+      renderer->SetDebugView(index);
+    }
+  });
+  return true;
+}
+
 namespace {
 
 /// Append one flat triangle (3 unshared verts sharing the face normal)

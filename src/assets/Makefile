@@ -214,6 +214,7 @@ SCRIPT_TARGETS_PY_PUBLIC = \
   $(BUILD_DIR)/ba_data/python/babase/_devconsole.py \
   $(BUILD_DIR)/ba_data/python/babase/_devconsoletabs.py \
   $(BUILD_DIR)/ba_data/python/babase/_devconsoletabui.py \
+  $(BUILD_DIR)/ba_data/python/babase/_devconsolevulkan.py \
   $(BUILD_DIR)/ba_data/python/babase/_dualstack.py \
   $(BUILD_DIR)/ba_data/python/babase/_emptyappmode.py \
   $(BUILD_DIR)/ba_data/python/babase/_env.py \

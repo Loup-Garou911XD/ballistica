@@ -119,6 +119,9 @@ class RendererVK : public Renderer {
   /// toggles.
   void SetRayTracingSettings(const RayTracingSettings& settings);
 
+  void SetDebugView(int view) override;
+  void SetGPUProfile(bool on) override;
+
   void Load() override;
   void Unload() override;
   auto ReadBackFrame(std::vector<uint8_t>* rgba, int* width, int* height,
@@ -911,6 +914,12 @@ class RendererVK : public Renderer {
   void ReadGPUTimestamps_(FrameResources* frame);
   VkQueryPool timestamp_pool_{};
   uint64_t timestamp_mask_{};
+  uint32_t timestamp_valid_bits_{};
+  bool gpu_profile_{};
+  /// What the shaders show (see Renderer::SetDebugView). Starts from the
+  /// BA_VULKAN_RT_DEBUG env var.
+  int debug_view_{DebugViewFromEnv_()};
+  static auto DebugViewFromEnv_() -> int;
   bool have_swapchain_image_{};
   uint32_t swapchain_image_index_{};
   /// For one-off commands; frames use their own pools.
