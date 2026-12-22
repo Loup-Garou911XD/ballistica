@@ -701,6 +701,7 @@ void Renderer::DrawWorldToTextureThroughCamera_(FrameDef* frame_def) {
   // Draw opaque stuff front-to-back.
   frame_def->beauty_pass()->Render(cam_target, false);
   frame_def->beauty_pass_bg()->Render(cam_target, false);
+  CameraOpaqueDone(frame_def);
   PopGroupMarker();
 
   // Draw transparent stuff back-to-front.

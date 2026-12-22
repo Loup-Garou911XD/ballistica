@@ -37,6 +37,7 @@ struct GraphicsClientContext {
   std::vector<std::string> device_names;
   std::string device_name;
   bool ray_tracing_supported{};
+  bool ray_reflections_supported{};
 };
 
 }  // namespace ballistica::base

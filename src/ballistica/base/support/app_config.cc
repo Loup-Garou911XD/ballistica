@@ -343,6 +343,8 @@ void AppConfig::SetupEntries_() {
       BoolEntry("Ray Traced Smoothing", true);
   bool_entries_[BoolID::kRayTracedLights] =
       BoolEntry("Ray Traced Lights", false);
+  bool_entries_[BoolID::kRayTracedReflections] =
+      BoolEntry("Ray Traced Reflections", false);
 
   // Now add everything to our name map and make sure all is kosher.
   CompleteMap_(float_entries_);

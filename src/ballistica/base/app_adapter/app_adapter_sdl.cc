@@ -332,6 +332,7 @@ auto RayTracingFromAppConfig() -> RendererVK::RayTracingSettings {
       config->Resolve(AppConfig::FloatID::kRayTracedShadowSoftness);
   out.smoothing = config->Resolve(AppConfig::BoolID::kRayTracedSmoothing);
   out.lights = config->Resolve(AppConfig::BoolID::kRayTracedLights);
+  out.reflections = config->Resolve(AppConfig::BoolID::kRayTracedReflections);
   return out;
 }
 

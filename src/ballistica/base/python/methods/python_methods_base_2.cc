@@ -1263,12 +1263,14 @@ static auto PyGetRendererInfo(PyObject* self) -> PyObject* {
   std::vector<std::string> devices;
   std::string device;
   bool ray_tracing{};
+  bool ray_reflections{};
   if (g_base->graphics->has_client_context()) {
     auto* context = g_base->graphics->client_context();
     backend = context->backend_name;
     devices = context->device_names;
     device = context->device_name;
     ray_tracing = context->ray_tracing_supported;
+    ray_reflections = context->ray_reflections_supported;
   }
   PythonRef device_list(PyList_New(0), PythonRef::kSteal);
   for (auto& name : devices) {
@@ -1280,9 +1282,10 @@ static auto PyGetRendererInfo(PyObject* self) -> PyObject* {
 #if BA_ENABLE_VULKAN
   choice = !backend.empty();
 #endif
-  return Py_BuildValue("{sssOsssOsO}", "backend", backend.c_str(), "devices",
+  return Py_BuildValue("{sssOsssOsOsO}", "backend", backend.c_str(), "devices",
                        device_list.get(), "device", device.c_str(),
                        "ray_tracing", ray_tracing ? Py_True : Py_False,
+                       "ray_reflections", ray_reflections ? Py_True : Py_False,
                        "renderer_choice", choice ? Py_True : Py_False);
   BA_PYTHON_CATCH;
 }
@@ -1299,7 +1302,8 @@ static PyMethodDef PyGetRendererInfoDef = {
     "Keys: 'backend' ('OpenGL' or 'Vulkan'; empty before graphics are\n"
     "up), 'devices' (GPU names to choose between at next launch),\n"
     "'device' (the one in use), 'ray_tracing' (whether ray-traced\n"
-    "effects can be turned on) and 'renderer_choice' (whether the\n"
+    "effects can be turned on), 'ray_reflections' (whether ray-traced\n"
+    "reflections can be) and 'renderer_choice' (whether the\n"
     "'Renderer' setting does anything in this build). Must be called\n"
     "from the logic thread.\n"
     "\n"

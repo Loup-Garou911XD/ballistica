@@ -93,6 +93,9 @@ class RendererVK : public Renderer {
     /// Light nodes, shields and fuses as point lights with shadows (see
     /// ray_lights_vk.cc).
     bool lights{};
+    /// Shiny surfaces reflect the actual scene (needs the device to
+    /// support it, see reflections_supported_).
+    bool reflections{};
   };
 
   explicit RendererVK(SurfaceProvider surface_provider);
@@ -131,6 +134,10 @@ class RendererVK : public Renderer {
     return device_props_.deviceName;
   }
   auto SupportsRayTracing() -> bool override { return ray_tracing_; }
+  auto SupportsRayTracedReflections() -> bool override {
+    return reflections_supported_;
+  }
+  void CameraOpaqueDone(FrameDef* frame_def) override {}
 
   /// Where vertex data for a draw comes from. Each of our mesh types
   /// stores its vertices in one of these arrangements.
@@ -813,6 +820,14 @@ class RendererVK : public Renderer {
   /// Whether the device does ray queries (and we set them up); the
   /// effects in use are ray_features_.
   bool ray_tracing_{};
+  /// Whether the device also does ray tracing pipelines and descriptor
+  /// indexing (and we enabled them), as reflections need.
+  bool reflections_supported_{};
+  /// Reflections supported, asked for and ray tracing on.
+  auto ReflectionsWanted_() const -> bool {
+    return reflections_supported_ && ray_settings_.reflections && ray_tracing_;
+  }
+  bool reflections_on_{};
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
   RayTracingSettings ray_settings_;

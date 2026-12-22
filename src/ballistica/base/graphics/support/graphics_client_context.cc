@@ -23,6 +23,7 @@ GraphicsClientContext::GraphicsClientContext()
   device_names = renderer->GetDeviceNames();
   device_name = renderer->GetDeviceName();
   ray_tracing_supported = renderer->SupportsRayTracing();
+  ray_reflections_supported = renderer->SupportsRayTracedReflections();
 }
 
 GraphicsClientContext::GraphicsClientContext(int dummy)

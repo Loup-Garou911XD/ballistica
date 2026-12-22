@@ -124,6 +124,13 @@ class Renderer {
   /// Whether ray-traced effects can be turned on.
   virtual auto SupportsRayTracing() -> bool { return false; }
 
+  /// Whether ray-traced reflections can be turned on.
+  virtual auto SupportsRayTracedReflections() -> bool { return false; }
+
+  /// Called once the camera buffer's opaque pass is drawn, before the
+  /// transparent pass.
+  virtual void CameraOpaqueDone(FrameDef* frame_def) {}
+
   /// Read back the frame just drawn for a screenshot: RGBA, top row
   /// first, with `content_only` set if the image holds just the content
   /// region. Called after the frame is submitted. Returns false to leave

@@ -34,6 +34,10 @@ struct RayEntryPoints {
   PFN_vkGetAccelerationStructureBuildSizesKHR build_sizes{};
   PFN_vkCmdBuildAccelerationStructuresKHR cmd_build{};
   PFN_vkGetAccelerationStructureDeviceAddressKHR address{};
+  // Only with reflections_supported_.
+  PFN_vkCreateRayTracingPipelinesKHR create_pipelines{};
+  PFN_vkGetRayTracingShaderGroupHandlesKHR group_handles{};
+  PFN_vkCmdTraceRaysKHR cmd_trace_rays{};
 };
 RayEntryPoints g_rt;
 
@@ -41,6 +45,11 @@ const char* const kRayExtensions[] = {
     VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
     VK_KHR_RAY_QUERY_EXTENSION_NAME,
     VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+
+/// What reflections add: ray tracing pipelines (with descriptor
+/// indexing, which is core in 1.2).
+const char* const kReflectionExtension =
+    VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
 
 /// Meshes whose data changes more often than this get left out of the
 /// scene rather than rebuilt every frame.
@@ -111,7 +120,10 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceVulkan12Features f12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  as.pNext = &rq;
+  VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+  rtp.pNext = &rq;
+  as.pNext = &rtp;
   f12.pNext = &as;
   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   f2.pNext = &f12;
@@ -122,6 +134,9 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
 
   VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp_props{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+  as_props.pNext = &rtp_props;
   VkPhysicalDeviceProperties2 p2{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   p2.pNext = &as_props;
@@ -131,8 +146,24 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
 
   extensions->insert(extensions->end(), std::begin(kRayExtensions),
                      std::end(kRayExtensions));
+  // Reflections need more: pipelines and unbounded sampled image
+  // arrays, in whatever the device offers.
+  bool has_pipeline_ext = std::any_of(exts.begin(), exts.end(), [](auto& e) {
+    return strcmp(e.extensionName, kReflectionExtension) == 0;
+  });
+  reflections_supported_ = has_pipeline_ext && rtp.rayTracingPipeline
+                           && f12.runtimeDescriptorArray
+                           && f12.shaderSampledImageArrayNonUniformIndexing
+                           && f12.descriptorBindingPartiallyBound
+                           && f12.descriptorBindingSampledImageUpdateAfterBind
+                           && rtp_props.maxRayRecursionDepth >= 1;
+  if (reflections_supported_) {
+    extensions->push_back(kReflectionExtension);
+  }
   g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
-                       "Vulkan ray tracing available.");
+                       std::string("Vulkan ray tracing available")
+                           + (reflections_supported_ ? " with reflections" : "")
+                           + ".");
   return true;
 }
 
@@ -145,6 +176,8 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   ray_settings_.shadows = shadows_env.value_or(settings.shadows);
   ray_settings_.ao = ao_env.value_or(settings.ao);
   ray_settings_.lights = lights_env.value_or(settings.lights);
+  static const auto reflections_env = EnvToggle("BA_VULKAN_RT_REFLECTIONS");
+  ray_settings_.reflections = reflections_env.value_or(settings.reflections);
   ray_settings_.shadow_strength =
       std::clamp(settings.shadow_strength, 0.0f, 1.0f);
   ray_settings_.ao_strength = std::clamp(settings.ao_strength, 0.0f, 1.0f);
@@ -158,15 +191,18 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
                | (ray_settings_.ao ? kObjectRayAO : 0)
                | (ray_settings_.lights ? kObjectRayLights : 0);
   }
-  if (features != ray_features_) {
+  bool reflections = ReflectionsWanted_();
+  if (features != ray_features_ || reflections != reflections_on_) {
     ray_features_ = features;
+    reflections_on_ = reflections;
     g_core->logging->Log(
         LogName::kBaGraphics, LogLevel::kInfo,
         std::string("Vulkan ray-traced effects:")
             + (features & kObjectRayShadows ? " shadows" : "")
             + (features & kObjectRayAO ? " ambient-occlusion" : "")
             + (features & kObjectRayLights ? " lights" : "")
-            + (features == 0 ? " none" : "") + ".");
+            + (reflections ? " reflections" : "")
+            + (features == 0 && !reflections ? " none" : "") + ".");
   }
 }
 
@@ -222,6 +258,11 @@ void RendererVK::CreateRayResources_() {
   load(&g_rt.build_sizes, "vkGetAccelerationStructureBuildSizesKHR");
   load(&g_rt.cmd_build, "vkCmdBuildAccelerationStructuresKHR");
   load(&g_rt.address, "vkGetAccelerationStructureDeviceAddressKHR");
+  if (reflections_supported_) {
+    load(&g_rt.create_pipelines, "vkCreateRayTracingPipelinesKHR");
+    load(&g_rt.group_handles, "vkGetRayTracingShaderGroupHandlesKHR");
+    load(&g_rt.cmd_trace_rays, "vkCmdTraceRaysKHR");
+  }
 
   VkDescriptorSetLayoutBinding binding{};
   binding.binding = 0;

@@ -1365,6 +1365,8 @@ void RendererVK::CreateDevice_() {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceVulkan12Features f12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
   ray_tracing_ = WantRayTracing_(&extensions);
   if (ray_tracing_) {
     rq.rayQuery = VK_TRUE;
@@ -1373,6 +1375,14 @@ void RendererVK::CreateDevice_() {
     f13.pNext = &f12;
     f12.pNext = &as;
     as.pNext = &rq;
+    if (reflections_supported_) {
+      f12.runtimeDescriptorArray = VK_TRUE;
+      f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+      f12.descriptorBindingPartiallyBound = VK_TRUE;
+      f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+      rtp.rayTracingPipeline = VK_TRUE;
+      rq.pNext = &rtp;
+    }
   }
   device_api_version_ = VK_MAKE_API_VERSION(
       0, 1, std::min(VK_API_VERSION_MINOR(api), core13_ ? 3u : 2u), 0);

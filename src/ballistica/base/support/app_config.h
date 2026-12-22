@@ -99,6 +99,7 @@ class AppConfig {
     kRayTracedAO,
     kRayTracedSmoothing,
     kRayTracedLights,
+    kRayTracedReflections,
     kLast  // Sentinel.
   };
 

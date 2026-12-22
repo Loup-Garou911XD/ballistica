@@ -16,6 +16,8 @@ are logic-thread-only while pages are built in the background, so the
 controller keeps what the page build needs cached.
 """
 
+# pylint: disable=too-many-lines
+
 from enum import Enum
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, override, assert_never
@@ -196,6 +198,7 @@ class GraphicsState(DocUIState, state_id='settings.graphics'):
     ray_ao_quality: Annotated[AOQuality, IOAttrs('rtaq')] = AOQuality.MEDIUM
     ray_smoothing: Annotated[bool, IOAttrs('rtsm')] = True
     ray_lights: Annotated[bool, IOAttrs('rtl')] = False
+    ray_reflections: Annotated[bool, IOAttrs('rtr')] = False
 
 
 #: Config key for each state field that is a plain config mirror (its
@@ -222,6 +225,9 @@ _CONFIG_KEYS: dict[str, str] = {
     GraphicsState.key(lambda s: s.ray_ao_quality): 'Ray Traced AO Quality',
     GraphicsState.key(lambda s: s.ray_smoothing): 'Ray Traced Smoothing',
     GraphicsState.key(lambda s: s.ray_lights): 'Ray Traced Lights',
+    GraphicsState.key(
+        lambda s: s.ray_reflections
+    ): 'Ray Traced Reflections',
 }
 
 
@@ -474,6 +480,7 @@ class GraphicsSettingsController(
             ),
             ray_smoothing=bool(config.resolve('Ray Traced Smoothing')),
             ray_lights=bool(config.resolve('Ray Traced Lights')),
+            ray_reflections=bool(config.resolve('Ray Traced Reflections')),
         )
 
         rows: list[dui2.Row] = []
@@ -745,6 +752,16 @@ class GraphicsSettingsController(
                 ),
                 on_change=apply,
                 disabled=unsupported,
+            ),
+            gstate.checkbox_row(
+                lambda s: s.ray_reflections,
+                label=lit('Ray-Traced Reflections'),
+                footnote=lit(
+                    'Shiny surfaces show the actual scene: characters,'
+                    ' bombs and blasts.'
+                ),
+                on_change=apply,
+                disabled=unsupported or not info['ray_reflections'],
             ),
             gstate.checkbox_row(
                 lambda s: s.ray_smoothing,
