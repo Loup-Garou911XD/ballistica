@@ -1,0 +1,141 @@
+# TEMPORARY: builds and smoke tests the Vulkan renderer on Windows, and
+# uploads a runnable build as a run artifact. Remove before
+# the vulkan-backend branch goes into a PR.
+
+name: Vulkan (temp)
+
+on:
+  push:
+    branches: [vulkan-backend, vulkan-ci-temp]
+  workflow_dispatch:
+
+concurrency:
+  group: vulkan-temp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Our Makefile staging doesn't run on raw Windows, so stage ba_data,
+  # Python and the DLLs on Linux and hand them to the Windows job.
+  stage_windows:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup build env
+        uses: ./.github/actions/bombsquad_build_env
+      - name: Stage Windows debug files
+        run: WINDOWS_CONFIGURATION=Debug WINDOWS_PLATFORM=x64 make windows-staging
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-staging
+          path: build/windows/Debug_x64
+          retention-days: 1
+
+  build_and_test_windows:
+    needs: stage_windows
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+      - name: Create tools/pcommand
+        run: |
+          $env:PYTHONPATH = "tools"
+          python -m efrotools.genwrapper pcommand batools.pcommandmain tools/pcommand
+      - name: Install dependencies
+        run: |
+          uv pip install --system pytest typing_extensions urllib3 websockets
+          python tools/pcommand win_ci_install_prereqs
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          install_runtime: true
+          cache: true
+      - name: Download staged files
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-staging
+          path: build/windows/Debug_x64
+      - name: Build with Vulkan
+        run: |
+          & 'C:\Program Files\Microsoft Visual Studio\18\Enterprise\MSBuild\Current\Bin\MSBuild.exe' `
+            ballisticakit-windows\Generic\BallisticaKitGeneric.vcxproj `
+            -target:Build -property:Configuration=Debug -property:Platform=x64 `
+            -property:VisualStudioVersion=18 -property:BallisticaVulkan=true -m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The debug runtime isn't on players' machines; bundle it so the
+      # artifact runs outside a Visual Studio install.
+      - name: Add debug runtime DLLs
+        run: |
+          $out = 'build\windows\Debug_x64'
+          $crt = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Redist\MSVC' -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Get-ChildItem "$($_.FullName)\debug_nonredist\x64\Microsoft.VC*.DebugCRT" -Directory -ErrorAction SilentlyContinue } |
+            Select-Object -First 1
+          Copy-Item "$($crt.FullName)\*.dll" $out
+          $ucrt = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\ucrt\ucrtbased.dll' |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          Copy-Item $ucrt.FullName $out
+          Get-ChildItem $out -Filter *.dll | Select-Object -ExpandProperty Name
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ballisticakit-vulkan-windows-x64-debug
+          path: |
+            build/windows/Debug_x64
+            !build/windows/Debug_x64/**/*.obj
+            !build/windows/Debug_x64/**/*.ilk
+      # Deselected: talks to a live prod server that closes the socket;
+      # it fails the same way in the main CI's Windows job.
+      - name: Run tests
+        run: >-
+          python tools/pcommand pytest -v tests
+          --deselect tests/test_plus/test_insecure_directive.py::test_ws_insecure_endpoint_accepts_handshake
+      # No GPU on the runner: run on Mesa's lavapipe (software Vulkan).
+      - name: Install lavapipe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\mesa" | Out-Null
+          gh release download --repo pal1000/mesa-dist-win --pattern '*release-msvc.7z' --dir "$env:RUNNER_TEMP\mesa"
+          $archive = Get-ChildItem "$env:RUNNER_TEMP\mesa\*.7z" | Select-Object -First 1
+          7z x $archive.FullName "-o$env:RUNNER_TEMP\mesa\out" | Out-Null
+          $icd = Get-ChildItem "$env:RUNNER_TEMP\mesa\out\x64\lvp_icd*.json" | Select-Object -First 1
+          # The runner is elevated, and the loader ignores VK_DRIVER_FILES
+          # for elevated processes, so register the driver instead.
+          $key = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
+          Get-Content $icd.FullName
+      # Boots with the Vulkan renderer, runs 15 seconds and quits. Fails
+      # if the game exits badly or never picked a Vulkan device.
+      - name: Smoke test (Vulkan on lavapipe)
+        working-directory: build/windows/Debug_x64
+        env:
+          BA_RENDERER: vulkan
+          BA_LOG_LEVELS: ba.gfx=DEBUG
+        run: |
+          $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+          $p = Start-Process -FilePath .\BallisticaKitGeneric.exe `
+            -ArgumentList '-e', '"import babase; babase.apptimer(15.0, babase.quit)"' `
+            -RedirectStandardOutput out.log -RedirectStandardError err.log -PassThru
+          $done = $p.WaitForExit(120000)
+          if (-not $done) { $p.Kill() }
+          Get-Content out.log, err.log -ErrorAction SilentlyContinue
+          if (-not $done) { Write-Error 'Timed out'; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Error "Exit code $($p.ExitCode)"; exit 1 }
+          if (-not (Select-String -Path out.log, err.log -Pattern 'Vulkan renderer using' -Quiet)) {
+            Write-Error 'No Vulkan device was picked'; exit 1
+          }
+      - name: Upload smoke test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-logs
+          path: build/windows/Debug_x64/*.log
+          if-no-files-found: ignore
