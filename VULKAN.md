@@ -703,6 +703,10 @@ How it works:
 - Every such draw adds an instance (the mesh's structure and its
   model-to-world matrix) to the frame's top-level structure, one per
   frame slot, which grows when a frame overflows it.
+- While a slot's instance count stays the same its top-level structure
+  is updated in place rather than built (about 17 against 60us of GPU
+  time in the replay), with a full build after 63 updates. An update may
+  change the instances' transforms and meshes, just not their number.
 - Both builds go into the upload command buffer, which runs ahead of
   the frame's commands in the same submit, so shading sees this
   frame's positions: no frame of lag. A barrier makes the result

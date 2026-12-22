@@ -51,6 +51,15 @@ const char* const kReflectionExtension =
 /// scene rather than rebuilt every frame.
 constexpr int kMaxRayRebuilds = 8;
 
+/// The scene is built to trace fast and gets updated in place while its
+/// instance count stays the same, which is far cheaper than building it.
+/// Its boxes fit worse as things move about, so it's built in full again
+/// after this many updates.
+constexpr VkBuildAccelerationStructureFlagsKHR kSceneBuildFlags =
+    VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+    | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+constexpr int kMaxSceneRefits = 63;
+
 /// An environment variable's on/off override, if it's set.
 auto EnvToggle(const char* name) -> std::optional<bool> {
   auto env = g_core->platform->GetEnv(name);
@@ -353,7 +362,7 @@ void RendererVK::BeginRayFrame_(VkCommandBuffer cmd) {
     VkAccelerationStructureBuildGeometryInfoKHR info{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    info.flags = kSceneBuildFlags;
     info.geometryCount = 1;
     info.pGeometries = &geometry;
     VkAccelerationStructureBuildSizesInfoKHR sizes{
@@ -526,6 +535,11 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
     assert(ray_builds_.empty());
     return;
   }
+  // An update may change everything about the instances (which meshes
+  // they use included) except how many there are.
+  bool refit =
+      count > 0 && rf.built_count == count && rf.refits < kMaxSceneRefits;
+  rf.refits = refit ? rf.refits + 1 : 0;
   rf.built_count = count;
 
   // Each build gets its own scratch region, so they can run together.
@@ -546,9 +560,13 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
   VkAccelerationStructureBuildGeometryInfoKHR tlas_info{
       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
   tlas_info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-  tlas_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+  tlas_info.flags = kSceneBuildFlags;
   tlas_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
   tlas_info.dstAccelerationStructure = rf.tlas;
+  if (refit) {
+    tlas_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+    tlas_info.srcAccelerationStructure = rf.tlas;
+  }
   tlas_info.geometryCount = 1;
   tlas_info.pGeometries = &tlas_geometry;
   VkAccelerationStructureBuildSizesInfoKHR sizes{
@@ -556,7 +574,8 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
   g_rt.build_sizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                    &tlas_info, &count, &sizes);
   VkDeviceSize tlas_offset = total;
-  total += sizes.buildScratchSize + ray_scratch_alignment_;
+  total += (refit ? sizes.updateScratchSize : sizes.buildScratchSize)
+           + ray_scratch_alignment_;
   if (rf.scratch.size < total) {
     DestroyBufferDeferred(&rf.scratch);
     rf.scratch = CreateDeviceBuffer_(
@@ -589,9 +608,13 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
     }
     g_rt.cmd_build(cmd, static_cast<uint32_t>(infos.size()), infos.data(),
                    range_ptrs.data());
-    // The top level reads what the bottom levels wrote.
+  }
+  if (!ray_builds_.empty() || refit) {
+    // The top level reads what the bottom levels wrote, and an update
+    // what this slot's last build did.
     MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                      | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     ray_builds_.clear();
   }
 

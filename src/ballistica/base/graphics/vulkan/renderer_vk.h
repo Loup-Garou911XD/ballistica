@@ -613,6 +613,8 @@ class RendererVK : public Renderer {
     /// How many instances tlas was last built with; none before its first
     /// build.
     std::optional<uint32_t> built_count;
+    /// How often it was updated since its last full build.
+    int refits{};
     BufferVK scratch;
     VkDescriptorSet set{};
   };
