@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -609,6 +610,9 @@ class RendererVK : public Renderer {
     uint32_t count{};
     BufferVK tlas_buffer;
     VkAccelerationStructureKHR tlas{};
+    /// How many instances tlas was last built with; none before its first
+    /// build.
+    std::optional<uint32_t> built_count;
     BufferVK scratch;
     VkDescriptorSet set{};
   };

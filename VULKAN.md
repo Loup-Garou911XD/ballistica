@@ -686,10 +686,9 @@ How it works:
   `VK_KHR_ray_query` and buffer device addresses (Intel Iris Xe here
   has none). On such devices it's always set up, so the effects can be
   switched while playing: the toggles only change which feature bits
-  object pipelines get and whether draws go into the scene. With both
-  off, each frame builds an empty top-level structure; no measurable
-  cost (RTX 3050, release, replay: about 3,480 fps set up against
-  3,220 with `BA_VULKAN_RAY_TRACING=0`, within the noise).
+  object pipelines get and whether draws go into the scene. With all
+  of them off the scene is empty, and an empty top-level structure is
+  built once per frame slot and then left alone.
 - Strengths, radius and ray count go to the shader in the per-pass
   uniform block (`ray_params`), so changing them needs no new
   pipelines either.

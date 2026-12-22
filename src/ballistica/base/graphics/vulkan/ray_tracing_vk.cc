@@ -370,6 +370,7 @@ void RendererVK::BeginRayFrame_(VkCommandBuffer cmd) {
     cinfo.size = sizes.accelerationStructureSize;
     cinfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
     BA_VK_CHECK(g_rt.create(device_, &cinfo, nullptr, &rf.tlas));
+    rf.built_count.reset();
 
     VkWriteDescriptorSetAccelerationStructureKHR as_write{
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
@@ -519,6 +520,13 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
   RayFrameVK& rf = ray_frames_[frame_slot_];
   ray_instances_wanted_ = std::max(ray_instances_wanted_, rf.count);
   uint32_t count = std::min(rf.count, rf.capacity);
+  // With no effects on, scenes stay empty; an empty one needs no
+  // rebuilding.
+  if (count == 0 && rf.built_count == 0u) {
+    assert(ray_builds_.empty());
+    return;
+  }
+  rf.built_count = count;
 
   // Each build gets its own scratch region, so they can run together.
   std::vector<VkDeviceSize> offsets(ray_builds_.size());
