@@ -11,5 +11,17 @@ layout(set = 0, binding = 0) uniform sampler2D color_tex;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
+#ifdef REFLECT_TARGETS
+// Opaque draws that don't reflect clear the reflection targets where
+// they cover something that does (see ray_reflections_vk.cc).
+layout(location = 2) out vec4 out_reflect_weight;
+layout(location = 3) out vec4 out_reflect_surface;
+#endif
 
-void main() { out_color = pc.color * texture(color_tex, v_uv); }
+void main() {
+#ifdef REFLECT_TARGETS
+  out_reflect_weight = vec4(0.0);
+  out_reflect_surface = vec4(0.0);
+#endif
+  out_color = pc.color * texture(color_tex, v_uv);
+}

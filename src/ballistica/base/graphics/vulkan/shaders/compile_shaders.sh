@@ -55,6 +55,11 @@ trap 'rm -rf "$TMP"' EXIT
     -DRAY_QUERY -DRAY_REFLECT
   emit object.frag kVkShaderObjectRtHistoryReflectFrag --target-env=vulkan1.2 \
     -DRAY_QUERY -DRAY_HISTORY -DRAY_REFLECT
+  # The other opaque world programs, writing zeros to those targets.
+  emit simple.frag kVkShaderSimpleReflectFrag --target-env=vulkan1.2 \
+    -DREFLECT_TARGETS
+  emit colorize.frag kVkShaderColorizeReflectFrag --target-env=vulkan1.2 \
+    -DREFLECT_TARGETS
   # The reflection trace's ray tracing pipeline; ray generation reads
   # multisampled targets in its MULTISAMPLE build.
   emit reflect.rgen kVkShaderReflectRgen --target-env=vulkan1.2 \

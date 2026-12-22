@@ -7,18 +7,19 @@
 // two more color attachments until the frame's trace: a weight target
 // and a surface target (see shaders/reflect_surface.glsl). Opaque
 // reflecting object draws there skip their cube map sample and write
-// both instead (push params.y flag 8); other opaque object draws write
-// zeros, and other programs leave them alone (write mask 0), which the
-// trace catches by comparing the surface's distance with the depth
-// buffer. Once the camera's opaque passes are done (CameraOpaqueDone),
-// a ray tracing pipeline (shaders/reflect.rgen, .rmiss, .rchit) traces
-// one ray per reflecting pixel and writes weight times the result into
-// reflect_add_, and a full-screen draw adds that to the color, before
-// the transparent passes. Under MSAA the trace reads sample 0 of the
-// targets and depth. Rays that miss show the pixel's own cube map, as
-// the draw would have. Each frame either traces or samples cube maps
-// everywhere: draws skip their cube map only in a scope that has the
-// targets, and every such scope is traced. See
+// both instead (push params.y flag 8); other opaque world draws write
+// zeros. As a backstop, the trace also compares the surface's distance
+// with the depth buffer. Once the camera's opaque passes are done
+// (CameraOpaqueDone), a ray tracing pipeline (shaders/reflect.rgen,
+// .rmiss, .rchit) traces one ray per reflecting pixel and writes weight
+// times the result into reflect_add_, less how far below black the
+// draw's own color came out (the color target clamped that away). A
+// full-screen draw adds that to the color, before the transparent
+// passes. Under MSAA the trace reads sample 0 of the targets and depth.
+// Rays that miss show the pixel's own cube map, as the draw would have.
+// Each frame either traces or samples cube maps everywhere: draws skip
+// their cube map only in a scope that has the targets, and every such
+// scope is traced. See
 // docs/superpowers/specs/2026-12-22-rt-reflections-design.md.
 //
 // Debug: BA_VULKAN_RT_REFLECT_MISS=1 shades every ray as a miss (the
@@ -33,7 +34,6 @@
 #include <string>
 #include <vector>
 
-#include "ballistica/base/assets/assets.h"
 #include "ballistica/base/graphics/graphics_server.h"
 #include "ballistica/base/graphics/vulkan/renderer_vk.h"
 #include "ballistica/base/graphics/vulkan/shaders_spv.h"
@@ -126,20 +126,19 @@ constexpr VkAccessFlags2 kColorAccess =
 
 }  // namespace
 
-auto RendererVK::ReflectionTypeOf_(const TextureAsset* cube) -> uint8_t {
-  // The refs themselves, not their accessors, which would log about
-  // placeholders this doesn't draw.
-  const BaseAssetSet& set = g_base->assets->base_assets();
-  const TextureAsset* types[] = {
-      set.reflection_char_ref.get(),    set.reflection_powerup_ref.get(),
-      set.reflection_soft_ref.get(),    set.reflection_sharp_ref.get(),
-      set.reflection_sharper_ref.get(), set.reflection_sharpest_ref.get()};
+auto RendererVK::ReflectionTypeForName_(const std::string& name) -> uint8_t {
+  // Asset names look like "<package>:<path>/reflection_soft".
+  constexpr const char* kNames[] = {
+      "reflection_char",  "reflection_powerup", "reflection_soft",
+      "reflection_sharp", "reflection_sharper", "reflection_sharpest"};
+  auto pos = name.find_last_of(":/");
+  std::string leaf = pos == std::string::npos ? name : name.substr(pos + 1);
   for (int i = 0; i < 6; i++) {
-    if (cube == types[i]) {
+    if (leaf == kNames[i]) {
       return static_cast<uint8_t>(i + 1);
     }
   }
-  return 4;
+  return kDefaultReflectionType;
 }
 
 void RendererVK::BeginReflectionFrame_() {

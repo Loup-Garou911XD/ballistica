@@ -549,7 +549,8 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
   TextureDataVK(const TextureAsset& texture, RendererVK* renderer)
       : texture_(&texture),
         renderer_(renderer),
-        render_view_id_(texture.render_view_id()) {}
+        render_view_id_(texture.render_view_id()),
+        reflect_type_(ReflectionTypeForName_(texture.file_name())) {}
 
   ~TextureDataVK() override {
     if (slot_ != 0) {
@@ -728,6 +729,8 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
   /// The bindless slot (cube map slot for cube maps); 0 for none.
   auto slot() const -> uint32_t { return slot_; }
   auto cube() const -> bool { return cube_; }
+  /// See ReflectionTypeOf_.
+  auto reflect_type() const -> uint8_t { return reflect_type_; }
 
  private:
   // Downsample level 0 into the rest of the chain. Leaves the whole
@@ -770,6 +773,7 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
   VkDescriptorSet set_{};
   uint32_t slot_{};
   bool cube_{};
+  uint8_t reflect_type_{};
 };
 
 class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
@@ -1070,6 +1074,8 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, object_history_frag_, nullptr);
   vkDestroyShaderModule(device_, object_reflect_frag_, nullptr);
   vkDestroyShaderModule(device_, object_history_reflect_frag_, nullptr);
+  vkDestroyShaderModule(device_, simple_reflect_frag_, nullptr);
+  vkDestroyShaderModule(device_, colorize_reflect_frag_, nullptr);
   vkDestroyShaderModule(device_, reflect_combine_vert_, nullptr);
   vkDestroyShaderModule(device_, reflect_combine_frag_, nullptr);
   vkDestroyShaderModule(device_, colorize_frag_, nullptr);
@@ -1810,6 +1816,10 @@ void RendererVK::CreatePipelineObjects_() {
       object_history_reflect_frag_ =
           make_module(kVkShaderObjectRtHistoryReflectFrag,
                       sizeof(kVkShaderObjectRtHistoryReflectFrag));
+      simple_reflect_frag_ = make_module(kVkShaderSimpleReflectFrag,
+                                         sizeof(kVkShaderSimpleReflectFrag));
+      colorize_reflect_frag_ = make_module(
+          kVkShaderColorizeReflectFrag, sizeof(kVkShaderColorizeReflectFrag));
       reflect_combine_vert_ = make_module(kVkShaderReflectCombineVert,
                                           sizeof(kVkShaderReflectCombineVert));
       reflect_combine_frag_ = make_module(kVkShaderReflectCombineFrag,
@@ -3190,11 +3200,14 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
     blend_atts[1].colorWriteMask = kRGBA;
   }
   // The reflection targets (see ray_reflections_vk.cc) take writes from
-  // opaque object draws, the only ones whose shader writes them (zeros
-  // where a draw doesn't reflect); others leave them be, which the
-  // trace notices by depth.
+  // opaque draws with the programs the world's opaque passes use, whose
+  // builds for this write zeros where a draw doesn't reflect. Any other
+  // opaque program would leave them be, which the trace mostly notices
+  // by depth.
   bool reflect_writes =
-      reflect && program == Program::kObject && blend == BlendMode::kNone;
+      reflect && blend == BlendMode::kNone
+      && (program == Program::kObject || program == Program::kSimple
+          || program == Program::kColorize);
   if (reflect_writes) {
     blend_atts[2].colorWriteMask = blend_atts[3].colorWriteMask = kRGBA;
   }
@@ -3220,6 +3233,9 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   VkShaderModule frag = simple_frag_;
   switch (program) {
     case Program::kSimple:
+      if (reflect_writes) {
+        frag = simple_reflect_frag_;
+      }
       break;
     case Program::kObject:
       vert = object_vert_;
@@ -3232,7 +3248,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       }
       break;
     case Program::kColorize:
-      frag = colorize_frag_;
+      frag = reflect_writes ? colorize_reflect_frag_ : colorize_frag_;
       break;
     case Program::kFx:
       vert = fx_vert_;
@@ -3355,9 +3371,12 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
               ? kMatrix44fIdentity
               : g_base->graphics_server->GetModelWorldMatrix();
       memcpy(ray_model_world_, model_world.m, sizeof(ray_model_world_));
-      // Only these keep history, so only they get reprojected.
+      // Only these get reprojected, for the history they keep or for
+      // the reflection targets.
       if (history_scope_) {
         features |= kObjectRayHistory;
+      }
+      if (history_scope_ || reflect_scope_) {
         motion_slot = MotionSlot_(motion_id, model_world);
       }
     }
@@ -3884,6 +3903,15 @@ auto RendererVK::CubeTextureSlotFor_(const TextureAsset* t) -> uint16_t {
   auto* data = static_cast<TextureDataVK*>(t->renderer_data());
   assert(data == dynamic_cast<TextureDataVK*>(t->renderer_data()));
   return data->cube() ? static_cast<uint16_t>(TextureSlot_(data)) : 0;
+}
+
+auto RendererVK::ReflectionTypeOf_(const TextureAsset* cube) -> uint8_t {
+  if (cube == nullptr) {
+    return kDefaultReflectionType;
+  }
+  auto* data = static_cast<TextureDataVK*>(cube->renderer_data());
+  assert(data == dynamic_cast<TextureDataVK*>(cube->renderer_data()));
+  return data->reflect_type();
 }
 
 void RendererVK::SetMaterialTexture_(Material* m, TextureSlot slot,

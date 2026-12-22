@@ -736,6 +736,10 @@ class RendererVK : public Renderer {
   /// Which built-in reflection a cube map is (1-6; 4, sharp, for any
   /// other cube map).
   auto ReflectionTypeOf_(const TextureAsset* cube) -> uint8_t;
+  /// The same from a cube map's asset name, which never changes, so it
+  /// can be asked from any thread.
+  static auto ReflectionTypeForName_(const std::string& name) -> uint8_t;
+  static constexpr uint8_t kDefaultReflectionType = 4;
   /// Resolve a multisampled target into a same-size single-sample one,
   /// color averaged and (optionally) depth from sample 0, in an empty
   /// rendering scope (a transfer can't resolve depth).
@@ -956,6 +960,9 @@ class RendererVK : public Renderer {
   /// with history (see ray_reflections_vk.cc).
   VkShaderModule object_reflect_frag_{};
   VkShaderModule object_history_reflect_frag_{};
+  /// The other opaque world programs, writing zeros there.
+  VkShaderModule simple_reflect_frag_{};
+  VkShaderModule colorize_reflect_frag_{};
   VkShaderModule reflect_combine_vert_{};
   VkShaderModule reflect_combine_frag_{};
   VkShaderModule colorize_frag_{};
@@ -1000,14 +1007,16 @@ class RendererVK : public Renderer {
   float reflect_depth_min_{};
   float reflect_depth_max_{1.0f};
   /// Per pixel: weight (rgb) and reflection type and cube map slot (a);
-  /// normal, motion slot and cube map mip level, and camera distance
+  /// normal, deficit, motion slot and cube map mip level, and camera
+  /// distance
   /// (see shaders/reflect_surface.glsl). Multisampled like the camera
   /// target.
   ImageVK reflect_weight_;
   ImageVK reflect_surface_;
   /// Smoothed results (rgb, frames in a), ping-ponged; not read yet.
   ImageVK reflect_history_[2];
-  /// Weight times the traced result, which the combine adds.
+  /// Weight times the traced result, less the surface's deficit, which
+  /// the combine adds.
   ImageVK reflect_add_;
   /// reflect_add_ in a texture set, for the combine.
   VkDescriptorSet reflect_add_set_{};

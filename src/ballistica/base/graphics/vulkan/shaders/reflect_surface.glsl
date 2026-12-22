@@ -10,9 +10,15 @@
 // the bindless cube array (exact in half floats: slots stay below 64).
 // Types: 1 char, 2 powerup, 3 soft, 4 sharp, 5 sharper, 6 sharpest.
 //
-// Surface target (RGBA32F): xy the normal (octahedral), z the draw's
-// motion slot (see RendererVK::MotionSlot_) plus the cube map's mip
-// level over 16, w the distance from the camera.
+// Surface target (RGBA32F): x the normal (octahedral, two 12-bit
+// values), y the deficit (three 8-bit values), z the draw's motion slot
+// (see RendererVK::MotionSlot_) plus the cube map's mip level over 16,
+// w the distance from the camera. x and y are whole numbers below 2^24,
+// which floats hold exactly.
+//
+// The deficit is how far below black the draw's color came out without
+// its reflection (the vignette subtracts). The color target clamps that
+// away, so the trace takes it off the reflection instead.
 
 vec2 OctWrap(vec2 v) {
   return (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0,
@@ -31,6 +37,30 @@ vec3 OctDecode(vec2 e) {
     n.xy = OctWrap(n.xy);
   }
   return normalize(n);
+}
+
+// 2047 steps each way, so axis-aligned normals stay exact.
+float PackSurfaceNormal(vec3 n) {
+  vec2 q = floor(clamp(OctEncode(n), -1.0, 1.0) * 2047.0 + 0.5) + 2047.0;
+  return q.x * 4096.0 + q.y;
+}
+
+vec3 SurfaceNormal(vec4 surface) {
+  float x = floor(surface.x / 4096.0);
+  return OctDecode(vec2(x, surface.x - x * 4096.0) / 2047.0 - 1.0);
+}
+
+// Clamped to [0, 1], in the color target's own steps.
+float PackSurfaceDeficit(vec3 deficit) {
+  vec3 q = floor(clamp(deficit, 0.0, 1.0) * 255.0 + 0.5);
+  return dot(q, vec3(65536.0, 256.0, 1.0));
+}
+
+vec3 SurfaceDeficit(vec4 surface) {
+  float r = floor(surface.y / 65536.0);
+  float gb = surface.y - r * 65536.0;
+  float g = floor(gb / 256.0);
+  return vec3(r, g, gb - g * 256.0) / 255.0;
 }
 
 float PackReflectKind(float type, float cube_slot) {

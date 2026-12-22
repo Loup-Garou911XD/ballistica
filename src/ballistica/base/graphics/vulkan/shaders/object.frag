@@ -472,7 +472,7 @@ void main() {
       n = n_len > 1e-6 ? n / n_len : -normalize(to_frag);
       out_reflect_weight = vec4(pc.reflect.rgb * add_k, pc.reflect.w);
       out_reflect_surface =
-          vec4(OctEncode(n),
+          vec4(PackSurfaceNormal(n), 0.0,
                PackSurfaceSlot(pc.params.w,
                                textureQueryLod(reflection_tex, v_reflect).y),
                length(to_frag));
@@ -488,5 +488,13 @@ void main() {
   }
   c += vec4(pc.add.rgb * add_k, 0.0);
   c -= vec4(textureProj(vignette_tex, v_screen).rgb * add_k, 0.0);
+#ifdef RAY_REFLECT
+  // The color target clamps what's below black before the trace's result
+  // gets added, so the trace makes up for it. (What's above white needs
+  // nothing: adding to it stays white either way.)
+  if (kReflect && (int(pc.params.y) & 8) != 0) {
+    out_reflect_surface.y = PackSurfaceDeficit(-c.rgb);
+  }
+#endif
   out_color = c;
 }
