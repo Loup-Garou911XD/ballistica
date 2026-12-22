@@ -394,6 +394,11 @@ class RendererVK : public Renderer {
     /// Per texture slot; null binds white. The vignette is filled in at
     /// draw time.
     VkDescriptorSet sets[kSlotCount]{};
+    /// The same textures' slots in the bindless arrays, for rays that
+    /// hit the draw (see ray_hit_data_vk.cc): 2D, except the reflection
+    /// slot's, which is a cube map slot. 0 (white) for none and for
+    /// render targets.
+    uint16_t texture_slots[kSlotCount]{};
     /// Object program: positions are already in world space.
     bool world_space{};
     /// Which optional parts the program uses (kObjectReflect and so on).
@@ -423,6 +428,10 @@ class RendererVK : public Renderer {
     uint32_t motion_used{};
     /// This frame's lights (see ray_lights_vk.cc).
     BufferVK lights;
+    /// One RayInstanceGPU per instance of this frame's ray scene, by
+    /// instance custom index; as many as the slot's instance buffer
+    /// holds (see BeginRayFrame_).
+    BufferVK instance_rows;
     /// What uniform_set's history binding points at.
     VkImageView history_bound{};
     /// Uploads for this frame, submitted just ahead of `cmd`.
@@ -441,6 +450,10 @@ class RendererVK : public Renderer {
     VkDescriptorPool pool{};
     VkDescriptorSet set{};
     VkAccelerationStructureKHR acceleration_structure{};
+    /// A bindless texture slot to make free again (see
+    /// ray_hit_data_vk.cc); 0 for none.
+    uint32_t texture_slot{};
+    bool cube_slot{};
   };
 
   // Setup and teardown.
@@ -505,7 +518,10 @@ class RendererVK : public Renderer {
     bool left_out{};
   };
   /// What a bottom-level build reads: float3 positions at the start of
-  /// each vertex, and indices.
+  /// each vertex, and indices. Also where hit shading finds the
+  /// vertices' uvs (normalized uint16 pairs) and normals (normalized
+  /// int16 triples): byte offsets within a vertex, uvs in their own
+  /// buffer for split layouts and in `positions` otherwise.
   struct RayGeometryVK {
     const BufferVK* positions{};
     VkDeviceSize stride{};
@@ -514,7 +530,58 @@ class RendererVK : public Renderer {
     VkIndexType index_type{};
     uint32_t index_count{};
     uint64_t version{};
+    const BufferVK* uvs{};
+    VkDeviceSize uv_stride{};
+    VkDeviceSize uv_offset{};
+    VkDeviceSize normal_offset{};
+    bool has_normals{};
+    bool has_uvs{};
   };
+  /// One row of the per-frame instance table (FrameResources::
+  /// instance_rows): what a ray hitting the instance needs to shade it.
+  /// std430; keep in step with Instance in shaders/ray_hit.glsl. Colors
+  /// are as the object shader's push constants get them (color times
+  /// the view's tint; reflect with tint and ambient).
+  struct RayInstanceGPU {
+    /// Buffer device addresses. `uvs` equals `positions` for interleaved
+    /// layouts.
+    uint64_t positions;
+    uint64_t uvs;
+    uint64_t indices;
+    /// Bytes per vertex; normal_offset and uv_offset are byte offsets
+    /// within a vertex.
+    uint32_t position_stride;
+    uint32_t normal_offset;
+    uint32_t uv_stride;
+    uint32_t uv_offset;
+    /// 2 or 4 bytes.
+    uint32_t index_size;
+    /// kRayProgramObject and so on.
+    uint32_t program;
+    /// kRayInstanceMoving and so on.
+    uint32_t flags;
+    /// Bindless slots: 2D color and colorize mask, and cube map.
+    uint32_t tex_color;
+    uint32_t tex_colorize;
+    uint32_t tex_cube;
+    float color[4];
+    float add[4];
+    float colorize_a[4];
+    float colorize_b[4];
+    float colorize_c[4];
+    float reflect[4];
+  };
+  static constexpr uint32_t kRayInstanceMoving = 1;
+  static constexpr uint32_t kRayInstancePremultiplied = 2;
+  static constexpr uint32_t kRayInstanceLightShadow = 4;
+  static constexpr uint32_t kRayInstanceHasNormals = 8;
+  static constexpr uint32_t kRayInstanceHasUVs = 16;
+  static constexpr uint32_t kRayProgramObject = 0;
+  static constexpr uint32_t kRayProgramSimple = 1;
+  static constexpr uint32_t kRayProgramOther = 2;
+  /// Bindless array sizes (slot 0 of each is white).
+  static constexpr uint32_t kMaxTextureSlots = 4096;
+  static constexpr uint32_t kMaxCubeSlots = 64;
   /// Per frame slot: the scene's top-level structure and what feeds it.
   struct RayFrameVK {
     BufferVK instances;
@@ -566,6 +633,33 @@ class RendererVK : public Renderer {
   auto RayDrawPending_() const -> bool { return ray_draw_pending_; }
   void AddRayInstance_(RayMeshVK* mesh, const RayGeometryVK& geometry);
   void SetViewLights(const std::vector<LightDef>* lights) override;
+  // Hit data (ray_hit_data_vk.cc): bindless texture slots and the
+  // instance table's rows.
+  void CreateHitDataResources_();
+  void DestroyHitDataResources_();
+  /// Frame start, once the slot's last frame is done.
+  void BeginHitDataFrame_();
+  /// A permanent slot for a texture's view and sampler, written into
+  /// the bindless set; 0 (white) when there's no room or no bindless
+  /// set. `owner` holds the slot and gets rewritten if the slot moves
+  /// (BA_VULKAN_RT_SLOT_STRESS).
+  auto AllocateTextureSlot_(VkImageView view, VkSampler sampler, bool cube,
+                            uint32_t* owner) -> uint32_t;
+  /// Free a slot once the current frame is done with it.
+  void FreeTextureSlotDeferred_(uint32_t slot, bool cube);
+  /// The deferred delete's half: white back into the slot, and free.
+  void ReleaseTextureSlot_(uint32_t slot, bool cube, uint64_t freed_frame);
+  auto TextureSlot_(TextureDataVK* data) -> uint32_t;
+  /// A texture's 2D slot, or its cube map slot; 0 for none.
+  auto TextureSlotFor_(const TextureAsset* t) -> uint16_t;
+  auto CubeTextureSlotFor_(const TextureAsset* t) -> uint16_t;
+  /// A material's texture in a slot: its descriptor set and its
+  /// bindless slot.
+  void SetMaterialTexture_(Material* m, TextureSlot slot,
+                           const TextureAsset* t);
+  /// This draw's row for the instance table, from the current material.
+  void FillRayInstanceRow_(const RayGeometryVK& geometry, bool moving,
+                           RayInstanceGPU* row);
   void CreateLightResources_();
   void DestroyLightResources_();
   void DestroyRayMesh_(RayMeshVK* mesh);
@@ -831,6 +925,26 @@ class RendererVK : public Renderer {
   float ray_model_world_[16]{};
   VkDescriptorSetLayout ray_set_layout_{};
   VkDescriptorPool ray_pool_{};
+  /// The device can index big texture arrays (descriptor indexing), so
+  /// hit data gets texture slots.
+  bool bindless_supported_{};
+  /// Every texture with a slot, by slot (2D binding 0, cube binding 1);
+  /// see ray_hit_data_vk.cc. Not bound by drawing pipelines.
+  VkDescriptorSetLayout bindless_layout_{};
+  VkDescriptorPool bindless_pool_{};
+  VkDescriptorSet bindless_set_{};
+  struct TextureSlotVK {
+    VkImageView view{};
+    VkSampler sampler{};
+    /// Where the owner keeps the slot number; null when free.
+    uint32_t* owner{};
+    /// The frame that freed it, while free.
+    uint64_t freed_frame{};
+  };
+  std::vector<TextureSlotVK> texture_slots_;
+  std::vector<TextureSlotVK> cube_slots_;
+  std::vector<uint32_t> free_texture_slots_;
+  std::vector<uint32_t> free_cube_slots_;
   RayFrameVK ray_frames_[kFramesInFlight]{};
   std::vector<RayBuildVK> ray_builds_;
   // Ray tracing history; see ray_history_vk.cc.
