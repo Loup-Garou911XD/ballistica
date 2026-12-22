@@ -14,6 +14,7 @@ PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr{};
 BA_VK_LOADER_FUNCTIONS(BA_VK_DEFINE_FUNCTION)
 BA_VK_INSTANCE_FUNCTIONS(BA_VK_DEFINE_FUNCTION)
 BA_VK_DEVICE_FUNCTIONS(BA_VK_DEFINE_FUNCTION)
+BA_VK_RAY_PIPELINE_FUNCTIONS(BA_VK_DEFINE_FUNCTION)
 #undef BA_VK_DEFINE_FUNCTION
 
 namespace {
@@ -68,6 +69,18 @@ void LoadVulkanDeviceFunctions(VkDevice device) {
   name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));
   BA_VK_DEVICE_FUNCTIONS(BA_VK_LOAD)
 #undef BA_VK_LOAD
+}
+
+auto LoadVulkanRayTracingPipelineFunctions(VkDevice device,
+                                           std::string* missing) -> bool {
+#define BA_VK_LOAD(name)                                                   \
+  name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
+  if (name == nullptr) {                                                   \
+    NoteMissing(#name, missing);                                           \
+  }
+  BA_VK_RAY_PIPELINE_FUNCTIONS(BA_VK_LOAD)
+#undef BA_VK_LOAD
+  return missing->empty();
 }
 
 }  // namespace ballistica::base

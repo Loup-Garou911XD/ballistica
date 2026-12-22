@@ -113,11 +113,19 @@ namespace ballistica::base {
   X(vkUpdateDescriptorSets)       \
   X(vkWaitForFences)
 
+// Loaded for our device only when VK_KHR_ray_tracing_pipeline is enabled
+// on it (see LoadVulkanRayTracingPipelineFunctions); null otherwise.
+#define BA_VK_RAY_PIPELINE_FUNCTIONS(X) \
+  X(vkCmdTraceRaysKHR)                  \
+  X(vkCreateRayTracingPipelinesKHR)     \
+  X(vkGetRayTracingShaderGroupHandlesKHR)
+
 #define BA_VK_DECLARE_FUNCTION(name) extern PFN_##name name;
 extern PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 BA_VK_LOADER_FUNCTIONS(BA_VK_DECLARE_FUNCTION)
 BA_VK_INSTANCE_FUNCTIONS(BA_VK_DECLARE_FUNCTION)
 BA_VK_DEVICE_FUNCTIONS(BA_VK_DECLARE_FUNCTION)
+BA_VK_RAY_PIPELINE_FUNCTIONS(BA_VK_DECLARE_FUNCTION)
 #undef BA_VK_DECLARE_FUNCTION
 
 /// Each returns false, naming what's missing in `missing`, if a function
@@ -127,6 +135,11 @@ auto LoadVulkanLoaderFunctions(PFN_vkGetInstanceProcAddr get_proc,
 auto LoadVulkanInstanceFunctions(VkInstance instance, std::string* missing)
     -> bool;
 void LoadVulkanDeviceFunctions(VkDevice device);
+
+/// Call only if the device was made with VK_KHR_ray_tracing_pipeline.
+/// Returns false, naming what's missing in `missing`, if any is absent.
+auto LoadVulkanRayTracingPipelineFunctions(VkDevice device,
+                                           std::string* missing) -> bool;
 
 }  // namespace ballistica::base
 

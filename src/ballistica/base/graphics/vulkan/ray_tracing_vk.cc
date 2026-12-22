@@ -34,10 +34,6 @@ struct RayEntryPoints {
   PFN_vkGetAccelerationStructureBuildSizesKHR build_sizes{};
   PFN_vkCmdBuildAccelerationStructuresKHR cmd_build{};
   PFN_vkGetAccelerationStructureDeviceAddressKHR address{};
-  // Only with reflections_supported_.
-  PFN_vkCreateRayTracingPipelinesKHR create_pipelines{};
-  PFN_vkGetRayTracingShaderGroupHandlesKHR group_handles{};
-  PFN_vkCmdTraceRaysKHR cmd_trace_rays{};
 };
 RayEntryPoints g_rt;
 
@@ -259,9 +255,10 @@ void RendererVK::CreateRayResources_() {
   load(&g_rt.cmd_build, "vkCmdBuildAccelerationStructuresKHR");
   load(&g_rt.address, "vkGetAccelerationStructureDeviceAddressKHR");
   if (reflections_supported_) {
-    load(&g_rt.create_pipelines, "vkCreateRayTracingPipelinesKHR");
-    load(&g_rt.group_handles, "vkGetRayTracingShaderGroupHandlesKHR");
-    load(&g_rt.cmd_trace_rays, "vkCmdTraceRaysKHR");
+    std::string missing;
+    if (!LoadVulkanRayTracingPipelineFunctions(device_, &missing)) {
+      FatalError("Vulkan entry points missing: " + missing);
+    }
   }
 
   VkDescriptorSetLayoutBinding binding{};
