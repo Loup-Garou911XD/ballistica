@@ -47,7 +47,9 @@ Out:
 ### Engine
 
 - New render command `RenderCommandBuffer::Command::kMotionKey`
-  carrying a 64-bit key as two ints.
+  carrying a 64-bit key as two ints, added at the end of the enum so
+  existing command values never shift (nothing serializes them today,
+  but it costs nothing).
 - `RenderComponent::SetMotionKey(uint64_t key)` writes it. Every draw
   after it in the same component gets the identity `(key, n)`, where
   `n` counts draws since the key was set. A node calls it once per
@@ -132,6 +134,12 @@ smear.
   which gains a second color attachment. Averaging blurs the depth
   channel at silhouettes, which only makes the depth check stricter
   there.
+- A device may allow a sample count for our RGBA8 color format but not
+  for RGBA16F. `FindMSAASampleCounts_` also records the counts RGBA16F
+  color attachments allow; when the current MSAA level isn't among
+  them, history is off (the effects run without it, as below High
+  quality). The MSAA setting itself never loses a level because of
+  ray tracing.
 
 ### Reading
 
@@ -228,6 +236,23 @@ history while moving.
   warnings.
 - GPU time per frame with smoothing on and off, on the RTX 3050.
 - The user's config is restored after each test session.
+
+## Compatibility
+
+- Online play and replays: render commands are built locally each
+  frame and never sent or recorded, so `kMotionKey` changes neither
+  protocol.
+- Configs: the new keys are additive; older builds ignore them.
+- Python and mods: no API changes; Python can't issue render commands.
+- C++: `SetMotionKey` is additive; headless builds never draw.
+- GL: consumes and ignores the command.
+- Vulkan with both effects off: unchanged.
+- Visible change for current users of the effects: shadows become soft
+  by default (softness 0 restores today's look) and moving shadows
+  trail by up to about 80 ms with smoothing on.
+- Upstream: the draw keys touch shared engine files (`spaz_node.cc`,
+  `prop_node.cc`, `flag_node.cc`, the render command buffer,
+  `renderer_gl.cc`), a line or two each.
 
 ## Risks
 
