@@ -26,6 +26,9 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
   vec4 sun_dir;
 } frame;
 
+// See RendererVK::kObjectFacingRatio.
+layout(constant_id = 5) const bool kFacingRatio = false;
+
 layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec2 in_uv;
 // Layouts without normals feed position here; only reflections read it.
@@ -35,6 +38,8 @@ layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec4 v_screen;
 layout(location = 2) out vec4 v_light_shadow_uv;
 layout(location = 3) out vec3 v_reflect;
+// How squarely the face points at the camera, flat across each face.
+layout(location = 5) flat out float v_facing;
 #ifdef RAY_QUERY
 // World position, where rays start.
 layout(location = 4) out vec3 v_world;
@@ -53,6 +58,11 @@ void main() {
   v_light_shadow_uv = frame.light_shadow_projection * world;
   v_reflect = reflect(world.xyz - frame.cam_pos.xyz,
                       normalize(mat3(pc.model_world) * in_normal));
+  v_facing = 1.0;
+  if (kFacingRatio) {
+    v_facing = abs(dot(normalize(mat3(pc.model_world) * in_normal),
+                       normalize(frame.cam_pos.xyz - world.xyz)));
+  }
   // The engine's matrices are GL-style; squash clip-space z from
   // [-w, w] into the [0, w] Vulkan wants.
   gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);

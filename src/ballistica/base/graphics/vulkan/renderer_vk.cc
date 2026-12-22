@@ -381,7 +381,7 @@ class RendererVK::RenderTargetVK : public RenderTarget {
 
   // Offscreen target.
   RenderTargetVK(RendererVK* renderer, int width, int height,
-                 bool linear_interp, bool depth, bool depth_texture)
+                 bool linear_interp, bool depth, bool depth_texture, bool alpha)
       : RenderTarget(Type::kFramebuffer), renderer_(renderer) {
     physical_width_ = static_cast<float>(width);
     physical_height_ = static_cast<float>(height);
@@ -392,6 +392,15 @@ class RendererVK::RenderTargetVK : public RenderTarget {
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
             | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT);
+    // Portability devices (MoltenVK) may lack view swizzles; there,
+    // sampled alpha can stay below 1 (captures force it either way).
+    if (!alpha && !renderer->portability_subset_) {
+      // Translucent draws leave alpha below 1 in an RGBA image, where
+      // GL's RGB targets always read 1; sample through a view that does
+      // the same.
+      color_.opaque_view = renderer->CreateView(
+          color_.image, color_.format, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, true);
+    }
     if (depth) {
       depth_image_ = renderer->CreateImage(
           static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1,
@@ -421,7 +430,7 @@ class RendererVK::RenderTargetVK : public RenderTarget {
               : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
     set_ = renderer->AllocateTextureSet(
-        color_.view,
+        color_.opaque_view != VK_NULL_HANDLE ? color_.opaque_view : color_.view,
         renderer->GetSampler(TextureWrapping::kClamp, TextureWrapping::kClamp,
                              false, linear_interp));
     renderer->stats_counts()->target_pixels +=
@@ -537,7 +546,18 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
     // handed.
     VkFormat vk_format = CompressedFormatVK(format);
     bool generate_mips = vk_format == VK_FORMAT_UNDEFINED;
-    if (!generate_mips && !renderer_->SupportsCompressed(format)) {
+    // RGBA8 sources that carry their own chain (asset-package textures,
+    // whose mips get built gamma-correct and halo-free on the recipe
+    // side) upload every level, as GL does.
+    bool rgba8_chain = generate_mips && format == TextureFormat::kRGBA_8888
+                       && base + 1 < kMaxTextureLevels
+                       && pd.buffers[base + 1] != nullptr;
+    if (rgba8_chain) {
+      generate_mips = false;
+      vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    }
+    if (!generate_mips && !rgba8_chain
+        && !renderer_->SupportsCompressed(format)) {
       BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
                   "RendererVK: got a compressed texture format this device"
                   " can't sample ("
@@ -574,7 +594,19 @@ class RendererVK::TextureDataVK : public TextureAssetRendererData {
              src < kMaxTextureLevels && lpd.buffers[src] != nullptr
              && lpd.formats[src] == format && levels[layer].size() < full_chain;
              src++) {
-          levels[layer].emplace_back(lpd.buffers[src], lpd.sizes[src]);
+          // Stop at a level that isn't the next size down.
+          auto level = static_cast<uint32_t>(levels[layer].size());
+          if (static_cast<uint32_t>(lpd.widths[src])
+                  != std::max(1u, width >> level)
+              || static_cast<uint32_t>(lpd.heights[src])
+                     != std::max(1u, height >> level)) {
+            break;
+          }
+          size_t size = rgba8_chain
+                            ? static_cast<size_t>(lpd.widths[src])
+                                  * static_cast<size_t>(lpd.heights[src]) * 4
+                            : lpd.sizes[src];
+          levels[layer].emplace_back(lpd.buffers[src], size);
         }
         mips = std::min(mips, static_cast<uint32_t>(levels[layer].size()));
       }
@@ -882,6 +914,14 @@ RendererVK::RendererVK(SurfaceProvider surface_provider) {
   }
   PickPhysicalDevice_();
   CreateDevice_();
+#if BA_ENABLE_AUTOMATION
+  // Captures read the backing target, which GraphicsServer::ApplySettings
+  // guarantees by capping the pixel scale a hair under 1. Its first call
+  // comes before we exist, so start capped too.
+  if (g_base->automation != nullptr) {
+    set_pixel_scale(0.999f);
+  }
+#endif
   CreateAllocator_();
   CreateFrameResources_();
   CreatePipelineObjects_();
@@ -960,6 +1000,12 @@ RendererVK::~RendererVK() {
 }
 
 void RendererVK::CreateInstance_(const SurfaceProvider& provider) {
+  std::string missing;
+  if (!LoadVulkanLoaderFunctions(provider.get_instance_proc_addr, &missing)) {
+    FatalError("No usable Vulkan loader (missing " + missing
+               + "). Install your GPU's Vulkan driver, or run without"
+                 " BA_RENDERER=vulkan to use OpenGL.");
+  }
   // Validation defaults to on in debug builds (if the layer is
   // installed); BA_VULKAN_VALIDATION=0/1 overrides.
   validation_enabled_ = g_buildconfig.debug_build();
@@ -1048,6 +1094,9 @@ void RendererVK::CreateInstance_(const SurfaceProvider& provider) {
   if (r != VK_SUCCESS) {
     FatalError(std::string("Unable to create a Vulkan instance: ")
                + VkResultName(r) + ".");
+  }
+  if (!LoadVulkanInstanceFunctions(instance_, &missing)) {
+    FatalError("The Vulkan loader lacks " + missing + ".");
   }
 
   if (debug_utils_enabled_ && validation_enabled_) {
@@ -1235,12 +1284,14 @@ void RendererVK::CreateDevice_() {
   info.ppEnabledExtensionNames = extensions.data();
   info.pEnabledFeatures = &enabled;
   BA_VK_CHECK(vkCreateDevice(physical_device_, &info, nullptr, &device_));
+  LoadVulkanDeviceFunctions(device_);
   vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
   LoadEntryPoints_();
 
-  // Pick a depth format.
-  for (VkFormat f : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
-                     VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D16_UNORM}) {
+  // Pick a depth format. Depth-only ones, since all our views and
+  // barriers cover the depth aspect alone.
+  for (VkFormat f : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32,
+                     VK_FORMAT_D16_UNORM}) {
     VkFormatProperties props;
     vkGetPhysicalDeviceFormatProperties(physical_device_, f, &props);
     // The camera buffer's depth gets sampled at High quality and up.
@@ -1289,6 +1340,10 @@ void RendererVK::CreateAllocator_() {
   info.device = device_;
   info.instance = instance_;
   info.vulkanApiVersion = device_api_version_;
+  VmaVulkanFunctions functions{};
+  functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+  functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+  info.pVulkanFunctions = &functions;
   if (ray_tracing_) {
     info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
   }
@@ -1578,6 +1633,9 @@ void RendererVK::Destroy_(const DeferredDelete& d) {
   if (d.view != VK_NULL_HANDLE) {
     vkDestroyImageView(device_, d.view, nullptr);
   }
+  if (d.opaque_view != VK_NULL_HANDLE) {
+    vkDestroyImageView(device_, d.opaque_view, nullptr);
+  }
   if (d.image != VK_NULL_HANDLE) {
     vmaDestroyImage(allocator_, d.image, d.allocation);
   }
@@ -1717,9 +1775,12 @@ auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
 
 auto RendererVK::CreateView(VkImage image, VkFormat format,
                             VkImageAspectFlags aspect, uint32_t mips,
-                            uint32_t layers) -> VkImageView {
+                            uint32_t layers, bool opaque_alpha) -> VkImageView {
   VkImageViewCreateInfo vinfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   vinfo.image = image;
+  if (opaque_alpha) {
+    vinfo.components.a = VK_COMPONENT_SWIZZLE_ONE;
+  }
   vinfo.viewType =
       layers == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
   vinfo.format = format;
@@ -1734,6 +1795,7 @@ void RendererVK::DestroyImageDeferred(ImageVK* image) {
     DeferredDelete d{frame_number_};
     d.image = image->image;
     d.view = image->view;
+    d.opaque_view = image->opaque_view;
     d.allocation = image->allocation;
     deferred_deletes_.push_back(d);
   }
@@ -1743,6 +1805,9 @@ void RendererVK::DestroyImageDeferred(ImageVK* image) {
 void RendererVK::DestroyImageNow(ImageVK* image) {
   if (image->image != VK_NULL_HANDLE) {
     vkDestroyImageView(device_, image->view, nullptr);
+    if (image->opaque_view != VK_NULL_HANDLE) {
+      vkDestroyImageView(device_, image->opaque_view, nullptr);
+    }
     vmaDestroyImage(allocator_, image->image, image->allocation);
   }
   *image = ImageVK{};
@@ -1869,7 +1934,10 @@ auto RendererVK::GetSampler(TextureWrapping wrap_u, TextureWrapping wrap_v,
   VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   info.magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
   info.minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-  info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+  // Linear between levels only where there are levels to blend and
+  // linear filtering is wanted (depth formats needn't support it).
+  info.mipmapMode = mipmaps && linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                                      : VK_SAMPLER_MIPMAP_MODE_NEAREST;
   info.addressModeU = address(wrap_u);
   info.addressModeV = address(wrap_v);
   info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1890,7 +1958,36 @@ auto RendererVK::SetVSync(VSync vsync) -> bool {
     vsync_ = vsync;
     swapchain_dirty_ = true;
   }
-  return vsync == VSync::kAlways || vsync == VSync::kAdaptive;
+  // Report what we'll really get: surfaces with nothing but FIFO stay
+  // vsynced whatever was asked for, and the frame pacer needs to know.
+  VkPresentModeKHR mode = PresentModeFor_(vsync);
+  return mode == VK_PRESENT_MODE_FIFO_KHR
+         || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+}
+
+auto RendererVK::PresentModeFor_(VSync vsync) const -> VkPresentModeKHR {
+  uint32_t mode_count{};
+  vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_,
+                                            &mode_count, nullptr);
+  std::vector<VkPresentModeKHR> modes(mode_count);
+  vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_,
+                                            &mode_count, modes.data());
+  auto have_mode = [&modes](VkPresentModeKHR m) {
+    return std::find(modes.begin(), modes.end(), m) != modes.end();
+  };
+  if (vsync == VSync::kNever || vsync == VSync::kUnset) {
+    if (have_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
+      return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    }
+    if (have_mode(VK_PRESENT_MODE_MAILBOX_KHR)) {
+      return VK_PRESENT_MODE_MAILBOX_KHR;
+    }
+  } else if (vsync == VSync::kAdaptive
+             && have_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
+    return VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+  }
+  // FIFO is always there.
+  return VK_PRESENT_MODE_FIFO_KHR;
 }
 
 void RendererVK::CreateSwapchain_() {
@@ -1936,27 +2033,7 @@ void RendererVK::CreateSwapchain_() {
     }
   }
 
-  uint32_t mode_count{};
-  vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_,
-                                            &mode_count, nullptr);
-  std::vector<VkPresentModeKHR> modes(mode_count);
-  vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_,
-                                            &mode_count, modes.data());
-  auto have_mode = [&modes](VkPresentModeKHR m) {
-    return std::find(modes.begin(), modes.end(), m) != modes.end();
-  };
-  // FIFO is always there.
-  VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-  if (vsync_ == VSync::kNever || vsync_ == VSync::kUnset) {
-    if (have_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
-      mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    } else if (have_mode(VK_PRESENT_MODE_MAILBOX_KHR)) {
-      mode = VK_PRESENT_MODE_MAILBOX_KHR;
-    }
-  } else if (vsync_ == VSync::kAdaptive
-             && have_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
-    mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
-  }
+  VkPresentModeKHR mode = PresentModeFor_(vsync_);
 
   uint32_t image_count = caps.minImageCount + 1;
   if (caps.maxImageCount > 0) {
@@ -1971,9 +2048,14 @@ void RendererVK::CreateSwapchain_() {
   info.imageColorSpace = format.colorSpace;
   info.imageExtent = extent;
   info.imageArrayLayers = 1;
+  // Only color attachment use is guaranteed; blits into the screen fall
+  // back to drawing a quad where transfers aren't supported.
+  swapchain_transfer_dst_ =
+      (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
   info.imageUsage =
-      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-      | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+      | (caps.supportedUsageFlags
+         & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
   info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
   // Desktop surfaces are never rotated. Android in a rotated orientation
   // needs pre-rotation handled (see VULKAN.md, platforms).
@@ -2230,31 +2312,81 @@ auto RendererVK::ReadBackFrame(std::vector<uint8_t>* rgba, int* width,
   if (!has_backing_render_target()) {
     return true;
   }
-  ImageVK* img =
+  ImageVK* src =
       static_cast<RenderTargetVK*>(backing_render_target())->color_image();
-  auto w = static_cast<int>(img->width);
-  auto h = static_cast<int>(img->height);
+
+  // Like GL, hand back at most kScreenshotMaxReadDim on the long side,
+  // scaled down on the GPU with the aspect kept.
+  constexpr int kScreenshotMaxReadDim = 1024;
+  auto w = static_cast<int>(src->width);
+  auto h = static_cast<int>(src->height);
+  ImageVK scaled;
+  ImageVK* img = src;
+  if (w > kScreenshotMaxReadDim || h > kScreenshotMaxReadDim) {
+    float scale = static_cast<float>(kScreenshotMaxReadDim)
+                  / static_cast<float>(std::max(w, h));
+    w = std::max(1, static_cast<int>(static_cast<float>(w) * scale));
+    h = std::max(1, static_cast<int>(static_cast<float>(h) * scale));
+    scaled = CreateImage(
+        static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1, src->format,
+        // Sampled only because CreateImage makes a view, which needs it.
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT);
+    img = &scaled;
+  }
   size_t row_bytes = static_cast<size_t>(w) * 4;
   BufferVK buffer =
       CreateBuffer(row_bytes * h, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr,
                    /*readback=*/true);
   RunOneShot([&](VkCommandBuffer cmd) {
-    Transition(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    Transition(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    if (img != src) {
+      Transition(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      VkImageBlit b{};
+      b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      b.srcOffsets[1] = {static_cast<int32_t>(src->width),
+                         static_cast<int32_t>(src->height), 1};
+      b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      b.dstOffsets[1] = {w, h, 1};
+      vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                     VK_FILTER_LINEAR);
+      Transition(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    }
     VkBufferImageCopy c{};
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     c.imageExtent = {img->width, img->height, 1};
     vkCmdCopyImageToBuffer(cmd, img->image,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer.buffer,
                            1, &c);
-    Transition(cmd, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // A fence wait alone doesn't make device writes visible to the host.
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &mb;
+    g_vk.cmd_pipeline_barrier2(cmd, &dep);
   });
+  if (img != src) {
+    DestroyImageNow(&scaled);
+  }
   vmaInvalidateAllocation(allocator_, buffer.allocation, 0, VK_WHOLE_SIZE);
-  // Offscreen targets are stored bottom-up; hand rows back top-down.
+  // Offscreen targets are stored bottom-up; hand rows back top-down. The
+  // backing has no alpha (GL's is RGB), so whatever translucent draws
+  // left there doesn't count.
   rgba->resize(row_bytes * h);
-  auto* src = static_cast<const uint8_t*>(buffer.mapped);
+  auto* src_bytes = static_cast<const uint8_t*>(buffer.mapped);
   for (int y = 0; y < h; y++) {
-    memcpy(rgba->data() + row_bytes * y, src + row_bytes * (h - 1 - y),
-           row_bytes);
+    uint8_t* row = rgba->data() + row_bytes * y;
+    memcpy(row, src_bytes + row_bytes * (h - 1 - y), row_bytes);
+    for (size_t x = 3; x < row_bytes; x += 4) {
+      row[x] = 255;
+    }
   }
   DestroyBufferNow(&buffer);
   *width = w;
@@ -2451,13 +2583,14 @@ void RendererVK::ScissorPop_() {
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
                         VkFormat depth_format, uint32_t features) -> uint64_t {
+  // Core format values; ours are all far below 2^16.
+  assert(color_format < 0x10000 && depth_format < 0x10000);
   return static_cast<uint64_t>(layout) | (static_cast<uint64_t>(blend) << 4)
          | (static_cast<uint64_t>(lines) << 6)
          | (static_cast<uint64_t>(program) << 7)
-         // Core format values; ours are all far below 2^24.
-         | ((static_cast<uint64_t>(color_format) & 0xFFFFFF) << 11)
-         | ((static_cast<uint64_t>(depth_format) & 0xFFFFFF) << 35)
-         | (static_cast<uint64_t>(features) << 59);
+         | (static_cast<uint64_t>(color_format) << 11)
+         | (static_cast<uint64_t>(depth_format) << 27)
+         | (static_cast<uint64_t>(features) << 43);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -2671,8 +2804,8 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  // Feature bits as the fragment shader's specialization constants 0
-  // to 2 (booleans are 32-bit).
+  // Feature bits as specialization constants, bit i as constant i
+  // (booleans are 32-bit), for both stages.
   assert(features < (1u << kFeatureBits));
   VkBool32 spec_values[kFeatureBits]{};
   VkSpecializationMapEntry spec_entries[kFeatureBits]{};
@@ -2684,6 +2817,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   // Shaders without these constants ignore them.
   VkSpecializationInfo spec{kFeatureBits, spec_entries, sizeof(spec_values),
                             spec_values};
+  stages[0].pSpecializationInfo = &spec;
   stages[1].pSpecializationInfo = &spec;
   stages[1].module = frag;
   stages[1].pName = "main";
@@ -2731,8 +2865,11 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   VkFormat depth_format = depth ? depth->format : VK_FORMAT_UNDEFINED;
   Program program = material_.program;
   uint32_t features = material_.features;
+  // Only the main view's world goes into the scene (texture views have
+  // their own worlds around the origin), and not its mirrored copy.
   if (ray_tracing_ && program == Program::kObject && pass_ != nullptr
-      && pass_->type() == RenderPass::Type::kBeautyPass) {
+      && pass_->type() == RenderPass::Type::kBeautyPass
+      && view_data() == main_view_data() && !drawing_reflection()) {
     features |= ray_features_;
     // Opaque triangles go into the scene too (see MeshDataVK::Draw).
     if (!lines && material_.blend == BlendMode::kNone) {
@@ -3393,6 +3530,10 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
       if (args->colorize_float >= 0) {
         m.features |= kObjectColorize;
       }
+      if (shading == ShadingType::kObjectLightShadowFacingRatio
+          || shading == ShadingType::kObjectLightShadowFacingRatioTransparent) {
+        m.features |= kObjectFacingRatio;
+      }
       // Reflections take on the tint and ambient color now, as GL's
       // SetReflectionMult does.
       m.sets[kReflectionSlot] = white_cube_set_;
@@ -3456,6 +3597,9 @@ void RendererVK::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
       case RenderCommandBuffer::Command::kObjectComponentInlineAddColor: {
         float r, g, b;
         buffer->GetFloats(&r, &g, &b);
+        material_.extra.object.add[0] = r;
+        material_.extra.object.add[1] = g;
+        material_.extra.object.add[2] = b;
         break;
       }
       case RenderCommandBuffer::Command::kDrawMeshAsset: {
@@ -3628,6 +3772,10 @@ void RendererVK::BlitBuffer(RenderTarget* src_in, RenderTarget* dst_in,
     return;
   }
   stats()->blits++;
+  if (dst->is_screen() && !src->is_screen() && !swapchain_transfer_dst_) {
+    BlitByDrawing_(src, dst);
+    return;
+  }
 
   Transition(cmd_, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   Transition(cmd_, dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -3827,7 +3975,7 @@ void RendererVK::GenerateCameraBufferBlurPasses() {
         h /= 2;
       }
       view->blur_buffers.push_back(Object::New<RenderTarget, RenderTargetVK>(
-          this, w, h, true, false, false));
+          this, w, h, true, false, false, false));
     }
   }
 
@@ -3854,6 +4002,40 @@ void RendererVK::GenerateCameraBufferBlurPasses() {
     src = dst;
   }
 }
+void RendererVK::BlitByDrawing_(RenderTargetVK* src, RenderTargetVK* dst) {
+  Material saved_material = material_;
+  bool saved_depth_testing = depth_testing_;
+  bool saved_depth_writing = depth_writing_;
+  RenderTargetVK* saved_draw_target = draw_target_;
+  auto* gs = g_base->graphics_server;
+  Matrix44f saved_mv = gs->model_view_matrix();
+  Matrix44f saved_proj = gs->projection_matrix();
+
+  draw_target_ = dst;
+  dst->DrawBegin(true, 0.0f, 0.0f, 0.0f, 1.0f, false);
+  SetDepthWriting(false);
+  SetDepthTesting(false);
+  gs->SetModelViewMatrix(kMatrix44fIdentity);
+  gs->SetOrthoProjection(-1, 1, -1, 1, -1, 1);
+  Material m;
+  m.program = Program::kSimple;
+  m.double_sided = true;
+  m.sets[kColorSlot] = src->set();
+  material_ = m;
+  dynamic_state_dirty_ = true;
+  screen_mesh_->Draw(false);
+  EndRendering_();
+  MakeReadable_(src);
+
+  material_ = saved_material;
+  dynamic_state_dirty_ = true;
+  SetDepthTesting(saved_depth_testing);
+  SetDepthWriting(saved_depth_writing);
+  draw_target_ = saved_draw_target;
+  gs->SetModelViewMatrix(saved_mv);
+  gs->SetProjectionMatrix(saved_proj);
+}
+
 auto RendererVK::IsMSAAEnabled() const -> bool { return false; }
 void RendererVK::UpdateMSAAEnabled_() {}
 auto RendererVK::GetMSAASampleCounts() -> std::vector<int> { return {}; }
@@ -3893,7 +4075,7 @@ auto RendererVK::NewFramebufferRenderTarget(int width, int height,
                                             bool alpha)
     -> Object::Ref<RenderTarget> {
   return Object::New<RenderTarget, RenderTargetVK>(
-      this, width, height, linear_interp, depth, depth_texture);
+      this, width, height, linear_interp, depth, depth_texture, alpha);
 }
 
 auto RendererVK::NewMeshAssetData(const MeshAsset& mesh)

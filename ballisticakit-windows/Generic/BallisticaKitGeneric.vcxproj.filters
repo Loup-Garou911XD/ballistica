@@ -727,6 +727,12 @@
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\vma_impl.cc">
       <Filter>ballistica\base\graphics\vulkan</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\vulkan_functions_vk.cc">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClCompile>
+    <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\vulkan_functions_vk.h">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\src\ballistica\base\input\device\feedback_event.h">
       <Filter>ballistica\base\input\device</Filter>
     </ClInclude>

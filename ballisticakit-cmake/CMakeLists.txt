@@ -229,7 +229,8 @@ else()
 
   # Vulkan renderer (work in progress; GL stays the default and Vulkan
   # gets picked at runtime with BA_RENDERER=vulkan). AUTO builds it when
-  # the Vulkan headers and loader are found.
+  # the Vulkan SDK is found. Only its headers get used: SDL loads the
+  # loader at runtime, so builds still start without one.
   set(BALLISTICA_VULKAN "AUTO" CACHE STRING
     "Build the Vulkan renderer: AUTO (if found) / ON (require) / OFF")
   if(NOT BALLISTICA_VULKAN STREQUAL "OFF" AND NOT PORTABLE)
@@ -241,7 +242,8 @@ else()
     if(Vulkan_FOUND)
       message(STATUS "Ballistica Vulkan renderer: enabled")
       target_compile_definitions(common_deps INTERFACE BA_ENABLE_VULKAN=1)
-      target_link_libraries(ba_deps INTERFACE Vulkan::Vulkan)
+      target_compile_definitions(common_deps INTERFACE VK_NO_PROTOTYPES)
+      target_link_libraries(ba_deps INTERFACE Vulkan::Headers)
     endif()
   endif()
 
@@ -643,6 +645,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/shaders_spv.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/vma_impl.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/vulkan_functions_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/vulkan_functions_vk.h
   ${BA_SRC_ROOT}/ballistica/base/input/device/feedback_event.h
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device.cc
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device.h

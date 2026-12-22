@@ -1508,6 +1508,10 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
         for (Uint32 i = 0; i < ext_count; i++) {
           provider.instance_extensions.emplace_back(exts[i]);
         }
+        // SDL loaded the Vulkan loader for our Vulkan window.
+        provider.get_instance_proc_addr =
+            reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                SDL_Vulkan_GetVkGetInstanceProcAddr());
         SDL_Window* window = sdl_window_;
         provider.create_surface = [window](VkInstance instance) {
           VkSurfaceKHR surface{};

@@ -231,6 +231,10 @@ class Renderer {
   virtual void FlipCullFace() = 0;
 
  protected:
+  /// The main view's data, to tell it apart from texture views'.
+  auto main_view_data() const -> RenderViewRendererData* {
+    return main_view_data_.get();
+  }
   /// What we hold for a texture view, or nullptr if we hold nothing
   /// for it (it hasn't been drawn yet, or it is gone).
   auto GetTextureViewData(int view_id) const -> RenderViewRendererData* {

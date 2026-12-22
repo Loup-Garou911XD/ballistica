@@ -5,8 +5,6 @@
 
 #if BA_ENABLE_VULKAN
 
-#include <vulkan/vulkan.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -17,6 +15,7 @@
 #include <vector>
 
 #include "ballistica/base/graphics/renderer/renderer.h"
+#include "ballistica/base/graphics/vulkan/vulkan_functions_vk.h"
 #include "ballistica/shared/foundation/object.h"
 #include "ballistica/shared/math/rect.h"
 
@@ -66,6 +65,9 @@ class RendererVK : public Renderer {
     /// Make a surface for the window, or return VK_NULL_HANDLE on
     /// failure.
     std::function<VkSurfaceKHR(VkInstance)> create_surface;
+    /// The Vulkan loader's entry point (the window system loads it), or
+    /// null if there's no loader.
+    PFN_vkGetInstanceProcAddr get_instance_proc_addr{};
   };
 
   explicit RendererVK(SurfaceProvider surface_provider);
@@ -122,6 +124,9 @@ class RendererVK : public Renderer {
     VkImage image{};
     VmaAllocation allocation{};
     VkImageView view{};
+    /// Reads alpha as 1, for sampling targets made without alpha (GL
+    /// gives those an RGB format); null otherwise.
+    VkImageView opaque_view{};
     VkFormat format{VK_FORMAT_UNDEFINED};
     VkImageAspectFlags aspect{};
     VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
@@ -298,7 +303,10 @@ class RendererVK : public Renderer {
   /// beauty pass when turned on (see ray_tracing_vk.cc).
   static constexpr uint32_t kObjectRayShadows = 8;
   static constexpr uint32_t kObjectRayAO = 16;
-  static constexpr int kFeatureBits = 5;
+  /// Debug facing-ratio shading (collision meshes and such): darker
+  /// edge-on, flat across each face. Read by the vertex shader too.
+  static constexpr uint32_t kObjectFacingRatio = 32;
+  static constexpr int kFeatureBits = 6;
 
   struct Material {
     Program program{Program::kSimple};
@@ -345,6 +353,7 @@ class RendererVK : public Renderer {
     VkBuffer buffer{};
     VkImage image{};
     VkImageView view{};
+    VkImageView opaque_view{};
     VmaAllocation allocation{};
     VkDescriptorPool pool{};
     VkDescriptorSet set{};
@@ -361,6 +370,10 @@ class RendererVK : public Renderer {
   void CreatePipelineObjects_();
   void CreateDefaultTextures_();
   void CreateSwapchain_();
+  /// The present mode we use for a vsync setting on this surface.
+  auto PresentModeFor_(VSync vsync) const -> VkPresentModeKHR;
+  /// For surfaces that can't be blitted into: draws `src` as a quad.
+  void BlitByDrawing_(RenderTargetVK* src, RenderTargetVK* dst);
   /// Everything hanging off the swapchain except the handle itself,
   /// which a new swapchain wants to be handed.
   void DestroySwapchainImages_();
@@ -505,7 +518,8 @@ class RendererVK : public Renderer {
                    VkFormat format, VkImageUsageFlags usage,
                    VkImageAspectFlags aspect, uint32_t layers = 1) -> ImageVK;
   auto CreateView(VkImage image, VkFormat format, VkImageAspectFlags aspect,
-                  uint32_t mips, uint32_t layers = 1) -> VkImageView;
+                  uint32_t mips, uint32_t layers = 1, bool opaque_alpha = false)
+      -> VkImageView;
   void DestroyImageDeferred(ImageVK* image);
   void DestroyImageNow(ImageVK* image);
   /// Record a layout change for an image into a command buffer.
@@ -570,6 +584,8 @@ class RendererVK : public Renderer {
   VkFormat depth_format_{VK_FORMAT_UNDEFINED};
   VSync vsync_{VSync::kAlways};
   bool swapchain_dirty_{true};
+  /// Whether swapchain images can be blitted and cleared into.
+  bool swapchain_transfer_dst_{true};
 
   // Frames. Three in flight lets the CPU record a frame while the GPU
   // works through the two before it. With two, the CPU often sat waiting

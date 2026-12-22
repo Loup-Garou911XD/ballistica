@@ -26,6 +26,7 @@ layout(push_constant) uniform PushConstants {
 layout(constant_id = 0) const bool kReflect = true;
 layout(constant_id = 1) const bool kLightShadow = true;
 layout(constant_id = 2) const bool kColorize = true;
+layout(constant_id = 5) const bool kFacingRatio = false;
 #ifdef RAY_QUERY
 // RendererVK::kObjectRayShadows and kObjectRayAO.
 layout(constant_id = 3) const bool kRayShadows = false;
@@ -122,6 +123,7 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_screen;
 layout(location = 2) in vec4 v_light_shadow_uv;
 layout(location = 3) in vec3 v_reflect;
+layout(location = 5) flat in float v_facing;
 
 layout(location = 0) out vec4 out_color;
 
@@ -133,6 +135,10 @@ void main() {
   float add_k = mix(1.0, pc.color.a * texel.a, pc.params.x);
 
   vec4 c = pc.color * texel;
+  if (kFacingRatio) {
+    // Darker edge-on, lighter face-on, as in GL.
+    c *= vec4(vec3(mix(0.1, 0.425, v_facing)), 1.0);
+  }
   if (kColorize) {
     vec3 mask = texture(colorize_tex, v_uv).rgb;
     c *= (vec4(1.0 - mask.r) + pc.colorize[0] * mask.r)

@@ -6,8 +6,14 @@
 #if BA_ENABLE_VULKAN
 
 #define VMA_IMPLEMENTATION
-#define VMA_STATIC_VULKAN_FUNCTIONS 1
-#define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
+// No linked loader (see vulkan_functions_vk.h): VMA fetches what it
+// needs through the vkGetInstanceProcAddr and vkGetDeviceProcAddr we
+// hand it.
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#define VMA_STATIC_VULKAN_FUNCTIONS 0
+#define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpragmas"
