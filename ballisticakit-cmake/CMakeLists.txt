@@ -643,6 +643,7 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_history_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_hit_data_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_lights_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_reflections_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_tracing_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.h

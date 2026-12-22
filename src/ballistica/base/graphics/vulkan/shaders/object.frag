@@ -7,6 +7,10 @@
 #extension GL_GOOGLE_include_directive : require
 #include "ray_hit.glsl"
 #endif
+#ifdef RAY_REFLECT
+// With the reflection targets (see ray_reflections_vk.cc).
+#include "reflect_surface.glsl"
+#endif
 
 // Keep in step with RendererVK::PushConstants.
 layout(push_constant) uniform PushConstants {
@@ -17,12 +21,15 @@ layout(push_constant) uniform PushConstants {
   vec4 colorize[3];
   // x: 1 if color and texture are premultiplied (transparent draws).
   // y: with kRayLights, flags: 1 for the object light texture (lights
-  // dimmer), 2 for no shadow rays, 4 for no facing (reflections).
+  // dimmer), 2 for no shadow rays, 4 for no facing (reflections); with
+  // RAY_REFLECT, 8 to leave the cube map to the reflection trace and
+  // write the reflection targets instead.
   // z: 1 for transparent draws.
   // w: with kRayHistory, the draw's motion slot (0 static, -1 new; see
   // RendererVK::MotionSlot_).
   vec4 params;
-  // Reflection color (used when kReflect is on).
+  // Reflection color (used when kReflect is on). With params.y flag 8,
+  // w is the reflection type and cube map slot (PackReflectKind).
   vec4 reflect;
 } pc;
 
@@ -85,6 +92,12 @@ layout(location = 4) in vec3 v_world;
 #ifdef RAY_HISTORY
 // This frame's history.
 layout(location = 1) out vec4 out_history;
+#endif
+#ifdef RAY_REFLECT
+// The reflection weight and surface targets (reflect_surface.glsl);
+// zeros for no reflection.
+layout(location = 2) out vec4 out_reflect_weight;
+layout(location = 3) out vec4 out_reflect_surface;
 #endif
 
 // Whether a ray this fragment traced hit something that moved since
@@ -382,6 +395,10 @@ layout(location = 5) flat in float v_facing;
 layout(location = 0) out vec4 out_color;
 
 void main() {
+#ifdef RAY_REFLECT
+  out_reflect_weight = vec4(0.0);
+  out_reflect_surface = vec4(0.0);
+#endif
   vec4 texel = texture(color_tex, v_uv);
   // What terms added after the base color scale by: premultiplied
   // draws have a base color already scaled by alpha, so those terms
@@ -442,8 +459,32 @@ void main() {
 #endif
 
   if (kReflect) {
+#ifdef RAY_REFLECT
+    if ((int(pc.params.y) & 8) != 0) {
+      // The trace adds this later: what the cube map sample gets
+      // multiplied by, and where to look. The normal is the one that
+      // mirrors the view ray into the interpolated v_reflect, so rays
+      // that miss sample the cube map just as below, at the mip level
+      // this fragment would have used.
+      vec3 to_frag = v_world - frame.cam_pos.xyz;
+      vec3 n = normalize(v_reflect) - normalize(to_frag);
+      float n_len = length(n);
+      n = n_len > 1e-6 ? n / n_len : -normalize(to_frag);
+      out_reflect_weight = vec4(pc.reflect.rgb * add_k, pc.reflect.w);
+      out_reflect_surface =
+          vec4(OctEncode(n),
+               PackSurfaceSlot(pc.params.w,
+                               textureQueryLod(reflection_tex, v_reflect).y),
+               length(to_frag));
+    } else {
+      c += vec4(
+          pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
+          0.0);
+    }
+#else
     c += vec4(pc.reflect.rgb * texture(reflection_tex, v_reflect).rgb * add_k,
               0.0);
+#endif
   }
   c += vec4(pc.add.rgb * add_k, 0.0);
   c -= vec4(textureProj(vignette_tex, v_screen).rgb * add_k, 0.0);

@@ -63,6 +63,7 @@ namespace ballistica::base {
   X(vkCmdCopyBufferToImage)       \
   X(vkCmdCopyImage)               \
   X(vkCmdCopyImageToBuffer)       \
+  X(vkCmdDraw)                    \
   X(vkCmdDrawIndexed)             \
   X(vkCmdPipelineBarrier2)        \
   X(vkCmdPushConstants)           \

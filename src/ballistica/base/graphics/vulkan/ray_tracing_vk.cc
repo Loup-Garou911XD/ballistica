@@ -262,12 +262,18 @@ void RendererVK::CreateRayResources_() {
     }
   }
 
-  // The scene, and its instance table's rows (see ray_hit_data_vk.cc).
+  // The scene, and its instance table's rows (see ray_hit_data_vk.cc),
+  // for object draws and the reflection trace (ray_reflections_vk.cc).
   VkDescriptorSetLayoutBinding bindings[2]{};
   bindings[0].binding = 0;
   bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
   bindings[0].descriptorCount = 1;
   bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  if (reflections_supported_) {
+    bindings[0].stageFlags |= VK_SHADER_STAGE_RAYGEN_BIT_KHR
+                              | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+                              | VK_SHADER_STAGE_MISS_BIT_KHR;
+  }
   bindings[1] = bindings[0];
   bindings[1].binding = 1;
   bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -574,8 +580,13 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
   VkAccelerationStructureBuildRangeInfoKHR range{count, 0, 0, 0};
   const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = &range;
   g_rt.cmd_build(cmd, 1, &tlas_info, &range_ptr);
-  // The frame's fragment shaders trace against it.
-  MemoryBarrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+  // The frame's fragment shaders trace against it, as does the
+  // reflection trace.
+  MemoryBarrier(cmd,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                    | (reflections_supported_
+                           ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                           : VK_PIPELINE_STAGE_2_NONE),
                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 }
 

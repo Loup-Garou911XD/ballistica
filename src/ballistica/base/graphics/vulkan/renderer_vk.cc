@@ -521,9 +521,14 @@ class RendererVK::RenderTargetVK : public RenderTarget {
     renderer_->Transition(cmd, &color_,
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth_) {
+      // Ray traced reflections read sample 0 of the camera's depth.
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+      if (renderer_->reflections_supported_
+          && (renderer_->reflect_depth_sample_counts_ & samples)) {
+        usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      }
       depth_image_ =
-          renderer_->CreateImage(w, h, 1, renderer_->depth_format_,
-                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+          renderer_->CreateImage(w, h, 1, renderer_->depth_format_, usage,
                                  VK_IMAGE_ASPECT_DEPTH_BIT, 1, samples);
       renderer_->Transition(cmd, &depth_image_,
                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -1039,6 +1044,7 @@ RendererVK::~RendererVK() {
   screen_mesh_.reset();
   RunDeferredDeletes_(true);
   if (ray_tracing_) {
+    DestroyReflectionResources_();
     DestroyRayResources_();
     DestroyHistoryResources_();
     DestroyLightResources_();
@@ -1062,6 +1068,10 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, object_vert_, nullptr);
   vkDestroyShaderModule(device_, object_frag_, nullptr);
   vkDestroyShaderModule(device_, object_history_frag_, nullptr);
+  vkDestroyShaderModule(device_, object_reflect_frag_, nullptr);
+  vkDestroyShaderModule(device_, object_history_reflect_frag_, nullptr);
+  vkDestroyShaderModule(device_, reflect_combine_vert_, nullptr);
+  vkDestroyShaderModule(device_, reflect_combine_frag_, nullptr);
   vkDestroyShaderModule(device_, colorize_frag_, nullptr);
   vkDestroyShaderModule(device_, fx_vert_, nullptr);
   vkDestroyShaderModule(device_, fx_frag_, nullptr);
@@ -1533,6 +1543,19 @@ void RendererVK::FindMSAASampleCounts_() {
   history_sample_counts_ =
       device_props_.limits.framebufferColorSampleCounts
       & format_counts(kHistoryFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+  // Ray traced reflections' targets get drawn and then sampled, as does
+  // the camera target's depth (see ray_reflections_vk.cc).
+  VkImageUsageFlags reflect_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  reflect_sample_counts_ =
+      device_props_.limits.framebufferColorSampleCounts
+      & device_props_.limits.sampledImageColorSampleCounts
+      & format_counts(kReflectWeightFormat, reflect_usage)
+      & format_counts(kReflectSurfaceFormat, reflect_usage);
+  reflect_depth_sample_counts_ =
+      device_props_.limits.sampledImageDepthSampleCounts
+      & format_counts(depth_format_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                         | VK_IMAGE_USAGE_SAMPLED_BIT);
   msaa_sample_counts_.clear();
   for (int s = 2; s <= 64; s *= 2) {
     if (counts & static_cast<VkSampleCountFlags>(s)) {
@@ -1761,6 +1784,18 @@ void RendererVK::CreatePipelineObjects_() {
         make_module(kVkShaderObjectRtFrag, sizeof(kVkShaderObjectRtFrag));
     object_history_frag_ = make_module(kVkShaderObjectRtHistoryFrag,
                                        sizeof(kVkShaderObjectRtHistoryFrag));
+    if (reflections_supported_) {
+      // Ray traced reflections (see ray_reflections_vk.cc).
+      object_reflect_frag_ = make_module(kVkShaderObjectRtReflectFrag,
+                                         sizeof(kVkShaderObjectRtReflectFrag));
+      object_history_reflect_frag_ =
+          make_module(kVkShaderObjectRtHistoryReflectFrag,
+                      sizeof(kVkShaderObjectRtHistoryReflectFrag));
+      reflect_combine_vert_ = make_module(kVkShaderReflectCombineVert,
+                                          sizeof(kVkShaderReflectCombineVert));
+      reflect_combine_frag_ = make_module(kVkShaderReflectCombineFrag,
+                                          sizeof(kVkShaderReflectCombineFrag));
+    }
   } else {
     object_vert_ =
         make_module(kVkShaderObjectVert, sizeof(kVkShaderObjectVert));
@@ -2518,6 +2553,7 @@ void RendererVK::BeginFrameIfNeeded_() {
   dynamic_state_dirty_ = true;
   if (ray_tracing_) {
     BeginHistoryFrame_();
+    BeginReflectionFrame_();
   }
 }
 
@@ -2530,6 +2566,7 @@ void RendererVK::EndFrame_() {
   FrameResources& frame = frames_[frame_slot_];
   if (ray_tracing_) {
     EndHistoryFrame_();
+    EndReflectionFrame_();
   }
   // Each frame's main view says again (see SetViewLights).
   lights_active_ = false;
@@ -2769,8 +2806,11 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
 
   // Ray tracing history, on the main view's world target: cleared to
   // "nothing here" the first time in a frame, then kept.
-  VkRenderingAttachmentInfo atts[2] = {
-      color_att, {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}};
+  VkRenderingAttachmentInfo atts[4] = {
+      color_att,
+      {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
+      {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
+      {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}};
   ImageVK* history = ray_tracing_
                          ? HistoryAttachment_(target, color, target->samples())
                          : nullptr;
@@ -2792,10 +2832,35 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   }
   history_scope_ = history != nullptr;
 
+  // Ray traced reflections' targets, on the same target until this
+  // frame's trace (see ray_reflections_vk.cc); the history slot stays
+  // empty without history.
+  ImageVK* reflect[2]{};
+  reflect_scope_ = reflections_active_ && !reflect_traced_
+                   && ReflectionAttachments_(target, color, target->samples(),
+                                             &reflect[0], &reflect[1]);
+  if (reflect_scope_) {
+    for (int i = 0; i < 2; i++) {
+      ImageVK* image = reflect[i];
+      if (image->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        AttachmentBarrier_(image);
+      } else {
+        Transition(cmd_, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      }
+      VkRenderingAttachmentInfo& att = atts[2 + i];
+      att.imageView = image->view;
+      att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      att.loadOp = reflect_cleared_ ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                    : VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
+    reflect_cleared_ = true;
+  }
+
   VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
   info.renderArea = {{0, 0}, {color->width, color->height}};
   info.layerCount = 1;
-  info.colorAttachmentCount = history_scope_ ? 2 : 1;
+  info.colorAttachmentCount = reflect_scope_ ? 4 : history_scope_ ? 2 : 1;
   info.pColorAttachments = atts;
   if (depth != nullptr) {
     info.pDepthAttachment = &depth_att;
@@ -2815,6 +2880,7 @@ void RendererVK::EndRendering_() {
   g_vk.cmd_end_rendering(cmd_);
   rendering_active_ = false;
   history_scope_ = false;
+  reflect_scope_ = false;
   if (current_target_ != nullptr && !current_target_->is_screen()
       && current_target_->samples() == VK_SAMPLE_COUNT_1_BIT) {
     MakeReadable_(current_target_);
@@ -2921,11 +2987,14 @@ void RendererVK::ScissorPop_() {
 
 // Pipeline cache key: layout (4 bits), blend (2), lines (1), program
 // (4), the color and depth formats (16 each), the feature bits (7), the
-// sample count's log2 (3) and whether there's a history attachment (1).
+// sample count's log2 (3), whether there's a history attachment (1) and
+// whether there are reflection targets (1). Bit 63 is left for
+// ReflectCombinePipeline_'s keys.
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
                         VkFormat depth_format, VkSampleCountFlagBits samples,
-                        bool history, uint32_t features) -> uint64_t {
+                        bool history, bool reflect, uint32_t features)
+    -> uint64_t {
   uint64_t samples_log2 = 0;
   while ((1u << samples_log2) < static_cast<uint32_t>(samples)) {
     samples_log2++;
@@ -2938,7 +3007,8 @@ static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
          | (static_cast<uint64_t>(color_format) << 11)
          | (static_cast<uint64_t>(depth_format) << 27)
          | (static_cast<uint64_t>(features) << 43) | (samples_log2 << 51)
-         | (static_cast<uint64_t>(history) << 54);
+         | (static_cast<uint64_t>(history) << 54)
+         | (static_cast<uint64_t>(reflect) << 55);
 }
 
 // Vertex input for a layout with position and uv interleaved in one
@@ -2957,7 +3027,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
                               VertexLayout layout, BlendMode blend, bool lines,
                               VkFormat color_format, VkFormat depth_format,
                               VkSampleCountFlagBits samples, bool history,
-                              uint32_t features) -> VkPipeline {
+                              bool reflect, uint32_t features) -> VkPipeline {
   auto i = pipelines_.find(key);
   if (i != pipelines_.end()) {
     return i->second;
@@ -3093,15 +3163,25 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   }
   // The history attachment (see ray_history_vk.cc) only takes writes
   // from draws that make history.
-  VkPipelineColorBlendAttachmentState blend_atts[2] = {blend_att, {}};
+  VkPipelineColorBlendAttachmentState blend_atts[4] = {blend_att, {}, {}, {}};
+  constexpr VkColorComponentFlags kRGBA =
+      VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+      | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
   if (features & kObjectRayHistory) {
-    blend_atts[1].colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
-        | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blend_atts[1].colorWriteMask = kRGBA;
+  }
+  // The reflection targets (see ray_reflections_vk.cc) take writes from
+  // opaque object draws, the only ones whose shader writes them (zeros
+  // where a draw doesn't reflect); others leave them be, which the
+  // trace notices by depth.
+  bool reflect_writes =
+      reflect && program == Program::kObject && blend == BlendMode::kNone;
+  if (reflect_writes) {
+    blend_atts[2].colorWriteMask = blend_atts[3].colorWriteMask = kRGBA;
   }
   VkPipelineColorBlendStateCreateInfo cb{
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  cb.attachmentCount = history ? 2 : 1;
+  cb.attachmentCount = reflect ? 4 : history ? 2 : 1;
   cb.pAttachments = blend_atts;
 
   VkDynamicState dynamic_states[] = {
@@ -3124,8 +3204,13 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       break;
     case Program::kObject:
       vert = object_vert_;
-      frag =
-          (features & kObjectRayHistory) ? object_history_frag_ : object_frag_;
+      if (reflect) {
+        frag = (features & kObjectRayHistory) ? object_history_reflect_frag_
+                                              : object_reflect_frag_;
+      } else {
+        frag = (features & kObjectRayHistory) ? object_history_frag_
+                                              : object_frag_;
+      }
       break;
     case Program::kColorize:
       frag = colorize_frag_;
@@ -3184,8 +3269,12 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
 
   VkPipelineRenderingCreateInfo rendering{
       VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-  VkFormat color_formats[2] = {color_format, kHistoryFormat};
-  rendering.colorAttachmentCount = history ? 2 : 1;
+  // Without history, a scope with reflection targets leaves the history
+  // slot empty.
+  VkFormat color_formats[4] = {color_format,
+                               history ? kHistoryFormat : VK_FORMAT_UNDEFINED,
+                               kReflectWeightFormat, kReflectSurfaceFormat};
+  rendering.colorAttachmentCount = cb.attachmentCount;
   rendering.pColorAttachmentFormats = color_formats;
   rendering.depthAttachmentFormat = depth_format;
 
@@ -3234,8 +3323,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   float motion_slot = 0.0f;
   // Only the main view's world goes into the scene (texture views have
   // their own worlds around the origin), and not its mirrored copy.
-  if (ray_features_ != 0 && program == Program::kObject && pass_ != nullptr
-      && pass_->type() == RenderPass::Type::kBeautyPass
+  // Reflection rays trace it too.
+  if ((ray_features_ != 0 || reflections_active_) && program == Program::kObject
+      && pass_ != nullptr && pass_->type() == RenderPass::Type::kBeautyPass
       && view_data() == main_view_data() && !drawing_reflection()) {
     features |= ray_features_;
     // Opaque triangles go into the scene too (see MeshDataVK::Draw).
@@ -3271,14 +3361,30 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   } else {
     features &= ~kObjectRayLights;
   }
-  uint64_t key = PipelineKey(
-      static_cast<int>(program), layout, static_cast<int>(material_.blend),
-      lines, color_format, depth_format, samples, history_scope_, features);
+  // Opaque reflecting object draws of the main view's world, in a scope
+  // with the reflection targets, leave their cube map to the trace (see
+  // ray_reflections_vk.cc); not its mirrored copy. Cube maps without a
+  // bindless slot (none left) keep theirs.
+  bool reflect_trace =
+      reflect_scope_ && !reflect_traced_ && program == Program::kObject
+      && (features & kObjectReflect) && material_.blend == BlendMode::kNone
+      && !lines && view_data() == main_view_data() && !drawing_reflection()
+      && (material_.texture_slots[kReflectionSlot] != 0
+          || material_.sets[kReflectionSlot] == white_cube_set_);
+  if (reflect_trace) {
+    NoteReflectionView_(material_.world_space
+                            ? kMatrix44fIdentity
+                            : g_base->graphics_server->GetModelWorldMatrix());
+  }
+  uint64_t key = PipelineKey(static_cast<int>(program), layout,
+                             static_cast<int>(material_.blend), lines,
+                             color_format, depth_format, samples,
+                             history_scope_, reflect_scope_, features);
   if (key != bound_pipeline_key_) {
-    vkCmdBindPipeline(
-        cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        GetPipeline_(key, program, layout, material_.blend, lines, color_format,
-                     depth_format, samples, history_scope_, features));
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      GetPipeline_(key, program, layout, material_.blend, lines,
+                                   color_format, depth_format, samples,
+                                   history_scope_, reflect_scope_, features));
     bound_pipeline_key_ = key;
   }
   if (dynamic_state_dirty_) {
@@ -3368,6 +3474,13 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     // Where the shader finds this draw's motion (see MotionSlot_).
     push.extra.object.params[3] = motion_slot;
     push.extra.object.params[1] += light_flags;
+    if (reflect_trace) {
+      // See shaders/reflect_surface.glsl (PackReflectKind).
+      push.extra.object.params[1] += 8.0f;
+      push.extra.object.reflect[3] =
+          static_cast<float>(material_.reflect_type)
+          + 8.0f * static_cast<float>(material_.texture_slots[kReflectionSlot]);
+    }
     BindFrameUniforms_();
   } else if (program == Program::kSprite) {
     memcpy(push.extra.sprite.cam_orient, gs->GetCamOrientMatrix().m,
@@ -4008,6 +4121,7 @@ void RendererVK::ReadShading_(RenderCommandBuffer* buffer) {
         const TextureAsset* cube = textures[info.textures - 1];
         m.sets[kReflectionSlot] = CubeTextureSet_(cube);
         m.texture_slots[kReflectionSlot] = CubeTextureSlotFor_(cube);
+        m.reflect_type = ReflectionTypeOf_(cube);
         m.features |= kObjectReflect;
       }
     } else {
@@ -4396,6 +4510,30 @@ void RendererVK::SetDepthRange(float min, float max) {
     depth_range_max_ = max;
     ApplyViewport_();
   }
+}
+
+void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
+  // Ray traced reflections (see ray_reflections_vk.cc): the main view's
+  // opaque world is in the camera target, along with the reflection
+  // targets if this frame has them.
+  if (!reflections_active_ || !reflect_cleared_ || reflect_traced_) {
+    return;
+  }
+  // Later scopes on the target go without the targets.
+  reflect_traced_ = true;
+  auto* target = static_cast<RenderTargetVK*>(HistoryTarget_());
+  ImageVK* depth = target ? target->depth_image() : nullptr;
+  // Nothing wrote the targets: nothing to add.
+  if (depth == nullptr || !reflect_view_set_ || cmd_ == VK_NULL_HANDLE) {
+    return;
+  }
+  EndRendering_();
+  TraceReflections_(depth, target->samples(), target->content_rect());
+  // Back to drawing into the camera target, where the transparent
+  // passes carry on, starting with the traced reflections.
+  BeginRendering_(target, false, false, nullptr, false);
+  CombineReflections_(target->color_image()->format, depth->format,
+                      target->samples());
 }
 
 void RendererVK::FlipCullFace() {

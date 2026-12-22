@@ -1,0 +1,658 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Ray traced reflections for the Vulkan renderer: shiny surfaces show
+// the actual scene instead of a fixed cube map.
+//
+// With "Ray Traced Reflections" on, the main view's camera target gets
+// two more color attachments until the frame's trace: a weight target
+// and a surface target (see shaders/reflect_surface.glsl). Opaque
+// reflecting object draws there skip their cube map sample and write
+// both instead (push params.y flag 8); other opaque object draws write
+// zeros, and other programs leave them alone (write mask 0), which the
+// trace catches by comparing the surface's distance with the depth
+// buffer. Once the camera's opaque passes are done (CameraOpaqueDone),
+// a ray tracing pipeline (shaders/reflect.rgen, .rmiss, .rchit) traces
+// one ray per reflecting pixel and writes weight times the result into
+// reflect_add_, and a full-screen draw adds that to the color, before
+// the transparent passes. Under MSAA the trace reads sample 0 of the
+// targets and depth. Rays that miss show the pixel's own cube map, as
+// the draw would have. Each frame either traces or samples cube maps
+// everywhere: draws skip their cube map only in a scope that has the
+// targets, and every such scope is traced. See
+// docs/superpowers/specs/2026-12-22-rt-reflections-design.md.
+//
+// Debug: BA_VULKAN_RT_REFLECT_MISS=1 shades every ray as a miss (the
+// frame should match the cube map frame), BA_VULKAN_RT_REFLECT_DEBUG_
+// WEIGHT=1 shows the weight alone, BA_VULKAN_RT_DEBUG=reflections the
+// traced result alone.
+
+#if BA_ENABLE_VULKAN
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ballistica/base/assets/assets.h"
+#include "ballistica/base/graphics/graphics_server.h"
+#include "ballistica/base/graphics/vulkan/renderer_vk.h"
+#include "ballistica/base/graphics/vulkan/shaders_spv.h"
+#include "ballistica/core/core.h"
+#include "ballistica/core/logging/logging.h"
+#include "ballistica/core/platform/platform.h"
+#include "external/vulkan_memory_allocator/vk_mem_alloc.h"
+
+namespace ballistica::base {
+
+namespace {
+
+/// Ray generation's push constants (keep in step with reflect.rgen).
+struct ReflectTracePush {
+  float inv_view_proj[16];
+  float cam_pos[4];
+  float viewport[4];
+  float params[4];
+};
+
+/// reflect.rgen's flags (params.z).
+constexpr int kTraceMiss = 1;
+constexpr int kTraceDebugWeight = 2;
+constexpr int kTraceDebugResult = 4;
+
+/// The debug flags the environment asks for.
+auto TraceDebugFlags() -> int {
+  static const int flags = [] {
+    int out = 0;
+    auto is_on = [](const char* name) {
+      auto env = g_core->platform->GetEnv(name);
+      return env && *env != "0";
+    };
+    if (is_on("BA_VULKAN_RT_REFLECT_MISS")) {
+      out |= kTraceMiss;
+    }
+    if (is_on("BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT")) {
+      out |= kTraceDebugWeight;
+    }
+    auto debug = g_core->platform->GetEnv("BA_VULKAN_RT_DEBUG");
+    if (debug && *debug == "reflections") {
+      out |= kTraceDebugResult;
+    }
+    return out;
+  }();
+  return flags;
+}
+
+auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
+  return (value + alignment - 1) / alignment * alignment;
+}
+
+/// An image barrier between explicit stages and accesses.
+auto Barrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout from,
+             VkImageLayout to, VkPipelineStageFlags2 src_stages,
+             VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages,
+             VkAccessFlags2 dst_access) -> VkImageMemoryBarrier2 {
+  VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+  b.srcStageMask = src_stages;
+  b.srcAccessMask = src_access;
+  b.dstStageMask = dst_stages;
+  b.dstAccessMask = dst_access;
+  b.oldLayout = from;
+  b.newLayout = to;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.image = image;
+  b.subresourceRange = {aspect, 0, 1, 0, 1};
+  return b;
+}
+
+void Barriers(VkCommandBuffer cmd,
+              const std::vector<VkImageMemoryBarrier2>& barriers) {
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+  dep.pImageMemoryBarriers = barriers.data();
+  vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+constexpr VkPipelineStageFlags2 kRayStage =
+    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+constexpr VkPipelineStageFlags2 kDepthStages =
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+    | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+constexpr VkAccessFlags2 kDepthAccess =
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+    | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+constexpr VkAccessFlags2 kColorAccess =
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+    | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+}  // namespace
+
+auto RendererVK::ReflectionTypeOf_(const TextureAsset* cube) -> uint8_t {
+  // The refs themselves, not their accessors, which would log about
+  // placeholders this doesn't draw.
+  const BaseAssetSet& set = g_base->assets->base_assets();
+  const TextureAsset* types[] = {
+      set.reflection_char_ref.get(),    set.reflection_powerup_ref.get(),
+      set.reflection_soft_ref.get(),    set.reflection_sharp_ref.get(),
+      set.reflection_sharper_ref.get(), set.reflection_sharpest_ref.get()};
+  for (int i = 0; i < 6; i++) {
+    if (cube == types[i]) {
+      return static_cast<uint8_t>(i + 1);
+    }
+  }
+  return 4;
+}
+
+void RendererVK::BeginReflectionFrame_() {
+  reflect_cleared_ = reflect_traced_ = reflect_scope_ = false;
+  reflect_view_set_ = false;
+  // The targets need their own write masks, and misses need the
+  // bindless cube maps.
+  bool want = ReflectionsWanted_() && supports_independent_blend_
+              && bindless_set_ != VK_NULL_HANDLE;
+  if (want && reflect_pipeline_ == VK_NULL_HANDLE
+      && !reflect_pipeline_failed_) {
+    reflect_pipeline_failed_ = !CreateReflectionPipeline_();
+  }
+  reflections_active_ = want && reflect_pipeline_ != VK_NULL_HANDLE;
+}
+
+auto RendererVK::ReflectionAttachments_(RenderTarget* target,
+                                        const ImageVK* color,
+                                        VkSampleCountFlagBits samples,
+                                        ImageVK** weight, ImageVK** surface)
+    -> bool {
+  if (target != HistoryTarget_()) {
+    return false;
+  }
+  // The trace reads sample 0 of the targets and of depth.
+  if (samples != VK_SAMPLE_COUNT_1_BIT
+      && ((reflect_sample_counts_ & samples) == 0
+          || (reflect_depth_sample_counts_ & samples) == 0)) {
+    return false;
+  }
+  reflect_need_w_ = color->width;
+  reflect_need_h_ = color->height;
+  reflect_need_samples_ = samples;
+  // Images for a different size get replaced at the end of the frame.
+  if (reflect_weight_.image == VK_NULL_HANDLE
+      || reflect_weight_.width != color->width
+      || reflect_weight_.height != color->height
+      || reflect_weight_.samples != samples) {
+    return false;
+  }
+  *weight = &reflect_weight_;
+  *surface = &reflect_surface_;
+  return true;
+}
+
+void RendererVK::EndReflectionFrame_() {
+  uint32_t w = reflect_need_w_;
+  uint32_t h = reflect_need_h_;
+  VkSampleCountFlagBits samples = reflect_need_samples_;
+  reflect_need_w_ = reflect_need_h_ = 0;
+  reflections_active_ = false;
+  bool have = reflect_weight_.image != VK_NULL_HANDLE;
+  bool match = have && w != 0 && reflect_weight_.width == w
+               && reflect_weight_.height == h
+               && reflect_weight_.samples == samples;
+  if (match || (!have && w == 0)) {
+    return;
+  }
+  // Frames in flight may still use the old ones.
+  DestroyImageDeferred(&reflect_weight_);
+  DestroyImageDeferred(&reflect_surface_);
+  DestroyImageDeferred(&reflect_history_[0]);
+  DestroyImageDeferred(&reflect_history_[1]);
+  DestroyImageDeferred(&reflect_add_);
+  FreeTextureSetDeferred(reflect_add_set_);
+  reflect_add_set_ = VK_NULL_HANDLE;
+  if (w == 0) {
+    return;
+  }
+  // They start out undefined; the first rendering scope (targets) or
+  // trace (the rest) sets their layouts.
+  VkImageUsageFlags target_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  reflect_weight_ = CreateImage(w, h, 1, kReflectWeightFormat, target_usage,
+                                VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+  reflect_surface_ = CreateImage(w, h, 1, kReflectSurfaceFormat, target_usage,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+  VkImageUsageFlags storage_usage =
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  for (auto& image : reflect_history_) {
+    image = CreateImage(w, h, 1, kReflectResultFormat, storage_usage,
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+  }
+  reflect_add_ = CreateImage(w, h, 1, kReflectResultFormat, storage_usage,
+                             VK_IMAGE_ASPECT_COLOR_BIT);
+  reflect_add_set_ = AllocateTextureSet(
+      reflect_add_.view, GetSampler(TextureWrapping::kClamp,
+                                    TextureWrapping::kClamp, false, false));
+  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
+                       "Ray traced reflections: " + std::to_string(w) + "x"
+                           + std::to_string(h)
+                           + (samples != VK_SAMPLE_COUNT_1_BIT
+                                  ? ", " + std::to_string(samples) + " samples"
+                                  : "")
+                           + ".");
+}
+
+void RendererVK::NoteReflectionView_(const Matrix44f& model_world) {
+  if (reflect_view_set_) {
+    return;
+  }
+  auto* gs = g_base->graphics_server;
+  // GL-style world to clip, from this draw's model-view-projection.
+  reflect_view_proj_ =
+      model_world.Inverse() * gs->GetModelViewProjectionMatrix();
+  reflect_cam_ = gs->cam_pos();
+  reflect_depth_min_ = depth_range_min_;
+  reflect_depth_max_ = depth_range_max_;
+  reflect_view_set_ = true;
+}
+
+void RendererVK::TraceReflections_(ImageVK* depth,
+                                   VkSampleCountFlagBits samples,
+                                   const Rect& viewport) {
+  bool multisampled = samples != VK_SAMPLE_COUNT_1_BIT;
+  if (reflect_add_.image == VK_NULL_HANDLE) {
+    return;
+  }
+  VkDescriptorSet set = reflect_sets_[frame_slot_];
+
+  // This slot's set: nothing in flight uses it now. Written each time
+  // rather than when the views change, since a new image (the engine can
+  // replace the camera's depth whenever it likes) could reuse an old
+  // view's handle.
+  VkImageView views[4]{reflect_weight_.view, reflect_surface_.view, depth->view,
+                       reflect_add_.view};
+  VkSampler sampler = GetSampler(TextureWrapping::kClamp,
+                                 TextureWrapping::kClamp, false, false);
+  VkDescriptorImageInfo infos[4];
+  VkWriteDescriptorSet writes[4];
+  for (uint32_t i = 0; i < 4; i++) {
+    bool storage = i == 3;
+    infos[i] = {storage ? VK_NULL_HANDLE : sampler, views[i],
+                storage ? VK_IMAGE_LAYOUT_GENERAL
+                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    writes[i].dstSet = set;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType = storage
+                                   ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                   : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[i].pImageInfo = &infos[i];
+  }
+  vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
+
+  // The targets and depth, from what drew them to the trace; the result
+  // image, from last frame's combine to the trace. (Single-sample depth
+  // already went readable as the scope ended, for fragment shaders.)
+  constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  constexpr VkAccessFlags2 kSampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+  std::vector<VkImageMemoryBarrier2> before;
+  for (ImageVK* image : {&reflect_weight_, &reflect_surface_}) {
+    before.push_back(Barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                             image->layout, kRead,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             kColorAccess, kRayStage, kSampled));
+    image->layout = kRead;
+  }
+  before.push_back(
+      Barrier(depth->image, VK_IMAGE_ASPECT_DEPTH_BIT, depth->layout, kRead,
+              kDepthStages | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+              kDepthAccess, kRayStage, kSampled));
+  before.push_back(Barrier(reflect_add_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                           reflect_add_.layout, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, kSampled,
+                           kRayStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT));
+  reflect_add_.layout = VK_IMAGE_LAYOUT_GENERAL;
+  Barriers(cmd_, before);
+
+  VkPipeline pipeline = multisampled ? reflect_ms_pipeline_ : reflect_pipeline_;
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipeline);
+  VkDescriptorSet sets[3]{set, ray_frames_[frame_slot_].set, bindless_set_};
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                          reflect_layout_, 0, 3, sets, 0, nullptr);
+  ReflectTracePush push{};
+  Matrix44f inv = reflect_view_proj_.Inverse();
+  memcpy(push.inv_view_proj, inv.m, sizeof(push.inv_view_proj));
+  push.cam_pos[0] = reflect_cam_.x;
+  push.cam_pos[1] = reflect_cam_.y;
+  push.cam_pos[2] = reflect_cam_.z;
+  push.cam_pos[3] = 1.0f;
+  push.viewport[0] = viewport.l;
+  push.viewport[1] = viewport.b;
+  push.viewport[2] = viewport.width();
+  push.viewport[3] = viewport.height();
+  push.params[0] = reflect_depth_min_;
+  push.params[1] = reflect_depth_max_ - reflect_depth_min_;
+  push.params[2] = static_cast<float>(TraceDebugFlags());
+  vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
+                     sizeof(push), &push);
+  const VkStridedDeviceAddressRegionKHR* regions =
+      reflect_regions_[multisampled ? 1 : 0];
+  vkCmdTraceRaysKHR(cmd_, &regions[0], &regions[1], &regions[2], &regions[3],
+                    reflect_add_.width, reflect_add_.height, 1);
+
+  // Back where drawing expects them, after the trace's reads; the
+  // result to the combine.
+  std::vector<VkImageMemoryBarrier2> after;
+  for (ImageVK* image : {&reflect_weight_, &reflect_surface_}) {
+    after.push_back(Barrier(
+        image->image, VK_IMAGE_ASPECT_COLOR_BIT, kRead,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, kRayStage, VK_ACCESS_2_NONE,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, kColorAccess));
+    image->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  }
+  after.push_back(Barrier(depth->image, VK_IMAGE_ASPECT_DEPTH_BIT, kRead,
+                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                          kRayStage, VK_ACCESS_2_NONE, kDepthStages,
+                          kDepthAccess));
+  depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  after.push_back(Barrier(reflect_add_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                          VK_IMAGE_LAYOUT_GENERAL, kRead, kRayStage,
+                          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, kSampled));
+  reflect_add_.layout = kRead;
+  Barriers(cmd_, after);
+}
+
+void RendererVK::CombineReflections_(VkFormat color_format,
+                                     VkFormat depth_format,
+                                     VkSampleCountFlagBits samples) {
+  if (reflect_add_set_ == VK_NULL_HANDLE || !rendering_active_) {
+    return;
+  }
+  int debug = TraceDebugFlags();
+  bool overwrite = (debug & (kTraceDebugWeight | kTraceDebugResult)) != 0;
+  VkPipeline pipeline = ReflectCombinePipeline_(
+      color_format, depth_format, samples, history_scope_, overwrite);
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  // Its static state (no depth test, no culling) replaces the dynamic
+  // state drawing sets; the next draw sets that again.
+  bound_pipeline_key_ = kNoPipeline;
+  dynamic_state_dirty_ = true;
+  if (bound_sets_[kColorSlot] != reflect_add_set_) {
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipeline_layout_, kColorSlot, 1, &reflect_add_set_,
+                            0, nullptr);
+    bound_sets_[kColorSlot] = reflect_add_set_;
+  }
+  vkCmdDraw(cmd_, 3, 1, 0, 0);
+  stats()->draw_calls++;
+}
+
+auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
+                                         VkFormat depth_format,
+                                         VkSampleCountFlagBits samples,
+                                         bool history, bool overwrite)
+    -> VkPipeline {
+  // Bit 63 keeps these apart from PipelineKey's keys.
+  uint64_t key = (uint64_t{1} << 63) | static_cast<uint64_t>(color_format)
+                 | (static_cast<uint64_t>(depth_format) << 16)
+                 | (static_cast<uint64_t>(samples) << 32)
+                 | (static_cast<uint64_t>(history) << 40)
+                 | (static_cast<uint64_t>(overwrite) << 41);
+  auto i = pipelines_.find(key);
+  if (i != pipelines_.end()) {
+    return i->second;
+  }
+  VkPipelineVertexInputStateCreateInfo vinput{
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo assembly{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo viewport{
+      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  viewport.viewportCount = 1;
+  viewport.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo raster{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  raster.polygonMode = VK_POLYGON_MODE_FILL;
+  raster.lineWidth = 1.0f;
+  VkPipelineMultisampleStateCreateInfo ms{
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  ms.rasterizationSamples = samples;
+  VkPipelineDepthStencilStateCreateInfo ds{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  // Added onto color only (alpha and history stay as they are).
+  VkPipelineColorBlendAttachmentState atts[2]{};
+  atts[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                           | VK_COLOR_COMPONENT_B_BIT;
+  if (!overwrite) {
+    atts[0].blendEnable = VK_TRUE;
+    atts[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    atts[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    atts[0].colorBlendOp = VK_BLEND_OP_ADD;
+    atts[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    atts[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    atts[0].alphaBlendOp = VK_BLEND_OP_ADD;
+  }
+  VkPipelineColorBlendStateCreateInfo cb{
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  cb.attachmentCount = history ? 2 : 1;
+  cb.pAttachments = atts;
+  VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                     VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dyn{
+      VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  dyn.dynamicStateCount = static_cast<uint32_t>(std::size(dynamic_states));
+  dyn.pDynamicStates = dynamic_states;
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  stages[0].sType = stages[1].sType =
+      VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = reflect_combine_vert_;
+  stages[0].pName = "main";
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module = reflect_combine_frag_;
+  stages[1].pName = "main";
+  VkFormat color_formats[2] = {color_format, kHistoryFormat};
+  VkPipelineRenderingCreateInfo rendering{
+      VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+  rendering.colorAttachmentCount = cb.attachmentCount;
+  rendering.pColorAttachmentFormats = color_formats;
+  rendering.depthAttachmentFormat = depth_format;
+  VkGraphicsPipelineCreateInfo info{
+      VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  info.pNext = &rendering;
+  info.stageCount = 2;
+  info.pStages = stages;
+  info.pVertexInputState = &vinput;
+  info.pInputAssemblyState = &assembly;
+  info.pViewportState = &viewport;
+  info.pRasterizationState = &raster;
+  info.pMultisampleState = &ms;
+  info.pDepthStencilState = &ds;
+  info.pColorBlendState = &cb;
+  info.pDynamicState = &dyn;
+  info.layout = pipeline_layout_;
+  VkPipeline pipeline{};
+  BA_VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info,
+                                        nullptr, &pipeline));
+  pipelines_[key] = pipeline;
+  return pipeline;
+}
+
+auto RendererVK::CreateReflectionPipeline_() -> bool {
+  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+  VkPhysicalDeviceProperties2 p2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  p2.pNext = &rtp;
+  vkGetPhysicalDeviceProperties2(physical_device_, &p2);
+  if (rtp.maxRayRecursionDepth < 1 || rtp.shaderGroupHandleSize == 0) {
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
+                         "Ray traced reflections: no usable ray tracing"
+                         " pipelines.");
+    return false;
+  }
+
+  // Set 0: the weight, surface and depth to read, and the result to
+  // write; set 1: the scene (the ray set); set 2: the bindless textures.
+  VkDescriptorSetLayoutBinding bindings[4]{};
+  for (uint32_t b = 0; b < 4; b++) {
+    bindings[b].binding = b;
+    bindings[b].descriptorType =
+        b == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+               : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[b].descriptorCount = 1;
+    bindings[b].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+  }
+  VkDescriptorSetLayoutCreateInfo linfo{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  linfo.bindingCount = 4;
+  linfo.pBindings = bindings;
+  BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
+                                          &reflect_set_layout_));
+  VkDescriptorPoolSize psizes[2]{
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kFramesInFlight},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFramesInFlight}};
+  VkDescriptorPoolCreateInfo poolinfo{
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  poolinfo.maxSets = kFramesInFlight;
+  poolinfo.poolSizeCount = 2;
+  poolinfo.pPoolSizes = psizes;
+  BA_VK_CHECK(
+      vkCreateDescriptorPool(device_, &poolinfo, nullptr, &reflect_pool_));
+  for (auto& set : reflect_sets_) {
+    VkDescriptorSetAllocateInfo ainfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ainfo.descriptorPool = reflect_pool_;
+    ainfo.descriptorSetCount = 1;
+    ainfo.pSetLayouts = &reflect_set_layout_;
+    BA_VK_CHECK(vkAllocateDescriptorSets(device_, &ainfo, &set));
+  }
+  VkDescriptorSetLayout layouts[3]{reflect_set_layout_, ray_set_layout_,
+                                   bindless_layout_};
+  VkPushConstantRange range{VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
+                            sizeof(ReflectTracePush)};
+  VkPipelineLayoutCreateInfo plinfo{
+      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  plinfo.setLayoutCount = 3;
+  plinfo.pSetLayouts = layouts;
+  plinfo.pushConstantRangeCount = 1;
+  plinfo.pPushConstantRanges = &range;
+  BA_VK_CHECK(
+      vkCreatePipelineLayout(device_, &plinfo, nullptr, &reflect_layout_));
+
+  auto make_module = [this](const uint32_t* code, size_t size) {
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = size;
+    info.pCode = code;
+    VkShaderModule m{};
+    BA_VK_CHECK(vkCreateShaderModule(device_, &info, nullptr, &m));
+    return m;
+  };
+  VkShaderModule rgen[2]{
+      make_module(kVkShaderReflectRgen, sizeof(kVkShaderReflectRgen)),
+      make_module(kVkShaderReflectMsRgen, sizeof(kVkShaderReflectMsRgen))};
+  VkShaderModule rmiss =
+      make_module(kVkShaderReflectRmiss, sizeof(kVkShaderReflectRmiss));
+  VkShaderModule rchit =
+      make_module(kVkShaderReflectRchit, sizeof(kVkShaderReflectRchit));
+
+  // Groups: ray generation 0, miss 1, hit group 2 (closest hit).
+  constexpr uint32_t kGroups = 3;
+  VkDeviceSize handle_size = rtp.shaderGroupHandleSize;
+  VkDeviceSize base_align = std::max<VkDeviceSize>(
+      1,
+      std::max(rtp.shaderGroupBaseAlignment, rtp.shaderGroupHandleAlignment));
+  VkDeviceSize region = AlignUp(handle_size, base_align);
+  for (int variant = 0; variant < 2; variant++) {
+    VkPipelineShaderStageCreateInfo stages[3]{};
+    VkShaderStageFlagBits stage_bits[3]{VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                                        VK_SHADER_STAGE_MISS_BIT_KHR,
+                                        VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
+    VkShaderModule modules[3]{rgen[variant], rmiss, rchit};
+    for (int s = 0; s < 3; s++) {
+      stages[s].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      stages[s].stage = stage_bits[s];
+      stages[s].module = modules[s];
+      stages[s].pName = "main";
+    }
+    VkRayTracingShaderGroupCreateInfoKHR groups[kGroups]{};
+    for (uint32_t g = 0; g < kGroups; g++) {
+      groups[g].sType =
+          VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+      groups[g].generalShader = VK_SHADER_UNUSED_KHR;
+      groups[g].closestHitShader = VK_SHADER_UNUSED_KHR;
+      groups[g].anyHitShader = VK_SHADER_UNUSED_KHR;
+      groups[g].intersectionShader = VK_SHADER_UNUSED_KHR;
+    }
+    groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+    groups[0].generalShader = 0;
+    groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+    groups[1].generalShader = 1;
+    groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+    groups[2].closestHitShader = 2;
+    VkRayTracingPipelineCreateInfoKHR info{
+        VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+    info.stageCount = 3;
+    info.pStages = stages;
+    info.groupCount = kGroups;
+    info.pGroups = groups;
+    // The sun shadow ray for a hit comes from ray generation later, so
+    // shaders never trace from a hit.
+    info.maxPipelineRayRecursionDepth = 1;
+    info.layout = reflect_layout_;
+    VkPipeline* out = variant == 0 ? &reflect_pipeline_ : &reflect_ms_pipeline_;
+    BA_VK_CHECK(vkCreateRayTracingPipelinesKHR(
+        device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, out));
+
+    // Each group's handle at the start of its own aligned region.
+    std::vector<uint8_t> handles(kGroups * handle_size);
+    BA_VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(
+        device_, *out, 0, kGroups, handles.size(), handles.data()));
+    BufferVK& sbt = reflect_sbt_[variant];
+    sbt = CreateBuffer(kGroups * region + base_align,
+                       VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+                           | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                       nullptr);
+    VkDeviceAddress address = BufferAddress_(sbt);
+    VkDeviceAddress start = AlignUp(address, base_align);
+    for (uint32_t g = 0; g < kGroups; g++) {
+      memcpy(static_cast<uint8_t*>(sbt.mapped) + (start - address) + g * region,
+             handles.data() + g * handle_size, handle_size);
+    }
+    vmaFlushAllocation(allocator_, sbt.allocation, 0, VK_WHOLE_SIZE);
+    VkStridedDeviceAddressRegionKHR* regions = reflect_regions_[variant];
+    // Ray generation's size must equal its stride.
+    regions[0] = {start, region, region};
+    regions[1] = {start + region, region, region};
+    regions[2] = {start + 2 * region, region, region};
+    regions[3] = {};
+  }
+  for (VkShaderModule m : {rgen[0], rgen[1], rmiss, rchit}) {
+    vkDestroyShaderModule(device_, m, nullptr);
+  }
+  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
+                       "Ray traced reflections: pipeline ready.");
+  return true;
+}
+
+void RendererVK::DestroyReflectionResources_() {
+  DestroyImageNow(&reflect_weight_);
+  DestroyImageNow(&reflect_surface_);
+  DestroyImageNow(&reflect_history_[0]);
+  DestroyImageNow(&reflect_history_[1]);
+  DestroyImageNow(&reflect_add_);
+  for (auto& sbt : reflect_sbt_) {
+    DestroyBufferNow(&sbt);
+  }
+  if (reflect_pipeline_ != VK_NULL_HANDLE) {
+    vkDestroyPipeline(device_, reflect_pipeline_, nullptr);
+  }
+  if (reflect_ms_pipeline_ != VK_NULL_HANDLE) {
+    vkDestroyPipeline(device_, reflect_ms_pipeline_, nullptr);
+  }
+  vkDestroyPipelineLayout(device_, reflect_layout_, nullptr);
+  vkDestroyDescriptorPool(device_, reflect_pool_, nullptr);
+  vkDestroyDescriptorSetLayout(device_, reflect_set_layout_, nullptr);
+}
+
+}  // namespace ballistica::base
+
+#endif  // BA_ENABLE_VULKAN

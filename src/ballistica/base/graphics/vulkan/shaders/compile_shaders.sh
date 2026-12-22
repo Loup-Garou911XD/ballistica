@@ -49,6 +49,22 @@ trap 'rm -rf "$TMP"' EXIT
   # ray_history_vk.cc).
   emit object.frag kVkShaderObjectRtHistoryFrag --target-env=vulkan1.2 \
     -DRAY_QUERY -DRAY_HISTORY
+  # And with the reflection targets (outputs 2 and 3; see
+  # ray_reflections_vk.cc), without and with history.
+  emit object.frag kVkShaderObjectRtReflectFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_REFLECT
+  emit object.frag kVkShaderObjectRtHistoryReflectFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_HISTORY -DRAY_REFLECT
+  # The reflection trace's ray tracing pipeline; ray generation reads
+  # multisampled targets in its MULTISAMPLE build.
+  emit reflect.rgen kVkShaderReflectRgen --target-env=vulkan1.2 \
+    -fshader-stage=rgen
+  emit reflect.rgen kVkShaderReflectMsRgen --target-env=vulkan1.2 \
+    -fshader-stage=rgen -DMULTISAMPLE
+  emit reflect.rmiss kVkShaderReflectRmiss --target-env=vulkan1.2 \
+    -fshader-stage=rmiss
+  emit reflect.rchit kVkShaderReflectRchit --target-env=vulkan1.2 \
+    -fshader-stage=rchit
   echo ""
   echo "}  // namespace ballistica::base"
   echo ""

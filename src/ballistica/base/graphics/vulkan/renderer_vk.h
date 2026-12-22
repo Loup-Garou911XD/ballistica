@@ -137,7 +137,7 @@ class RendererVK : public Renderer {
   auto SupportsRayTracedReflections() -> bool override {
     return reflections_supported_;
   }
-  void CameraOpaqueDone(FrameDef* frame_def) override {}
+  void CameraOpaqueDone(FrameDef* frame_def) override;
 
   /// Where vertex data for a draw comes from. Each of our mesh types
   /// stores its vertices in one of these arrangements.
@@ -389,6 +389,13 @@ class RendererVK : public Renderer {
   /// Motion matrices a frame can hold (see MotionSlot_).
   static constexpr uint32_t kMaxMotionSlots = 4096;
   static constexpr VkFormat kHistoryFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+  /// Ray traced reflections' targets (see ray_reflections_vk.cc).
+  static constexpr VkFormat kReflectWeightFormat =
+      VK_FORMAT_R16G16B16A16_SFLOAT;
+  static constexpr VkFormat kReflectSurfaceFormat =
+      VK_FORMAT_R32G32B32A32_SFLOAT;
+  static constexpr VkFormat kReflectResultFormat =
+      VK_FORMAT_R16G16B16A16_SFLOAT;
 
   struct Material {
     Program program{Program::kSimple};
@@ -410,6 +417,9 @@ class RendererVK : public Renderer {
     bool world_space{};
     /// Which optional parts the program uses (kObjectReflect and so on).
     uint32_t features{};
+    /// With kObjectReflect: the reflection type (1 char, 2 powerup, 3
+    /// soft, 4 sharp, 5 sharper, 6 sharpest; see ReflectionTypeOf_).
+    uint8_t reflect_type{};
     /// The program's push constants past color. For the object program
     /// the light/shadow matrix is filled in at draw time.
     PushConstants::Extra extra{};
@@ -689,7 +699,40 @@ class RendererVK : public Renderer {
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
                     VkFormat depth_format, VkSampleCountFlagBits samples,
-                    bool history, uint32_t features) -> VkPipeline;
+                    bool history, bool reflect, uint32_t features)
+      -> VkPipeline;
+  // Ray traced reflections (ray_reflections_vk.cc).
+  void DestroyReflectionResources_();
+  /// Frame start: decide whether this frame traces reflections
+  /// (reflections_active_).
+  void BeginReflectionFrame_();
+  /// Frame end: (re)create or drop the targets for what this frame
+  /// wanted.
+  void EndReflectionFrame_();
+  /// The reflection weight and surface images a rendering scope on
+  /// `target` attaches (as its third and fourth color attachments), or
+  /// false for none.
+  auto ReflectionAttachments_(RenderTarget* target, const ImageVK* color,
+                              VkSampleCountFlagBits samples, ImageVK** weight,
+                              ImageVK** surface) -> bool;
+  /// For a draw writing the reflection targets: note the main view's
+  /// camera, once a frame, for the trace to rebuild positions with.
+  void NoteReflectionView_(const Matrix44f& model_world);
+  /// Trace into reflect_add_, reading the targets and `depth` (the
+  /// camera target's, drawn through `viewport`), outside rendering.
+  void TraceReflections_(ImageVK* depth, VkSampleCountFlagBits samples,
+                         const Rect& viewport);
+  /// Add reflect_add_ to the color of the camera target's rendering
+  /// scope, which must be active.
+  void CombineReflections_(VkFormat color_format, VkFormat depth_format,
+                           VkSampleCountFlagBits samples);
+  auto CreateReflectionPipeline_() -> bool;
+  auto ReflectCombinePipeline_(VkFormat color_format, VkFormat depth_format,
+                               VkSampleCountFlagBits samples, bool history,
+                               bool overwrite) -> VkPipeline;
+  /// Which built-in reflection a cube map is (1-6; 4, sharp, for any
+  /// other cube map).
+  auto ReflectionTypeOf_(const TextureAsset* cube) -> uint8_t;
   /// Resolve a multisampled target into a same-size single-sample one,
   /// color averaged and (optionally) depth from sample 0, in an empty
   /// rendering scope (a transfer can't resolve depth).
@@ -815,6 +858,10 @@ class RendererVK : public Renderer {
   std::vector<int> msaa_sample_counts_;
   /// Sample counts kHistoryFormat attachments allow.
   VkSampleCountFlags history_sample_counts_{};
+  /// Sample counts the reflection targets allow (attached and sampled),
+  /// and that the depth format allows sampled.
+  VkSampleCountFlags reflect_sample_counts_{};
+  VkSampleCountFlags reflect_depth_sample_counts_{};
   /// What the camera's MSAA target uses; 1 for none (see
   /// UpdateMSAAEnabled_).
   VkSampleCountFlagBits msaa_samples_{VK_SAMPLE_COUNT_1_BIT};
@@ -896,6 +943,12 @@ class RendererVK : public Renderer {
   VkShaderModule object_frag_{};
   /// The ray tracing build with history (kObjectRayHistory).
   VkShaderModule object_history_frag_{};
+  /// Ray tracing builds writing the reflection targets, without and
+  /// with history (see ray_reflections_vk.cc).
+  VkShaderModule object_reflect_frag_{};
+  VkShaderModule object_history_reflect_frag_{};
+  VkShaderModule reflect_combine_vert_{};
+  VkShaderModule reflect_combine_frag_{};
   VkShaderModule colorize_frag_{};
   VkShaderModule fx_vert_{};
   VkShaderModule fx_frag_{};
@@ -922,6 +975,50 @@ class RendererVK : public Renderer {
     return reflections_supported_ && ray_settings_.reflections && ray_tracing_;
   }
   bool reflections_on_{};
+  // Ray traced reflections; see ray_reflections_vk.cc.
+  /// This frame writes the reflection targets and traces.
+  bool reflections_active_{};
+  /// The reflection targets have been cleared this frame.
+  bool reflect_cleared_{};
+  /// This frame's trace is done (later scopes don't attach the targets).
+  bool reflect_traced_{};
+  /// The current rendering scope has the reflection targets.
+  bool reflect_scope_{};
+  /// A draw wrote the targets this frame, and the camera it noted.
+  bool reflect_view_set_{};
+  Matrix44f reflect_view_proj_;
+  Vector3f reflect_cam_{};
+  float reflect_depth_min_{};
+  float reflect_depth_max_{1.0f};
+  /// Per pixel: weight (rgb) and reflection type and cube map slot (a);
+  /// normal, motion slot and cube map mip level, and camera distance
+  /// (see shaders/reflect_surface.glsl). Multisampled like the camera
+  /// target.
+  ImageVK reflect_weight_;
+  ImageVK reflect_surface_;
+  /// Smoothed results (rgb, frames in a), ping-ponged; not read yet.
+  ImageVK reflect_history_[2];
+  /// Weight times the traced result, which the combine adds.
+  ImageVK reflect_add_;
+  /// reflect_add_ in a texture set, for the combine.
+  VkDescriptorSet reflect_add_set_{};
+  uint32_t reflect_need_w_{};
+  uint32_t reflect_need_h_{};
+  VkSampleCountFlagBits reflect_need_samples_{VK_SAMPLE_COUNT_1_BIT};
+  /// The trace's own descriptor set (targets, depth, result), one per
+  /// frame slot.
+  VkDescriptorSetLayout reflect_set_layout_{};
+  VkDescriptorPool reflect_pool_{};
+  VkDescriptorSet reflect_sets_[kFramesInFlight]{};
+  VkPipelineLayout reflect_layout_{};
+  /// Groups: ray generation 0, miss 1, hit group 2. The second reads
+  /// multisampled targets.
+  VkPipeline reflect_pipeline_{};
+  VkPipeline reflect_ms_pipeline_{};
+  /// Shader binding tables, one per pipeline, and their regions.
+  BufferVK reflect_sbt_[2];
+  VkStridedDeviceAddressRegionKHR reflect_regions_[2][4]{};
+  bool reflect_pipeline_failed_{};
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
   RayTracingSettings ray_settings_;
