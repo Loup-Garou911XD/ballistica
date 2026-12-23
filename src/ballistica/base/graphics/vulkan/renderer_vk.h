@@ -753,10 +753,13 @@ class RendererVK : public Renderer {
   /// scope, which must be active.
   void CombineReflections_(VkFormat color_format, VkFormat depth_format,
                            VkSampleCountFlagBits samples);
-  /// Create the trace's pipelines and what they use; logs why and
-  /// returns false, with nothing left behind, if the driver can't.
-  auto CreateReflectionPipeline_() -> bool;
-  void DestroyReflectionPipeline_();
+  /// The trace's pipeline for multisampled targets or for others, created
+  /// when first asked for; null if the driver can't (which gets logged
+  /// once).
+  auto ReflectionPipeline_(bool multisampled) -> VkPipeline;
+  /// The descriptor sets and layout both share.
+  void CreateReflectionLayout_();
+  void DestroyReflectionPipelines_();
   auto ReflectCombinePipeline_(VkFormat color_format, VkFormat depth_format,
                                VkSampleCountFlagBits samples, bool history,
                                bool overwrite) -> VkPipeline;
@@ -1079,13 +1082,12 @@ class RendererVK : public Renderer {
   VkDescriptorSet reflect_sets_[kFramesInFlight]{};
   VkPipelineLayout reflect_layout_{};
   /// Groups: ray generation 0, miss 1, hit group 2. The second reads
-  /// multisampled targets.
-  VkPipeline reflect_pipeline_{};
-  VkPipeline reflect_ms_pipeline_{};
+  /// multisampled targets. See ReflectionPipeline_.
+  VkPipeline reflect_pipelines_[2]{};
   /// Shader binding tables, one per pipeline, and their regions.
   BufferVK reflect_sbt_[2];
   VkStridedDeviceAddressRegionKHR reflect_regions_[2][4]{};
-  bool reflect_pipeline_failed_{};
+  bool reflect_pipeline_failed_[2]{};
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
   RayTracingSettings ray_settings_;

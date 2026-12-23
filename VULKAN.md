@@ -1066,6 +1066,10 @@ differs from it:
   surface. That share is an average, so outlines aren't quite as smooth
   as with reflections off (one edge strayed 0.109 pixels from a smooth
   curve, against 0.086).
+- The trace has one pipeline for MSAA and one without, each created by
+  the first frame that needs it: about half a second if the driver has
+  nothing cached, else around 10 ms. If the driver can't create one, that
+  mode keeps its cube maps.
 - Each frame either traces or samples cube maps everywhere. The first
   frame after switching it on, a resize or an MSAA change still samples
   cube maps, while the targets get made.
