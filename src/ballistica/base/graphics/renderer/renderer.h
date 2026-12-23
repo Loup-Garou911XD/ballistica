@@ -14,6 +14,7 @@
 #include "ballistica/base/graphics/renderer/render_target.h"
 #include "ballistica/base/graphics/renderer/render_view_renderer_data.h"
 #include "ballistica/base/graphics/support/frame_def.h"
+#include "ballistica/base/graphics/support/graphics_settings.h"
 #include "ballistica/base/graphics/support/render_command_buffer.h"
 #include "ballistica/shared/foundation/object.h"
 #include "ballistica/shared/math/vector3f.h"
@@ -97,6 +98,10 @@ class Renderer {
   /// lights alone, 4 traced reflections alone. Graphics context only.
   virtual void SetDebugView(int view) {}
   static constexpr int kDebugViewReflections = 4;
+
+  /// Override how ray tracing looks, for renderers that do any. Values are
+  /// in range already. Graphics context only.
+  virtual void SetLook(const RenderLook& look) {}
 
   /// Turn GPU frame timing (the part of BA_RENDER_PROFILE the renderer
   /// does) on or off, for renderers that can. Graphics context only.

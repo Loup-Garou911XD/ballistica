@@ -2728,6 +2728,88 @@ static PyMethodDef PySetRendererDebugViewDef = {
     ":meta private:",
 };
 
+// --------------------------- get_renderer_look -------------------------------
+
+static auto PyGetRendererLook(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  const RenderLook& look = g_base->graphics->render_look();
+  PythonRef sun_height(Py_None, PythonRef::kAcquire);
+  if (look.sun_height) {
+    sun_height.Steal(PyFloat_FromDouble(*look.sun_height));
+  }
+  return Py_BuildValue("{sOsfsfsfsf}", "sun_height", sun_height.get(),
+                       "sun_direction", look.sun_direction, "shininess",
+                       look.shininess, "powerup_shine", look.powerup_shine,
+                       "blur", look.blur);
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRendererLookDef = {
+    "get_renderer_look",             // name
+    (PyCFunction)PyGetRendererLook,  // method
+    METH_NOARGS,                     // flags
+
+    "get_renderer_look() -> dict[str, Any]\n"
+    "\n"
+    "The values in use, by :func:`set_renderer_look()`'s argument names.\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- set_renderer_look -------------------------------
+
+static auto PySetRendererLook(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  RenderLook look;
+  PyObject* sun_height_obj{Py_None};
+  static const char* kwlist[] = {"sun_height",    "sun_direction", "shininess",
+                                 "powerup_shine", "blur",          nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "|Offff",
+                                   const_cast<char**>(kwlist), &sun_height_obj,
+                                   &look.sun_direction, &look.shininess,
+                                   &look.powerup_shine, &look.blur)) {
+    return nullptr;
+  }
+  if (sun_height_obj != Py_None) {
+    look.sun_height = Python::GetFloat(sun_height_obj);
+  }
+  if (!g_base->graphics->set_render_look(look)) {
+    throw Exception("Look values must be finite numbers.", PyExcType::kValue);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetRendererLookDef = {
+    "set_renderer_look",             // name
+    (PyCFunction)PySetRendererLook,  // method
+    METH_VARARGS | METH_KEYWORDS,    // flags
+
+    "set_renderer_look(sun_height: float | None = None,\n"
+    "                  sun_direction: float = 180.0,\n"
+    "                  shininess: float = 1.0,\n"
+    "                  powerup_shine: float = 0.2,\n"
+    "                  blur: float = 1.0) -> None\n"
+    "\n"
+    "Change how the Vulkan renderer's ray tracing looks, to compare looks\n"
+    "while the game runs. Values left out go back to their defaults, which\n"
+    "change nothing. Not saved; other renderers ignore it.\n"
+    "\n"
+    "``sun_height`` is in degrees above the horizon (None for the map's own\n"
+    "sun) and ``sun_direction``, used only with a height, in degrees\n"
+    "clockwise seen from above, 0 being away from the usual camera. The\n"
+    "sun moves ray-traced shadows only. ``shininess`` multiplies the\n"
+    "strength of ray-traced reflections, ``powerup_shine`` is that of\n"
+    "powerup boxes seen head-on, and ``blur`` multiplies how blurry\n"
+    "reflections are. Values are clamped to sane ranges.\n"
+    "\n"
+    ":meta private:",
+};
+
 // -------------------------- get_render_profile ------------------------------
 
 static auto PyGetRenderProfile(PyObject* self) -> PyObject* {
@@ -3287,6 +3369,8 @@ auto PythonMoethodsBase3::GetMethods() -> std::vector<PyMethodDef> {
       PySetDebugDrawDef,
       PyGetRendererDebugViewDef,
       PySetRendererDebugViewDef,
+      PyGetRendererLookDef,
+      PySetRendererLookDef,
       PyGetRenderProfileDef,
       PySetRenderProfileDef,
       PyGetForceMaxVirtualBoundsMarginsDef,

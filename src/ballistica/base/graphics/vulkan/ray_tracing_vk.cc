@@ -236,6 +236,15 @@ auto RendererVK::BufferAddress_(const BufferVK& buffer) const
 }
 
 void RendererVK::ComputeSunDirection_(float* out) const {
+  if (look_.sun_height) {
+    float height = *look_.sun_height * kPi / 180.0f;
+    float direction = look_.sun_direction * kPi / 180.0f;
+    out[0] = cosf(height) * sinf(direction);
+    out[1] = sinf(height);
+    out[2] = -cosf(height) * cosf(direction);
+    out[3] = 0.0f;
+    return;
+  }
   // The light/shadow pass's light, so ray-traced shadows fall the way
   // the engine's own do (see RenderPass::Render): its view is a pitch
   // about x then a heading about y, and the light is down its +z.

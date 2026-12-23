@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 #: The tab's sections, in button order.
-_SECTIONS = ('Ray Tracing', 'Display', 'Debug')
+_SECTIONS = ('Ray Tracing', 'Look', 'Display', 'Debug')
 
 #: Presets for the float settings (the Settings > Graphics sliders'
 #: ranges, which step by 0.05 for strengths and 0.25 for the radius),
@@ -22,6 +22,24 @@ _STRENGTHS = (0.0, 0.2, 0.4, 0.7, 1.0)
 _AO_STRENGTHS = (0.0, 0.35, 0.7, 0.85, 1.0)
 _SOFTNESSES = (0.0, 0.15, 0.3, 0.6, 1.0)
 _RADII = (0.5, 1.0, 1.5, 2.0, 3.0)
+
+#: Presets for the look controls (see _babase.set_renderer_look()), each
+#: including the default. Sun angles are in degrees.
+_SUN_HEIGHTS = (
+    (None, 'Map default'),
+    (25.0, '25'),
+    (40.0, '40'),
+    (55.0, '55'),
+    (70.0, '70'),
+    (90.0, '90'),
+)
+_SUN_DIRECTIONS = tuple(
+    (45.0 * i, name)
+    for i, name in enumerate(('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'))
+)
+_SHININESSES = (0.0, 0.5, 1.0, 1.5, 2.0)
+_POWERUP_SHINES = (0.1, 0.2, 0.35, 0.5)
+_BLURS = (0.0, 0.5, 1.0, 2.0)
 
 #: Max FPS presets (-1 is unlimited, as the setting stores it).
 _MAX_FPS = (30, 60, 120, 144, 240, -1)
@@ -101,13 +119,17 @@ class DevConsoleTabVulkan(DevConsoleTab):
         # Rows fill what's left below the strip, shrinking if the
         # console is short.
         self._y = sec_y - 10.0
-        nrows = {'Ray Tracing': 10, 'Display': 3, 'Debug': 2}[self._section]
+        nrows = {'Ray Tracing': 10, 'Look': 7, 'Display': 3, 'Debug': 2}[
+            self._section
+        ]
         self._row_height = max(
             24.0, min(_MAX_ROW_HEIGHT, (self._y - 6.0) / nrows)
         )
 
         if self._section == 'Ray Tracing':
             self._ray_tracing_rows(vulkan)
+        elif self._section == 'Look':
+            self._look_rows(vulkan)
         elif self._section == 'Display':
             self._display_rows(vulkan)
         else:
@@ -123,6 +145,24 @@ class DevConsoleTabVulkan(DevConsoleTab):
         cfg = _babase.app.config
         cfg[key] = value
         cfg.apply_and_commit()
+        self.request_refresh()
+
+    def set_look(self, key: str, value: float | None) -> None:
+        """Set one of the look controls' values (button callback)."""
+        look = _babase.get_renderer_look()
+        look[key] = value
+        _babase.set_renderer_look(
+            sun_height=look['sun_height'],
+            sun_direction=look['sun_direction'],
+            shininess=look['shininess'],
+            powerup_shine=look['powerup_shine'],
+            blur=look['blur'],
+        )
+        self.request_refresh()
+
+    def reset_look(self) -> None:
+        """Put all look controls back to default (button callback)."""
+        _babase.set_renderer_look()
         self.request_refresh()
 
     def set_debug_view(self, name: str) -> None:
@@ -181,6 +221,78 @@ class DevConsoleTabVulkan(DevConsoleTab):
             str(_babase.app.config.resolve(key)),
             partial(self.set_config, key),
             disabled=unsupported,
+        )
+
+    def _look_rows(self, vulkan: bool) -> None:
+        cfg = _babase.app.config
+        look = _babase.get_renderer_look()
+        unsupported = not (vulkan and self._info['ray_tracing'])
+        reflections = (
+            not unsupported
+            and self._info['ray_reflections']
+            and bool(cfg.resolve('Ray Traced Reflections'))
+        )
+        # The sun only matters to what's ray traced.
+        sun = reflections or (
+            not unsupported and bool(cfg.resolve('Ray Traced Shadows'))
+        )
+        height = look['sun_height']
+        direction = look['sun_direction']
+
+        def near(a: float | None, b: float | None) -> bool:
+            if a is None or b is None:
+                return a is b
+            return abs(a - b) < 0.02
+
+        self._row(
+            'Sun Height',
+            _SUN_HEIGHTS,
+            height,
+            partial(self.set_look, 'sun_height'),
+            disabled=not sun,
+            match=near,
+            fallback=None if height is None else f'{height:g}',
+        )
+        # The direction isn't used without a height, so none shows as
+        # chosen then.
+        self._row(
+            'Sun Direction',
+            _SUN_DIRECTIONS,
+            None if height is None else direction,
+            partial(self.set_look, 'sun_direction'),
+            disabled=not sun or height is None,
+            match=near,
+            fallback='pick a height' if height is None else f'{direction:g}',
+        )
+        for label, key, presets in (
+            ('Shininess', 'shininess', _SHININESSES),
+            ('Powerup Shine', 'powerup_shine', _POWERUP_SHINES),
+            ('Blur', 'blur', _BLURS),
+        ):
+            value = look[key]
+            self._row(
+                label,
+                tuple((p, f'{p:g}') for p in presets),
+                value,
+                partial(self.set_look, key),
+                disabled=not reflections,
+                match=near,
+                fallback=f'{value:.2f}',
+            )
+        self._row(
+            'All of the above',
+            ((True, 'Reset'),),
+            None,
+            lambda _value: self.reset_look(),
+            disabled=unsupported,
+        )
+        self.text(
+            'The sun moves ray traced shadows only, not the engine\'s own'
+            ' shadow maps. N is away from the camera. Nothing here is saved.',
+            pos=(_LABEL_X, self._y - 0.5 * self._row_height),
+            h_align='left',
+            scale=0.5,
+            style='faded',
         )
 
     def _display_rows(self, vulkan: bool) -> None:

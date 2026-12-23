@@ -121,6 +121,7 @@ class RendererVK : public Renderer {
   void SetRayTracingSettings(const RayTracingSettings& settings);
 
   void SetDebugView(int view) override;
+  void SetLook(const RenderLook& look) override;
   void SetGPUProfile(bool on) override;
 
   void Load() override;
@@ -945,6 +946,7 @@ class RendererVK : public Renderer {
   /// BA_VULKAN_RT_DEBUG env var.
   int debug_view_{DebugViewFromEnv_()};
   static auto DebugViewFromEnv_() -> int;
+  RenderLook look_;
   bool have_swapchain_image_{};
   uint32_t swapchain_image_index_{};
   /// For one-off commands; frames use their own pools.
