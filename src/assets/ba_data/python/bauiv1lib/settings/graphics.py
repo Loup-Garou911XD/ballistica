@@ -758,7 +758,8 @@ class GraphicsSettingsController(
                 label=lit('Ray-Traced Reflections'),
                 footnote=lit(
                     'Shiny surfaces show the actual scene, such as'
-                    ' characters and bombs.'
+                    ' characters and bombs. Needs High or Higher graphics'
+                    ' quality.'
                 ),
                 on_change=apply,
                 disabled=unsupported or not info['ray_reflections'],
