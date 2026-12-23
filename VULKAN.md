@@ -673,6 +673,26 @@ section switches the `BA_VULKAN_RT_DEBUG` views and the
 `BA_RENDER_PROFILE` profiler while the game runs; those two aren't
 saved. On GL the tab shows, with everything greyed out.
 
+The tab's Look section changes how ray tracing looks while the game
+runs. Nothing in it is saved: the next launch starts from the defaults.
+In Python it's `_babase.get_renderer_look()` and `set_renderer_look()`.
+
+- Sun Height: the map's own sun, or 25 to 90 degrees above the horizon.
+- Sun Direction: eight compass points, N being away from the usual
+  camera. Only counts once a height is picked.
+- Shininess: 0 to 2 times the strength of ray traced reflections, cube
+  map part included.
+- Powerup Shine: how much of its color a powerup box facing the viewer
+  reflects, 0.1 to 0.5 (0.2 by default).
+- Blur: 0 to 2 times how far reflection rays spread. The cube map part
+  keeps its own softness.
+- Reset puts all five back.
+
+The sun rows need ray traced shadows or reflections on, the other three
+reflections. The sun override moves only ray traced shadows, those seen
+in reflections included: the engine's own shadow maps, which soft blob
+shadows come from, stay where the map puts them.
+
 ## Ray tracing
 
 Two optional effects for object draws in the beauty pass (the world;
@@ -1033,8 +1053,9 @@ Known limits:
   (with ray traced lights on, those light hits, without shadows).
 - Small or fast-moving things are grainy in reflections, since they get
   little history.
-- Light changes, and things that vanish, fade out of reflections
-  gradually. With the longest history (16 frames), about a third is left
+- Moving or changing lights, and things that vanish, fade out of
+  reflections gradually; changes to the shadow, light and Look settings
+  don't. With the longest history (16 frames), about a third is left
   after 16 frames and a tenth after 36.
 - Under MSAA, a pixel where two reflecting surfaces meet only gets the
   first one's reflection.

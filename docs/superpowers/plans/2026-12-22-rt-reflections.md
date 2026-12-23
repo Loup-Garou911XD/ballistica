@@ -1,7 +1,5 @@
 # Ray Traced Reflections (B1) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Shiny surfaces on the Vulkan renderer reflect the actual scene through a ray tracing pipeline pass that reads per-instance hit data, behind an opt-in "Ray Traced Reflections" setting.
 
 **Architecture:** Object draws in the main view's camera target write a reflection weight target and a surface target instead of sampling their cube map. Between the camera's opaque and transparent passes, a ray generation shader traces one jittered ray per reflecting pixel; a closest-hit shader shades the hit from an instance table (buffer addresses, material) and a bindless texture array, a miss shader samples the pixel's cube map. The result is smoothed with a reflection history and added to the color by a full-screen combine draw.
@@ -12,7 +10,7 @@
 
 ## Global Constraints
 
-- No em dashes in prose, code comments or commit messages. No mention of Claude anywhere, no co-author trailers.
+- No em dashes in prose, code comments or commit messages. No mention of AI tools, no co-author trailers.
 - Never commit `src/ballistica/base/base.cc` (local-only automation opt-in).
 - Config key "Ray Traced Reflections", default false; env `BA_VULKAN_RT_REFLECTIONS`; settings row "Ray-Traced Reflections" after "Ray-Traced Lights"; debug `BA_VULKAN_RT_DEBUG=reflections`.
 - GL, devices without support, and the setting off draw exactly what they draw today.
@@ -71,7 +69,7 @@ differs from the steps below, see "As built" in the spec.
 **Interfaces:**
 - Produces: `ray_settings_.reflections` (bool, user setting), `reflections_supported_` (device can do it), `RendererVK::CameraOpaqueDone(FrameDef*)` override point, `ReflectionsWanted_() -> bool` (supported, setting on, ray tracing on).
 
-- [x] **Step 1: Failing check.** `python3 -c "import json;print(json.load(open('/home/loup/.ballisticakit/config.json')).get('Ray Traced Reflections','<absent>'))"` and launch the game with `BA_LOG_LEVELS=ba.gfx=DEBUG`; grep the log for the ray tracing line.
+- [x] **Step 1: Failing check.** `python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.ballisticakit/config.json'))).get('Ray Traced Reflections','<absent>'))"` and launch the game with `BA_LOG_LEVELS=ba.gfx=DEBUG`; grep the log for the ray tracing line.
   Expected: no " reflections" in the ray tracing log line; the settings window has no "Ray-Traced Reflections" row.
 - [x] **Step 2: Implement** the files above. Row: `gstate.checkbox_row(lambda s: s.ray_reflections, label=lit('Ray-Traced Reflections'), footnote=lit('Shiny surfaces show the actual scene: characters, bombs and blasts.'), on_change=apply, disabled=unsupported or not info['ray_reflections'])`, placed after the lights row. Support: ray tracing on, `rayTracingPipeline` feature true, the four descriptor indexing features true, `maxRayRecursionDepth >= 1`.
 - [x] **Step 3: Verify.** Build release; on the NVIDIA device with the setting on, the log line includes " reflections"; UI screenshot shows the row enabled on NVIDIA and greyed on Intel; `make pylint mypy cpplint` pass; `tools/pcommand update_project --check` passes. Still-scene captures (`lscap.sh t1r_gl gl`, `lscap.sh t1r_vk vulkan`) match the pre-change captures within 0.002 (`cmp_means.py`).
