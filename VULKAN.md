@@ -77,6 +77,7 @@ below). Environment variables override the settings, for testing:
 | `BA_VULKAN_RT_REFLECT_MISS=1` | Treat every reflection ray as a miss; the picture should match reflections off. |
 | `BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT=1` | Show reflecting pixels' weights alone. |
 | `BA_VULKAN_RT_SLOT_STRESS=1` | Debug builds: move every texture to a new slot each 60 frames, to test slot reuse. |
+| `BA_VULKAN_PREPASS=0/1` | Debug builds: the depth prepass never or always, instead of only when it pays off (see "Depth prepass"). |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
 | `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries (without uploads and acceleration structure builds, see "Ray tracing"). Needs `ba.gfx` at INFO. |
@@ -778,6 +779,60 @@ on, in the menu and gameplay; shadows land under walkways and bridges
 and characters cast them; occlusion darkens wall corners and crevices.
 
 Possible later work: compacting bottom-level structures.
+
+### Depth prepass
+
+Shadow and occlusion rays make the object fragment shader expensive,
+and much of what it shades ends up behind something else. So the world's
+opaque draws first go in for their depth alone, and shading them after
+that runs about once per pixel.
+
+- It runs for the main view's world in frames with ray-traced shadows
+  or occlusion on, at every quality level. Without them, or with only
+  reflections (traced after the opaque world), it gains nothing and
+  stays off. Texture views never get it.
+- `Renderer::DrawWorldOpaque_` draws the beauty pass twice if the
+  renderer wants a prepass. Both go into the same rendering scope, so
+  attachments, their load and store ops and MSAA are the same. The
+  prepass pipelines have no fragment shader and write no color.
+- The second time, draws the prepass laid down compare with
+  `LESS_OR_EQUAL`, so they pass at their own depth. They still write
+  depth, so the prepass is free to leave draws out: lines, transparent
+  draws, the mirrored copies for reflective floors and the background
+  aren't in it and keep the usual `LESS`.
+- All prepass draws use the simple program. That keeps them out of the
+  ray scene, the motion slots and the reflection view, which only object
+  draws enter.
+- Both times must give the same depth to the bit, or surfaces would
+  show holes or flicker. The compiler may otherwise order the same math
+  differently in two shaders, so `simple.vert` and `object.vert` declare
+  `gl_Position` `invariant` and compute it with the same expression. Any
+  new vertex shader for the world's opaque draws has to as well. This
+  was only checked on NVIDIA.
+- Where two opaque surfaces have exactly the same depth, the last one
+  drawn wins instead of the first. In fixed views of the main menu and
+  every map (ray tracing off, so pictures repeat to the bit) that
+  changes overlapping planks and stones on a few maps by up to 5 of 255,
+  and single pixels where models cross. Nothing visible.
+
+GPU time per frame on the RTX 3050 Laptop at 1080p, the gameplay replay
+and the main menu, Medium occlusion quality, radius 0.75, smoothing on:
+
+| | Without | With |
+| --- | --- | --- |
+| Replay, shadows and occlusion | 2.21 ms | 1.75 ms |
+| The same, High occlusion quality | 3.09 ms | 2.54 ms |
+| Replay, shadows and occlusion, Medium graphics quality | 3.14 ms | 2.96 ms |
+| Replay, with reflections too | 2.81 ms | 2.36 ms |
+| The same, MSAA 4x | 3.50 ms | 3.15 ms |
+| Menu, shadows and occlusion | 1.78 ms | 1.44 ms |
+| Menu, with reflections too | 2.81 ms | 2.23 ms |
+| Replay, reflections only (forced on) | 1.62 ms | 1.58 ms |
+| Replay, no ray tracing (forced on) | 333us | 337us |
+
+It adds about 30 draws a frame in the replay, with no CPU cost that
+stood out from the noise. The costs given elsewhere under "Ray tracing"
+are from before the prepass.
 
 ### Ray tracing history
 

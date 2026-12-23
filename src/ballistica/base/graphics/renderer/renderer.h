@@ -142,6 +142,15 @@ class Renderer {
   /// Whether ray-traced reflections can be turned on.
   virtual auto SupportsRayTracedReflections() -> bool { return false; }
 
+  /// The world's opaque draws can go in twice: for their depth alone
+  /// (kDrawing), then again to be shaded where that depth is theirs
+  /// (kDrawn).
+  enum class DepthPrepass : uint8_t { kOff, kDrawing, kDrawn };
+
+  /// Whether the current view's opaque world should get a depth prepass.
+  virtual auto WantsDepthPrepass() -> bool { return false; }
+  virtual void SetDepthPrepass(DepthPrepass stage) {}
+
   /// Called once the camera buffer's opaque pass is drawn, before the
   /// transparent pass.
   virtual void CameraOpaqueDone(FrameDef* frame_def) {}
@@ -354,6 +363,8 @@ class Renderer {
   virtual void SetViewLights(const std::vector<LightDef>* lights) {}
   void UpdateSizesQualitiesAndColors(FrameDef* frame_def);
   void DrawWorldToCameraBuffer(FrameDef* frame_def);
+  /// The world's opaque passes, with a depth prepass if wanted.
+  void DrawWorldOpaque_(FrameDef* frame_def, RenderTarget* target);
   void UpdatePixelScaleAndBackingBuffer(FrameDef* frame_def);
   void UpdateCameraRenderTargets(FrameDef* frame_def);
   void LoadMedia(FrameDef* frame_def);

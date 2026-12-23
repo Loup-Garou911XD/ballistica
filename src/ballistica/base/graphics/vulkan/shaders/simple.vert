@@ -15,6 +15,10 @@ layout(location = 1) in vec2 in_uv;
 
 layout(location = 0) out vec2 v_uv;
 
+// The depth prepass draws objects with simple.vert, and the draws after it
+// have to land on exactly the same depths.
+invariant gl_Position;
+
 void main() {
   v_uv = in_uv;
   gl_Position = pc.mvp * vec4(in_position, 1.0);

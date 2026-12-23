@@ -2604,6 +2604,7 @@ void RendererVK::BeginFrameIfNeeded_() {
   bound_vertex_buffers_[0] = bound_vertex_buffers_[1] = VK_NULL_HANDLE;
   bound_index_buffer_ = VK_NULL_HANDLE;
   dynamic_state_dirty_ = true;
+  depth_prepass_ = DepthPrepass::kOff;
   if (ray_tracing_) {
     BeginHistoryFrame_();
     BeginReflectionFrame_();
@@ -3041,8 +3042,8 @@ void RendererVK::ScissorPop_() {
 // Pipeline cache key: layout (4 bits), blend (2), lines (1), program
 // (4), the color and depth formats (16 each), the feature bits (8), the
 // sample count's log2 (3), whether there's a history attachment (1) and
-// whether there are reflection targets (1). Bit 63 is left for
-// ReflectCombinePipeline_'s keys.
+// whether there are reflection targets (1). Bit 62 marks the depth
+// prepass's pipelines and bit 63 is left for ReflectCombinePipeline_'s.
 static auto PipelineKey(int program, RendererVK::VertexLayout layout, int blend,
                         bool lines, VkFormat color_format,
                         VkFormat depth_format, VkSampleCountFlagBits samples,
@@ -3080,7 +3081,8 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
                               VertexLayout layout, BlendMode blend, bool lines,
                               VkFormat color_format, VkFormat depth_format,
                               VkSampleCountFlagBits samples, bool history,
-                              bool reflect, uint32_t features) -> VkPipeline {
+                              bool reflect, uint32_t features, bool depth_only)
+    -> VkPipeline {
   auto i = pipelines_.find(key);
   if (i != pipelines_.end()) {
     return i->second;
@@ -3235,6 +3237,10 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   if (reflect_writes) {
     blend_atts[2].colorWriteMask = blend_atts[3].colorWriteMask = kRGBA;
   }
+  if (depth_only) {
+    std::fill(std::begin(blend_atts), std::end(blend_atts),
+              VkPipelineColorBlendAttachmentState{});
+  }
   VkPipelineColorBlendStateCreateInfo cb{
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
   cb.attachmentCount = reflect ? 4 : history ? 2 : 1;
@@ -3340,7 +3346,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
   VkGraphicsPipelineCreateInfo info{
       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
   info.pNext = &rendering;
-  info.stageCount = 2;
+  info.stageCount = depth_only ? 1 : 2;
   info.pStages = stages;
   info.pVertexInputState = &vinput;
   info.pInputAssemblyState = &assembly;
@@ -3370,6 +3376,17 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   if (material_.skip || element_count == 0) {
     return;
   }
+  // The depth prepass is for what writes depth. It can leave draws out,
+  // as those after it still test and write depth themselves; mirrored
+  // copies trace no rays, so they aren't worth it.
+  bool in_prepass = depth_prepass_ != DepthPrepass::kOff
+                    && material_.blend == BlendMode::kNone && !lines
+                    && !drawing_reflection() && depth_testing_
+                    && depth_writing_;
+  bool depth_only = depth_prepass_ == DepthPrepass::kDrawing;
+  if (depth_only && !in_prepass) {
+    return;
+  }
   if (!EnsureRenderingTo_(draw_target_)) {
     return;
   }
@@ -3377,8 +3394,12 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   ImageVK* depth = current_target_->depth_image();
   VkFormat depth_format = depth ? depth->format : VK_FORMAT_UNDEFINED;
   VkSampleCountFlagBits samples = current_target_->samples();
-  Program program = material_.program;
-  uint32_t features = material_.features;
+  // The simple program does for depth alone: gl_Position is invariant in
+  // the vertex shaders of the world's opaque draws, so they all come out
+  // at the same depths. It also keeps these draws out of the ray scene,
+  // the motion slots and the reflection view, which are for objects.
+  Program program = depth_only ? Program::kSimple : material_.program;
+  uint32_t features = depth_only ? 0 : material_.features;
   float motion_slot = 0.0f;
   // Only the main view's world goes into the scene (texture views have
   // their own worlds around the origin), and not its mirrored copy.
@@ -3440,14 +3461,21 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                              static_cast<int>(material_.blend), lines,
                              color_format, depth_format, samples,
                              history_scope_, reflect_scope_, features);
+  if (depth_only) {
+    key |= uint64_t{1} << 62;
+  }
   if (key != bound_pipeline_key_) {
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      GetPipeline_(key, program, layout, material_.blend, lines,
-                                   color_format, depth_format, samples,
-                                   history_scope_, reflect_scope_, features));
+    vkCmdBindPipeline(
+        cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        GetPipeline_(key, program, layout, material_.blend, lines, color_format,
+                     depth_format, samples, history_scope_, reflect_scope_,
+                     features, depth_only));
     bound_pipeline_key_ = key;
   }
-  if (dynamic_state_dirty_) {
+  // Draws the prepass laid down have to pass at their own depth. Others
+  // keep the usual compare.
+  bool equal_depth = draw_at_equal_depth_ || (in_prepass && !depth_only);
+  if (dynamic_state_dirty_ || equal_depth != bound_equal_depth_) {
     VkCullModeFlags cull = VK_CULL_MODE_NONE;
     if (!material_.double_sided) {
       cull = draw_front_ ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
@@ -3460,9 +3488,9 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                                       : VK_FRONT_FACE_CLOCKWISE);
     g_vk.cmd_set_depth_test_enable(cmd_, depth_testing_);
     g_vk.cmd_set_depth_write_enable(cmd_, depth_writing_);
-    g_vk.cmd_set_depth_compare_op(cmd_, draw_at_equal_depth_
-                                            ? VK_COMPARE_OP_LESS_OR_EQUAL
-                                            : VK_COMPARE_OP_LESS);
+    g_vk.cmd_set_depth_compare_op(
+        cmd_, equal_depth ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS);
+    bound_equal_depth_ = equal_depth;
     dynamic_state_dirty_ = false;
   }
   bool object = program == Program::kObject;
@@ -3477,7 +3505,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       set = white_set_;
     }
   }
-  uint32_t set_count = 1;
+  uint32_t set_count = depth_only ? 0 : 1;
   switch (program) {
     case Program::kSimple:
       break;
@@ -4577,6 +4605,24 @@ void RendererVK::SetDepthRange(float min, float max) {
     ApplyViewport_();
   }
 }
+
+auto RendererVK::WantsDepthPrepass() -> bool {
+  if (view_data() != main_view_data()) {
+    return false;
+  }
+#if BA_DEBUG_BUILD
+  // BA_VULKAN_PREPASS=0/1 (debug builds): never or always, for
+  // comparing. Read each time, so tests can switch it while running.
+  if (auto env = g_core->platform->GetEnv("BA_VULKAN_PREPASS")) {
+    return *env != "0";
+  }
+#endif
+  // Worth it only where hidden surfaces would trace rays from the object
+  // shader. Reflections alone don't: they get traced after all this.
+  return (ray_features_ & (kObjectRayShadows | kObjectRayAO)) != 0;
+}
+
+void RendererVK::SetDepthPrepass(DepthPrepass stage) { depth_prepass_ = stage; }
 
 void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   // Ray traced reflections (see ray_reflections_vk.cc): the main view's
