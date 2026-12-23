@@ -23,8 +23,8 @@
 // frames (reflect_history_ and reflect_info_, last frame's and this
 // one's). As in ray_history_vk.cc, pixels find their history by their
 // draw's motion and last frame's camera, and drop it where that saw
-// another surface or something moving. It also gets shorter the faster
-// the reflection turns, as with a spinning box.
+// another surface. It gets shorter while something moving is in view, and
+// the faster the reflection turns, as with a spinning box.
 //
 // Rays that miss show the pixel's own cube map, times the weight, just as
 // the draw would have added it. Rays that hit something show it as the
