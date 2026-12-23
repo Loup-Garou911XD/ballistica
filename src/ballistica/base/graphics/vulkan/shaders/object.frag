@@ -144,12 +144,23 @@ float ShadowVisibility(vec3 origin, int rays) {
   Basis(sun, t, b);
   float spin = PixelNoise(vec2(31.0, 7.0));
   float jitter = PixelNoise(vec2(3.0, 53.0));
+  vec2 start = RandomSequenceStart(uvec2(gl_FragCoord.xy));
   float lit = 0.0;
   for (int i = 0; i < rays; i++) {
     vec3 dir = sun;
     if (cone > 0.0) {
-      float r = cone * sqrt((float(i) + jitter) / float(rays));
-      float phi = 6.2831853 * fract(float(i) * 0.618034 + spin);
+      vec2 s = vec2((float(i) + jitter) / float(rays),
+                    fract(float(i) * 0.618034 + spin));
+      if (kRayHistory) {
+        // Frames go on through the pixel's sequence. PixelNoise doesn't do
+        // for this: its two values move together, so they'd only ever
+        // sample a curve on the disc, and its pattern slides across the
+        // screen. (Five places a frame, whatever the count: that spreads
+        // one ray a frame well too.)
+        s = SequenceSample(start, 5.0 * frame.history_size.w + float(i));
+      }
+      float r = cone * sqrt(s.x);
+      float phi = 6.2831853 * s.y;
       dir = normalize(sun + t * (r * cos(phi)) + b * (r * sin(phi)));
     }
     if (TraceHit(origin, dir, 100.0) < 0.0) {
@@ -215,7 +226,10 @@ const float kSettledMinFrames = 7.5;
 // Last frame's history for this surface, or a = 0 for none: the draw
 // is new, there's no history this frame, the point was off screen, or
 // what was there wasn't this surface (same surfaces match far closer
-// than 1%; a limb and the ground behind it differ by a few).
+// than 1%; a limb and the ground behind it differ by a few). Blended from
+// the pixels around the point: taking the nearest one would leave shadows
+// stuck to the screen, trailing the ground, while the camera moves by less
+// than half a pixel a frame.
 vec4 ReadHistory() {
   if (frame.prev_cam_pos.w < 0.5 || pc.params.w < 0.0) {
     return vec4(0.0);
@@ -232,12 +246,41 @@ vec4 ReadHistory() {
       || any(greaterThanEqual(pixel, frame.history_size.xy))) {
     return vec4(0.0);
   }
-  vec4 h = texelFetch(history_tex, ivec2(pixel), 0);
   float expected = length(frame.prev_cam_pos.xyz - prev_world);
-  if (abs(h.b - expected) > 0.01 * expected) {
-    return vec4(0.0);
+  ivec2 corner = ivec2(floor(pixel - 0.5));
+  vec2 f = pixel - 0.5 - vec2(corner);
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  // Used only if all of them hit something moving (see RayLight).
+  vec4 marked = vec4(0.0);
+  for (int i = 0; i < 4; i++) {
+    ivec2 d = ivec2(i & 1, i >> 1);
+    vec2 w2 = mix(1.0 - f, f, vec2(d));
+    float w = w2.x * w2.y;
+    ivec2 p = corner + d;
+    // (A still camera lands on one pixel, give or take rounding.)
+    if (w < 0.01 || any(lessThan(p, ivec2(0)))
+        || any(greaterThanEqual(p, ivec2(frame.history_size.xy)))) {
+      continue;
+    }
+    vec4 h = texelFetch(history_tex, p, 0);
+    if (h.a == 0.0 || abs(h.b - expected) > 0.01 * expected) {
+      continue;
+    }
+    if (fract(h.a) > 0.25) {
+      marked = h;
+      continue;
+    }
+    sum += w * h;
+    total += w;
   }
-  return h;
+  if (total == 0.0) {
+    return marked;
+  }
+  sum /= total;
+  // A whole number of frames, as the fraction is the mark.
+  sum.a = max(floor(sum.a + 0.5), 1.0);
+  return sum;
 }
 
 // For the history-length debug view.
@@ -336,12 +379,18 @@ float RayLight() {
   // Where last frame's rays hit something moving, what's here may have
   // just changed (a shadow moved off), so history is dropped rather than
   // left to trail behind.
+  // More rays go to a shadow's soft edge, where they disagree. That goes by
+  // earlier frames, dropped or not.
+  bool soft_edge = h.a == 0.0 || (h.r > 0.02 && h.r < 0.98);
   if (fract(h.a) > 0.25) {
     h = vec4(0.0);
   }
   // Without history to lean on, trace more.
   bool fresh = kRayHistory && h.a == 0.0;
-  int shadow_rays = fresh && frame.history.y > 0.0 ? 2 : 1;
+  int shadow_rays = 1;
+  if (kRayHistory && frame.history.y > 0.0) {
+    shadow_rays = soft_edge ? 4 : (fresh ? 2 : 1);
+  }
   int ao_rays = int(frame.ray_params.w);
   if (fresh) {
     ao_rays = min(2 * ao_rays, 16);

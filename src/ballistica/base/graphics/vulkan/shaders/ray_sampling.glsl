@@ -22,6 +22,20 @@ vec2 SequenceStart(vec2 pixel) {
   return vec2(GradientNoise(pixel), GradientNoise(pixel.yx + 17.0));
 }
 
+// The same with nothing in common between neighbors, for where a pattern
+// shared across pixels would be seen sliding as the sequence goes on.
+vec2 RandomSequenceStart(uvec2 pixel) {
+  // PCG2D (Jarzynski and Olano, "Hash Functions for GPU Rendering").
+  uvec2 v = pixel * 1664525u + 1013904223u;
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v ^= v >> 16u;
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v ^= v >> 16u;
+  return vec2(v >> 8u) / 16777216.0;
+}
+
 // The sequence's sample `i`, in [0, 1)^2: any run of them covers the
 // square evenly. The steps are R2's to the nearest odd 1024th, so it
 // carries on where a frame index wraps at 1024, whatever the count per

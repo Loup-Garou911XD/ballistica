@@ -3991,14 +3991,14 @@ void RendererVK::BindFrameUniforms_() {
     u.prev_cam_pos[1] = cam_prev_.y;
     u.prev_cam_pos[2] = cam_prev_.z;
     u.prev_cam_pos[3] = history_valid_ ? 1.0f : 0.0f;
-    // History spans about 80ms of shadows and 160ms of occlusion.
+    // History spans about 160ms.
     auto cap = [this](double seconds) {
       return static_cast<float>(
           std::clamp(seconds / history_frame_seconds_, 2.0, 16.0));
     };
     u.history[0] = static_cast<float>(frame_number_ % 64);
     u.history[1] = std::tan(ray_settings_.shadow_softness * 5.0f * 0.01745329f);
-    u.history[2] = cap(0.08);
+    u.history[2] = cap(0.16);
     u.history[3] = cap(0.16);
     u.history_size[0] = static_cast<float>(history_[0].width);
     u.history_size[1] = static_cast<float>(history_[0].height);

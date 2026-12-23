@@ -877,7 +877,15 @@ code in `ray_history_vk.cc`.
   distance differs by over 1% (3% at first, which let ground just
   uncovered by a limb take the limb's history: ghosting). Distance to
   the camera, rather than view depth, needs no view matrix in the
-  shader.
+  shader. What's left of the four pixels around the point gets blended.
+  Taking the nearest pixel left shadows stuck to the screen under a slow
+  camera, trailing the ground by about 2 pixels.
+- Shadow rays: one a frame, or four on a soft edge (where history is
+  neither fully lit nor fully dark) and where there's no history. They
+  follow the R2 sequence from a random start per pixel. The usual noise
+  gave a ray's two numbers together, so rays only ever sampled a curve
+  on the sun's disc (soft edges came out too narrow), and its pattern
+  slid across them.
 - Moving casters: a static receiver keeps valid history while what
   shadows or occludes it moves, which left trails behind running
   characters. Ray tracing instances that moved since last frame (a
@@ -888,10 +896,9 @@ code in `ray_history_vk.cc`.
   next frame drops marked history instead of blending it, so a shadow
   that moved off clears at once. Static scenery keeps full smoothing.
 - Blending: `mix(history, fresh, 1 / n)`, with `n` capped so history
-  spans about 80ms for shadows and 160ms for occlusion (2 to 16
-  frames, from the measured frame time), except near moving things
+  spans about 160ms (2 to 16 frames, from the measured frame time), except near moving things
   (above). Pixels without history trace twice the occlusion rays (up
-  to 16) and two shadow rays.
+  to 16), and at least two shadow rays.
 - Settled pixels: where history is at the occlusion cap, a third of the
   quality setting's occlusion rays, but at least two (2, 2 and 4 for
   Low, Medium and High), do for a frame, unless a shadow ray or one of
