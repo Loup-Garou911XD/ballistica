@@ -932,9 +932,10 @@ differs from it:
   indexing (runtime arrays, non-uniform indexing, partially bound and
   update-after-bind sampled images, updates to unused slots while frames
   are in flight, and limits that fit the texture arrays below) and
-  `independentBlend`. It also needs the camera target, so High or Higher quality; below that, everything
-  keeps its cube map. It works with the other ray-traced effects off,
-  and averages over frames whatever Temporal Smoothing says.
+  `independentBlend`. It also needs the camera target, so High or Higher
+  quality; below that, everything keeps its cube map. It works with the
+  other ray-traced effects off, and averages over frames whatever
+  Temporal Smoothing says.
 - Hit data: each scene instance has a 160-byte row (vertex and index
   buffer addresses, colors, texture slots, flags) in a per-frame buffer,
   found by the instance's custom index. Textures and cube maps get
