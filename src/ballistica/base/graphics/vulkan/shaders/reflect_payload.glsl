@@ -18,8 +18,6 @@ struct ReflectPayload {
   // What the material adds on top, whatever the light: its add color and
   // its own cube map reflection.
   vec3 add;
-  // The hit's instance custom index (its instance table row).
-  uint instance;
   // The hit triangle's normal in world space, on the side the ray came
   // from.
   vec3 normal;

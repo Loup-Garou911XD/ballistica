@@ -98,7 +98,7 @@ void main() {
     // with reflections off.
     vec3 dir = reflect(gl_WorldRayDirectionEXT,
                        normalize(mat3(gl_ObjectToWorldEXT)
-                                 * HitNormal(row, prim, bary)));
+                                 * HitNormal(row, vertices, bary)));
     // A cube map's face spans a quarter turn; the cone widens by about
     // this angle.
     float size = float(textureSize(cubes[nonuniformEXT(cube_slot)], 0).x);
@@ -111,7 +111,6 @@ void main() {
   payload.color = c.rgb;
   payload.dist = gl_HitTEXT;
   payload.add = add;
-  payload.instance = row;
   payload.normal = dot(n, gl_WorldRayDirectionEXT) > 0.0 ? -n : n;
   uint flags = 0u;
   if ((row_flags & kInstanceMoving) != 0u) {

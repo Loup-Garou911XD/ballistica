@@ -482,7 +482,6 @@ void main() {
     payload.color = vec3(width, 0.0, 0.0);
     payload.dist = spread;
     payload.add = vec3(0.0);
-    payload.instance = 0u;
     payload.normal = vec3(0.0);
     payload.flags = 0u;
     traceRayEXT(scene,
