@@ -182,10 +182,10 @@ void RendererVK::BeginReflectionFrame_() {
   // Only last frame's results are history, not older ones.
   reflect_history_valid_ = reflect_wrote_ && view_prev_set_;
   reflect_wrote_ = false;
-  // The targets need their own write masks, and misses need the
-  // bindless cube maps.
-  bool want = ReflectionsWanted_() && supports_independent_blend_
-              && bindless_set_ != VK_NULL_HANDLE;
+  // (Misses need the bindless cube maps; WantRayTracing_ checked for
+  // what they and the targets take.)
+  bool want = ReflectionsWanted_();
+  assert(!want || bindless_set_ != VK_NULL_HANDLE);
   if (want && reflect_pipeline_ == VK_NULL_HANDLE
       && !reflect_pipeline_failed_) {
     reflect_pipeline_failed_ = !CreateReflectionPipeline_();

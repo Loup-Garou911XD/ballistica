@@ -151,18 +151,20 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
 
   extensions->insert(extensions->end(), std::begin(kRayExtensions),
                      std::end(kRayExtensions));
-  // Reflections need more: pipelines and unbounded sampled image
-  // arrays, in whatever the device offers.
+  // Reflections need more: pipelines, unbounded sampled image arrays
+  // big enough for our textures, and write masks of their own for their
+  // targets, in whatever the device offers.
   bool has_pipeline_ext = std::any_of(exts.begin(), exts.end(), [](auto& e) {
     return strcmp(e.extensionName, kReflectionExtension) == 0;
   });
-  reflections_supported_ = has_pipeline_ext && rtp.rayTracingPipeline
-                           && f12.runtimeDescriptorArray
-                           && f12.shaderSampledImageArrayNonUniformIndexing
-                           && f12.descriptorBindingPartiallyBound
-                           && f12.descriptorBindingSampledImageUpdateAfterBind
-                           && f12.descriptorBindingUpdateUnusedWhilePending
-                           && rtp_props.maxRayRecursionDepth >= 1;
+  reflections_supported_ =
+      has_pipeline_ext && rtp.rayTracingPipeline && f12.runtimeDescriptorArray
+      && f12.shaderSampledImageArrayNonUniformIndexing
+      && f12.descriptorBindingPartiallyBound
+      && f12.descriptorBindingSampledImageUpdateAfterBind
+      && f12.descriptorBindingUpdateUnusedWhilePending
+      && rtp_props.maxRayRecursionDepth >= 1 && supports_independent_blend_
+      && TextureArraysFit_();
   if (reflections_supported_) {
     extensions->push_back(kReflectionExtension);
   }

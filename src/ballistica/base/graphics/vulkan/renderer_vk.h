@@ -666,6 +666,8 @@ class RendererVK : public Renderer {
   // Hit data (ray_hit_data_vk.cc): bindless texture slots and the
   // instance table's rows.
   void CreateHitDataResources_();
+  /// Whether the device's limits allow texture arrays as big as ours.
+  auto TextureArraysFit_() const -> bool;
   void DestroyHitDataResources_();
   /// Frame start, once the slot's last frame is done.
   void BeginHitDataFrame_();
@@ -1002,8 +1004,9 @@ class RendererVK : public Renderer {
   /// Whether the device does ray queries (and we set them up); the
   /// effects in use are ray_features_.
   bool ray_tracing_{};
-  /// Whether the device also does ray tracing pipelines and descriptor
-  /// indexing (and we enabled them), as reflections need.
+  /// Whether the device also has all that reflections need (and we
+  /// enabled it): ray tracing pipelines, descriptor indexing, room for
+  /// our texture arrays, and independent blending.
   bool reflections_supported_{};
   /// Reflections supported, asked for and ray tracing on.
   auto ReflectionsWanted_() const -> bool {

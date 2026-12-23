@@ -45,13 +45,7 @@ auto SlotStress() -> bool {
 
 }  // namespace
 
-void RendererVK::CreateHitDataResources_() {
-  if (!bindless_supported_) {
-    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
-                         "Vulkan hit data: no descriptor indexing, so no"
-                         " texture slots.");
-    return;
-  }
+auto RendererVK::TextureArraysFit_() const -> bool {
   VkPhysicalDeviceVulkan12Properties p12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
   VkPhysicalDeviceProperties2 p2{
@@ -60,11 +54,21 @@ void RendererVK::CreateHitDataResources_() {
   vkGetPhysicalDeviceProperties2(physical_device_, &p2);
   // Combined image samplers count as both samplers and sampled images.
   uint32_t total = kMaxTextureSlots + kMaxCubeSlots;
-  if (p12.maxDescriptorSetUpdateAfterBindSampledImages < total
-      || p12.maxDescriptorSetUpdateAfterBindSamplers < total
-      || p12.maxPerStageDescriptorUpdateAfterBindSampledImages < total
-      || p12.maxPerStageDescriptorUpdateAfterBindSamplers < total
-      || p12.maxPerStageUpdateAfterBindResources < total) {
+  return p12.maxDescriptorSetUpdateAfterBindSampledImages >= total
+         && p12.maxDescriptorSetUpdateAfterBindSamplers >= total
+         && p12.maxPerStageDescriptorUpdateAfterBindSampledImages >= total
+         && p12.maxPerStageDescriptorUpdateAfterBindSamplers >= total
+         && p12.maxPerStageUpdateAfterBindResources >= total;
+}
+
+void RendererVK::CreateHitDataResources_() {
+  if (!bindless_supported_) {
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
+                         "Vulkan hit data: no descriptor indexing, so no"
+                         " texture slots.");
+    return;
+  }
+  if (!TextureArraysFit_()) {
     g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
                          "Vulkan hit data: texture arrays too big for this"
                          " device, so no texture slots.");
@@ -98,7 +102,8 @@ void RendererVK::CreateHitDataResources_() {
   linfo.pBindings = bindings;
   BA_VK_CHECK(
       vkCreateDescriptorSetLayout(device_, &linfo, nullptr, &bindless_layout_));
-  VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, total};
+  VkDescriptorPoolSize psize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             kMaxTextureSlots + kMaxCubeSlots};
   VkDescriptorPoolCreateInfo poolinfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolinfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
