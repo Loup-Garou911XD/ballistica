@@ -401,6 +401,7 @@ class RendererVK : public Renderer {
       VK_FORMAT_R32G32B32A32_SFLOAT;
   static constexpr VkFormat kReflectResultFormat =
       VK_FORMAT_R16G16B16A16_SFLOAT;
+  static constexpr VkFormat kReflectInfoFormat = VK_FORMAT_R16G16B16A16_UINT;
 
   struct Material {
     Program program{Program::kSimple};
@@ -1031,8 +1032,18 @@ class RendererVK : public Renderer {
   /// target.
   ImageVK reflect_weight_;
   ImageVK reflect_surface_;
-  /// Smoothed results (rgb, frames in a), ping-ponged; not read yet.
+  /// What rays hit, averaged over frames (rgb, scaled by a: the share of
+  /// them that hit anything), and what it was seen from (distance, frames
+  /// and so on; see HistoryInfo in reflect.rgen): the trace writes
+  /// [reflect_history_write_] and reads the other, last frame's.
   ImageVK reflect_history_[2];
+  ImageVK reflect_info_[2];
+  int reflect_history_write_{};
+  /// This frame's trace wrote history, and last frame's did.
+  bool reflect_wrote_{};
+  bool reflect_history_valid_{};
+  /// The viewport the last trace ran with.
+  Rect reflect_viewport_;
   /// What the traced reflections add to the color (rgb), and how much of
   /// the color itself they take away (a; 0 where rays missed), for the
   /// combine.
@@ -1042,8 +1053,8 @@ class RendererVK : public Renderer {
   uint32_t reflect_need_w_{};
   uint32_t reflect_need_h_{};
   VkSampleCountFlagBits reflect_need_samples_{VK_SAMPLE_COUNT_1_BIT};
-  /// The trace's own descriptor set (targets, depth, result), one per
-  /// frame slot.
+  /// The trace's own descriptor set (targets, depth, result, history and
+  /// so on), one per frame slot.
   VkDescriptorSetLayout reflect_set_layout_{};
   VkDescriptorPool reflect_pool_{};
   VkDescriptorSet reflect_sets_[kFramesInFlight]{};

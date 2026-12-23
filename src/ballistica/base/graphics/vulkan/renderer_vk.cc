@@ -525,7 +525,7 @@ class RendererVK::RenderTargetVK : public RenderTarget {
     renderer_->Transition(cmd, &color_,
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth_) {
-      // Ray traced reflections read sample 0 of the camera's depth.
+      // Ray traced reflections read single samples of the camera's depth.
       VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
       if (renderer_->reflections_supported_
           && (renderer_->reflect_depth_sample_counts_ & samples)) {

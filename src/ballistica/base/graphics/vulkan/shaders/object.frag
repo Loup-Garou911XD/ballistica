@@ -8,6 +8,7 @@
 // RendererVK::kRaySet.
 #define RAY_HIT_SET 6
 #include "ray_hit.glsl"
+#include "ray_sampling.glsl"
 #endif
 #ifdef RAY_REFLECT
 // With the reflection targets (see ray_reflections_vk.cc).
@@ -123,12 +124,6 @@ float TraceHit(vec3 origin, vec3 dir, float t_max) {
   return -1.0;
 }
 
-// A value in [0, 1) for a position in pixels (interleaved gradient
-// noise).
-float GradientNoise(vec2 p) {
-  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-}
-
 // A per-pixel value in [0, 1). Fixed without history, so the pattern
 // doesn't crawl; with history, it moves each frame so frames trace
 // differently and average out.
@@ -138,13 +133,6 @@ float PixelNoise(vec2 offset) {
     p += 5.588238 * frame.history.x;
   }
   return GradientNoise(p);
-}
-
-// Two directions perpendicular to n.
-void Basis(vec3 n, out vec3 t, out vec3 b) {
-  t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0))
-                               : cross(n, vec3(1.0, 0.0, 0.0)));
-  b = cross(n, t);
 }
 
 // How much of the sun this point sees (0-1), from `rays` rays at points
@@ -207,18 +195,14 @@ float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
 // this: its values at two offsets move together, so few rays would miss
 // most directions and get the occlusion wrong.
 float SettledOcclusionVisibility(vec3 origin, vec3 n, int rays) {
-  // R2's steps to the nearest odd 1024th, so the sequence carries on
-  // where the frame index (history_size.w) wraps, whatever the count.
-  const vec2 kStep = vec2(773.0, 583.0) / 1024.0;
   vec3 t, b;
   Basis(n, t, b);
-  vec2 start = vec2(GradientNoise(gl_FragCoord.xy),
-                    GradientNoise(gl_FragCoord.yx + 17.0));
+  vec2 start = SequenceStart(gl_FragCoord.xy);
   float first = frame.history_size.w * float(rays);
   float occlusion = 0.0;
   for (int i = 0; i < rays; i++) {
-    occlusion += Occlusion(origin, n, t, b,
-                           fract(start + fract((first + float(i)) * kStep)));
+    occlusion +=
+        Occlusion(origin, n, t, b, SequenceSample(start, first + float(i)));
   }
   return 1.0 - occlusion / float(rays);
 }

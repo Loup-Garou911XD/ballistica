@@ -11,11 +11,20 @@
 // zeros. As a backstop, the trace also compares the surface's distance
 // with the depth buffer. Once the camera's opaque passes are done
 // (CameraOpaqueDone), a ray tracing pipeline (shaders/reflect.rgen,
-// .rmiss, .rchit) traces one ray per reflecting pixel and writes what it
-// adds to the color into reflect_add_, less how far below black the
-// draw's own color came out (the color target clamped that away). A
-// full-screen draw puts that into the color, before the transparent
-// passes. Under MSAA the trace reads sample 0 of the targets and depth.
+// .rmiss, .rchit) traces reflecting pixels and writes what that adds to
+// the color into reflect_add_, less how far below black the draw's own
+// color came out (the color target clamped that away). A full-screen draw
+// puts that into the color, before the transparent passes. Under MSAA the
+// trace reads the targets and depth of each pixel's first sample that
+// reflects.
+//
+// Rays stray from the mirror direction as far as the reflection type is
+// blurry, a different way each frame, and what they hit is averaged over
+// frames (reflect_history_ and reflect_info_, last frame's and this
+// one's). As in ray_history_vk.cc, pixels find their history by their
+// draw's motion and last frame's camera, and drop it where that saw
+// another surface or something moving. It also gets shorter the faster
+// the reflection turns, as with a spinning box.
 //
 // Rays that miss show the pixel's own cube map, times the weight, just as
 // the draw would have added it. Rays that hit something show it as the
@@ -65,6 +74,8 @@ struct ReflectTracePush {
   float params[4];
   float sun[4];
   float tint[4];
+  float prev_view_proj[16];
+  float prev_cam_pos[4];
 };
 
 /// reflect.rgen's flags (params.z).
@@ -92,6 +103,18 @@ auto TraceDebugFlags(int debug_view) -> int {
   return flags
          | (debug_view == Renderer::kDebugViewReflections ? kTraceDebugResult
                                                           : 0);
+}
+
+/// The trace's own set (reflect.rgen's set 0): 0 to 2 the weight, surface
+/// and depth to read, 3 the result to write, 4 the frame's lights, 5 its
+/// motion matrices, 6 and 7 last frame's history and its info, 8 and 9
+/// this frame's.
+constexpr uint32_t kTraceBindings = 10;
+
+auto TraceBindingType(uint32_t binding) -> VkDescriptorType {
+  return binding < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+         : binding == 4 || binding == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                        : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
 
 auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
@@ -156,6 +179,9 @@ auto RendererVK::ReflectionTypeForName_(const std::string& name) -> uint8_t {
 void RendererVK::BeginReflectionFrame_() {
   reflect_cleared_ = reflect_traced_ = reflect_scope_ = false;
   reflect_view_set_ = false;
+  // Only last frame's results are history, not older ones.
+  reflect_history_valid_ = reflect_wrote_ && view_prev_set_;
+  reflect_wrote_ = false;
   // The targets need their own write masks, and misses need the
   // bindless cube maps.
   bool want = ReflectionsWanted_() && supports_independent_blend_
@@ -175,7 +201,7 @@ auto RendererVK::ReflectionAttachments_(RenderTarget* target,
   if (target != HistoryTarget_()) {
     return false;
   }
-  // The trace reads sample 0 of the targets and of depth.
+  // The trace reads single samples of the targets and of depth.
   if (samples != VK_SAMPLE_COUNT_1_BIT
       && ((reflect_sample_counts_ & samples) == 0
           || (reflect_depth_sample_counts_ & samples) == 0)) {
@@ -212,8 +238,11 @@ void RendererVK::EndReflectionFrame_() {
   // Frames in flight may still use the old ones.
   DestroyImageDeferred(&reflect_weight_);
   DestroyImageDeferred(&reflect_surface_);
-  DestroyImageDeferred(&reflect_history_[0]);
-  DestroyImageDeferred(&reflect_history_[1]);
+  for (int i = 0; i < 2; i++) {
+    DestroyImageDeferred(&reflect_history_[i]);
+    DestroyImageDeferred(&reflect_info_[i]);
+  }
+  reflect_wrote_ = false;
   DestroyImageDeferred(&reflect_add_);
   FreeTextureSetDeferred(reflect_add_set_);
   reflect_add_set_ = VK_NULL_HANDLE;
@@ -230,9 +259,13 @@ void RendererVK::EndReflectionFrame_() {
                                  VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
   VkImageUsageFlags storage_usage =
       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-  for (auto& image : reflect_history_) {
-    image = CreateImage(w, h, 1, kReflectResultFormat, storage_usage,
-                        VK_IMAGE_ASPECT_COLOR_BIT);
+  for (int i = 0; i < 2; i++) {
+    reflect_history_[i] =
+        CreateImage(w, h, 1, kReflectResultFormat, VK_IMAGE_USAGE_STORAGE_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+    reflect_info_[i] =
+        CreateImage(w, h, 1, kReflectInfoFormat, VK_IMAGE_USAGE_STORAGE_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
   }
   reflect_add_ = CreateImage(w, h, 1, kReflectResultFormat, storage_usage,
                              VK_IMAGE_ASPECT_COLOR_BIT);
@@ -275,35 +308,45 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   // rather than when the views change, since a new image (the engine can
   // replace the camera's depth whenever it likes) could reuse an old
   // view's handle.
-  VkImageView views[4]{reflect_weight_.view, reflect_surface_.view, depth->view,
-                       reflect_add_.view};
+  const ImageVK& history_in = reflect_history_[reflect_history_write_ ^ 1];
+  const ImageVK& info_in = reflect_info_[reflect_history_write_ ^ 1];
+  const ImageVK& history_out = reflect_history_[reflect_history_write_];
+  const ImageVK& info_out = reflect_info_[reflect_history_write_];
+  VkImageView views[kTraceBindings]{reflect_weight_.view, reflect_surface_.view,
+                                    depth->view,          reflect_add_.view,
+                                    VK_NULL_HANDLE,       VK_NULL_HANDLE,
+                                    history_in.view,      info_in.view,
+                                    history_out.view,     info_out.view};
   VkSampler sampler = GetSampler(TextureWrapping::kClamp,
                                  TextureWrapping::kClamp, false, false);
-  VkDescriptorImageInfo infos[4];
-  VkWriteDescriptorSet writes[5];
-  for (uint32_t i = 0; i < 4; i++) {
-    bool storage = i == 3;
-    infos[i] = {storage ? VK_NULL_HANDLE : sampler, views[i],
-                storage ? VK_IMAGE_LAYOUT_GENERAL
-                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const FrameResources& frame = frames_[frame_slot_];
+  VkDescriptorImageInfo infos[kTraceBindings];
+  VkDescriptorBufferInfo buffers[kTraceBindings];
+  VkWriteDescriptorSet writes[kTraceBindings];
+  for (uint32_t i = 0; i < kTraceBindings; i++) {
     writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     writes[i].dstSet = set;
     writes[i].dstBinding = i;
     writes[i].descriptorCount = 1;
-    writes[i].descriptorType = storage
-                                   ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                   : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    writes[i].pImageInfo = &infos[i];
+    writes[i].descriptorType = TraceBindingType(i);
+    switch (writes[i].descriptorType) {
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        buffers[i] = {i == 4 ? frame.lights.buffer : frame.motion.buffer, 0,
+                      VK_WHOLE_SIZE};
+        writes[i].pBufferInfo = &buffers[i];
+        break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        infos[i] = {VK_NULL_HANDLE, views[i], VK_IMAGE_LAYOUT_GENERAL};
+        writes[i].pImageInfo = &infos[i];
+        break;
+      default:
+        infos[i] = {sampler, views[i],
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[i].pImageInfo = &infos[i];
+        break;
+    }
   }
-  VkDescriptorBufferInfo lights{frames_[frame_slot_].lights.buffer, 0,
-                                VK_WHOLE_SIZE};
-  writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-  writes[4].dstSet = set;
-  writes[4].dstBinding = 4;
-  writes[4].descriptorCount = 1;
-  writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[4].pBufferInfo = &lights;
-  vkUpdateDescriptorSets(device_, 5, writes, 0, nullptr);
+  vkUpdateDescriptorSets(device_, kTraceBindings, writes, 0, nullptr);
 
   // The targets and depth, from what drew them to the trace; the result
   // image, from last frame's combine to the trace. (Single-sample depth
@@ -327,6 +370,21 @@ void RendererVK::TraceReflections_(ImageVK* depth,
                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, kSampled,
                            kRayStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT));
   reflect_add_.layout = VK_IMAGE_LAYOUT_GENERAL;
+  // Last frame's trace wrote what this one reads, and read what this one
+  // writes. (New ones hold nothing yet, and aren't read.)
+  for (int i = 0; i < 2; i++) {
+    bool write = i == reflect_history_write_;
+    for (ImageVK* image : {&reflect_history_[i], &reflect_info_[i]}) {
+      before.push_back(Barrier(
+          image->image, VK_IMAGE_ASPECT_COLOR_BIT, image->layout,
+          VK_IMAGE_LAYOUT_GENERAL, kRayStage,
+          write ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+          kRayStage,
+          write ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                : VK_ACCESS_2_SHADER_STORAGE_READ_BIT));
+      image->layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+  }
   Barriers(cmd_, before);
 
   VkPipeline pipeline = multisampled ? reflect_ms_pipeline_ : reflect_pipeline_;
@@ -340,7 +398,8 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.cam_pos[0] = reflect_cam_.x;
   push.cam_pos[1] = reflect_cam_.y;
   push.cam_pos[2] = reflect_cam_.z;
-  push.cam_pos[3] = 1.0f;
+  // Where this frame's rays are in their sequence, whose steps are 1024ths.
+  push.cam_pos[3] = static_cast<float>(frame_number_ % 1024);
   push.viewport[0] = viewport.l;
   push.viewport[1] = viewport.b;
   push.viewport[2] = viewport.width();
@@ -363,12 +422,24 @@ void RendererVK::TraceReflections_(ImageVK* depth,
     push.tint[i] = tint().v[i] * ambient_color().v[i];
   }
   push.tint[3] = lights_active_ ? static_cast<float>(light_count_) : 0.0f;
+  // Nor last frame's camera. History is laid out by the viewport.
+  bool same_viewport =
+      viewport.l == reflect_viewport_.l && viewport.r == reflect_viewport_.r
+      && viewport.b == reflect_viewport_.b && viewport.t == reflect_viewport_.t;
+  memcpy(push.prev_view_proj, view_proj_prev_.m, sizeof(push.prev_view_proj));
+  push.prev_cam_pos[0] = cam_prev_.x;
+  push.prev_cam_pos[1] = cam_prev_.y;
+  push.prev_cam_pos[2] = cam_prev_.z;
+  push.prev_cam_pos[3] = reflect_history_valid_ && same_viewport ? 1.0f : 0.0f;
+  reflect_viewport_ = viewport;
   vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
                      sizeof(push), &push);
   const VkStridedDeviceAddressRegionKHR* regions =
       reflect_regions_[multisampled ? 1 : 0];
   vkCmdTraceRaysKHR(cmd_, &regions[0], &regions[1], &regions[2], &regions[3],
                     reflect_add_.width, reflect_add_.height, 1);
+  reflect_wrote_ = true;
+  reflect_history_write_ ^= 1;
 
   // Back where drawing expects them, after the trace's reads; the
   // result to the combine.
@@ -525,29 +596,29 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
     return false;
   }
 
-  // Set 0: the weight, surface and depth to read, the result to write,
-  // and the frame's lights; set 1: the scene (the ray set); set 2: the
-  // bindless textures.
-  VkDescriptorSetLayoutBinding bindings[5]{};
-  for (uint32_t b = 0; b < 5; b++) {
+  // Set 0: see TraceBindingType; set 1: the scene (the ray set); set 2:
+  // the bindless textures.
+  VkDescriptorSetLayoutBinding bindings[kTraceBindings]{};
+  VkDescriptorPoolSize psizes[3]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0},
+                                 {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0},
+                                 {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0}};
+  for (uint32_t b = 0; b < kTraceBindings; b++) {
     bindings[b].binding = b;
-    bindings[b].descriptorType =
-        b == 4   ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-        : b == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                 : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[b].descriptorType = TraceBindingType(b);
     bindings[b].descriptorCount = 1;
     bindings[b].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    for (auto& size : psizes) {
+      if (size.type == bindings[b].descriptorType) {
+        size.descriptorCount += kFramesInFlight;
+      }
+    }
   }
   VkDescriptorSetLayoutCreateInfo linfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  linfo.bindingCount = 5;
+  linfo.bindingCount = kTraceBindings;
   linfo.pBindings = bindings;
   BA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &linfo, nullptr,
                                           &reflect_set_layout_));
-  VkDescriptorPoolSize psizes[3]{
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kFramesInFlight},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFramesInFlight},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight}};
   VkDescriptorPoolCreateInfo poolinfo{
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   poolinfo.maxSets = kFramesInFlight;
@@ -565,6 +636,8 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
   }
   VkDescriptorSetLayout layouts[3]{reflect_set_layout_, ray_set_layout_,
                                    bindless_layout_};
+  // What the device was checked for (see PickPhysicalDevice_).
+  static_assert(sizeof(ReflectTracePush) <= sizeof(PushConstants));
   VkPushConstantRange range{VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
                             sizeof(ReflectTracePush)};
   VkPipelineLayoutCreateInfo plinfo{
@@ -674,8 +747,10 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
 void RendererVK::DestroyReflectionResources_() {
   DestroyImageNow(&reflect_weight_);
   DestroyImageNow(&reflect_surface_);
-  DestroyImageNow(&reflect_history_[0]);
-  DestroyImageNow(&reflect_history_[1]);
+  for (int i = 0; i < 2; i++) {
+    DestroyImageNow(&reflect_history_[i]);
+    DestroyImageNow(&reflect_info_[i]);
+  }
   DestroyImageNow(&reflect_add_);
   for (auto& sbt : reflect_sbt_) {
     DestroyBufferNow(&sbt);
