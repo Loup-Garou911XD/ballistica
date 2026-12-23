@@ -234,6 +234,14 @@ void GraphicsServer::SetRenderProfile(bool on) {
   }
 }
 
+void GraphicsServer::SetRenderLook(const RenderLook& look) {
+  assert(g_base->app_adapter->InGraphicsContext());
+  render_look_ = look;
+  if (renderer_) {
+    renderer_->SetLook(look);
+  }
+}
+
 void GraphicsServer::UpdateRenderProfile_(double preprocess_ms,
                                           double render_ms) {
   render_profile_frames_++;
@@ -535,6 +543,7 @@ void GraphicsServer::LoadRenderer() {
   // (The renderer may have been created since settings last came
   // through.)
   renderer_->set_msaa_samples_requested(msaa_samples_requested_);
+  renderer_->SetLook(render_look_);
 
   // Ok we've got our qualities figured out; now load/update the renderer.
   renderer_->Load();

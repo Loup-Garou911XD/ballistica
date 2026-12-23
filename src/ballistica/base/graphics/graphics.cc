@@ -1691,6 +1691,34 @@ auto Graphics::set_render_debug_view(const std::string& name) -> bool {
   return true;
 }
 
+auto Graphics::set_render_look(const RenderLook& look) -> bool {
+  assert(g_base->InLogicThread());
+  for (float value : {look.sun_height.value_or(0.0f), look.sun_direction,
+                      look.shininess, look.powerup_shine, look.blur}) {
+    if (!std::isfinite(value)) {
+      return false;
+    }
+  }
+  RenderLook out;
+  if (look.sun_height) {
+    // At the horizon, everything would be in shadow.
+    out.sun_height = std::clamp(*look.sun_height, 5.0f, 90.0f);
+  }
+  out.sun_direction = std::fmod(look.sun_direction, 360.0f);
+  if (out.sun_direction < 0.0f) {
+    out.sun_direction += 360.0f;
+  }
+  out.shininess = std::clamp(look.shininess, 0.0f, 4.0f);
+  out.powerup_shine = std::clamp(look.powerup_shine, 0.0f, 1.0f);
+  out.blur = std::clamp(look.blur, 0.0f, 4.0f);
+  render_look_ = out;
+  g_base->app_adapter->PushGraphicsContextCall([out] {
+    assert(g_base->app_adapter->InGraphicsContext());
+    g_base->graphics_server->SetRenderLook(out);
+  });
+  return true;
+}
+
 namespace {
 
 /// Append one flat triangle (3 unshared verts sharing the face normal)

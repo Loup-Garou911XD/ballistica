@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ballistica/base/base.h"
+#include "ballistica/base/graphics/support/graphics_settings.h"
 #include "ballistica/shared/foundation/object.h"
 #include "ballistica/shared/generic/snapshot.h"
 #include "ballistica/shared/math/matrix44f.h"
@@ -66,6 +67,10 @@ class GraphicsServer {
   /// Switch render timing (BA_RENDER_PROFILE) on or off at runtime.
   /// Graphics context only.
   void SetRenderProfile(bool on);
+
+  /// Set the look renderers use, now and when one is created later.
+  /// Graphics context only.
+  void SetRenderLook(const RenderLook& look);
 
   /// Used by the logic thread to pass frame-defs to the graphics server for
   /// rendering.
@@ -411,6 +416,7 @@ class GraphicsServer {
   std::vector<Matrix44f> model_view_stack_;
   std::list<MeshData*> mesh_datas_;
   Renderer* renderer_{};
+  RenderLook render_look_;
   FrameDef* frame_def_{};
   std::mutex frame_def_mutex_{};
 };

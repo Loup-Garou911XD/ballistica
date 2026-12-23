@@ -43,6 +43,9 @@ layout(push_constant) uniform Push {
   // history).
   mat4 prev_view_proj;
   vec4 prev_cam_pos;
+  // How it should look (see RenderLook): x scales the strength of
+  // reflections, y is kFaceOnStrength for powerups, z scales kRoughness.
+  vec4 look;
 } pc;
 
 const int kFlagMiss = 1;
@@ -122,22 +125,29 @@ float NormalStep(ivec2 p, vec3 n) {
 // reflection type (see reflect_surface.glsl), where its reflection color
 // is white. Cube maps are mostly black with a few highlights, so weights
 // made for them would drown surfaces in a whole scene's worth of light.
+// (Powerups go by pc.look.y, which is the same by default.)
 const float kFaceOnStrength[8] =
     float[8](0.0, 0.1, 0.2, 0.1, 0.2, 0.25, 0.3, 0.0);
 
+const uint kTypePowerup = 2u;
+
 // How strongly a surface reflects what a ray hit, per channel: as its
 // type does face-on, more toward grazing angles (Schlick's Fresnel),
-// times its reflection color. `weight` has the view's tint and ambient
-// color in that, which the hit's color already has, so they come off.
-// Reflection colors above 1 (eyes have 3, to bring out a dark cube map)
-// count as 1, scaled down as a whole to keep their hue.
+// times its reflection color and pc.look.x, but never by more than 1.
+// `weight` has the view's tint and ambient color in that, which the hit's
+// color already has, so they come off. Reflection colors above 1 (eyes
+// have 3, to bring out a dark cube map) count as 1, scaled down as a
+// whole to keep their hue.
 vec3 HitStrength(vec4 weight, float n_dot_v) {
-  float f0 = kFaceOnStrength[ReflectType(weight)];
+  uint type = ReflectType(weight);
+  float f0 = type == kTypePowerup ? pc.look.y : kFaceOnStrength[type];
   float away = 1.0 - clamp(n_dot_v, 0.0, 1.0);
   float away2 = away * away;
   float f = f0 + (1.0 - f0) * away2 * away2 * away;
   vec3 scale = max(weight.rgb, vec3(0.0)) / max(pc.tint.rgb, vec3(1e-3));
-  return f * scale / max(1.0, max(scale.r, max(scale.g, scale.b)));
+  vec3 strength = f * scale / max(1.0, max(scale.r, max(scale.g, scale.b)));
+  strength *= pc.look.x;
+  return strength / max(1.0, max(strength.r, max(strength.g, strength.b)));
 }
 
 // Whether the sun is blocked from a hit's surface. Notes in the payload if
@@ -198,6 +208,10 @@ const float kRoughness[8] =
 const float kHistoryFrames[8] =
     float[8](1.0, 16.0, 8.0, 16.0, 8.0, 4.0, 2.0, 1.0);
 const int kFreshRays[8] = int[8](1, 4, 4, 4, 4, 2, 1, 1);
+
+// The most rays may stray, with pc.look.z above 1: wider, and they'd no
+// longer be about the mirror direction.
+const float kWidestRoughness = 0.8;
 
 // How far history may lag behind a reflection that turns, as a share of
 // the cone it's blurred by anyway.
@@ -398,7 +412,7 @@ void main() {
   vec3 cube = textureLod(cubes[nonuniformEXT(ReflectCubeSlot(weight))], dir,
                          SurfaceCubeLod(surface))
                   .rgb;
-  vec3 miss = weight.rgb * cube;
+  vec3 miss = pc.look.x * weight.rgb * cube;
   vec3 strength = HitStrength(weight, -dot(view_dir, n));
   float strongest = max(strength.r, max(strength.g, strength.b));
 
@@ -411,7 +425,7 @@ void main() {
   float highlight = max(miss.r, max(miss.g, miss.b));
   float contrast = max(strongest, highlight);
   int fresh_rays = clamp(int(ceil(40.0 * contrast)), 1, kFreshRays[type]);
-  float roughness = kRoughness[type];
+  float roughness = min(pc.look.z * kRoughness[type], kWidestRoughness);
   float cone = tan(roughness);
   vec3 t, b;
   Basis(dir, t, b);

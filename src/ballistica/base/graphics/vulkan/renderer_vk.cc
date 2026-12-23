@@ -1689,6 +1689,25 @@ auto RendererVK::DebugViewFromEnv_() -> int {
 
 void RendererVK::SetDebugView(int view) { debug_view_ = view; }
 
+void RendererVK::SetLook(const RenderLook& look) {
+  assert(g_base->app_adapter->InGraphicsContext());
+  bool sun = look.sun_height != look_.sun_height
+             || (look.sun_height && look.sun_direction != look_.sun_direction);
+  bool blur = look.blur != look_.blur;
+  look_ = look;
+  // Drop history that holds the old look, or it would fade out over the
+  // next frames. (Both flags: this frame may have begun already.) The
+  // reflections' has what rays hit, sun shadows included, but not how
+  // strongly it shows, so shininess leaves it alone. The other has shadows
+  // and occlusion, whose one frame count per pixel means they go together.
+  if (sun || blur) {
+    reflect_wrote_ = reflect_history_valid_ = false;
+  }
+  if (sun && (ray_features_ & kObjectRayShadows) != 0) {
+    history_wrote_ = history_valid_ = false;
+  }
+}
+
 void RendererVK::ReadGPUTimestamps_(FrameResources* frame) {
   if (!frame->timed) {
     return;

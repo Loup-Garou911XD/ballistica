@@ -76,6 +76,7 @@ struct ReflectTracePush {
   float tint[4];
   float prev_view_proj[16];
   float prev_cam_pos[4];
+  float look[4];
 };
 
 /// reflect.rgen's flags (params.z).
@@ -432,6 +433,9 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.prev_cam_pos[2] = cam_prev_.z;
   push.prev_cam_pos[3] = reflect_history_valid_ && same_viewport ? 1.0f : 0.0f;
   reflect_viewport_ = viewport;
+  push.look[0] = look_.shininess;
+  push.look[1] = look_.powerup_shine;
+  push.look[2] = look_.blur;
   vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
                      sizeof(push), &push);
   const VkStridedDeviceAddressRegionKHR* regions =

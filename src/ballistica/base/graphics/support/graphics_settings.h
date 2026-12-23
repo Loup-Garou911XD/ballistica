@@ -3,6 +3,8 @@
 #ifndef BALLISTICA_BASE_GRAPHICS_SUPPORT_GRAPHICS_SETTINGS_H_
 #define BALLISTICA_BASE_GRAPHICS_SUPPORT_GRAPHICS_SETTINGS_H_
 
+#include <optional>
+
 #include "ballistica/base/base.h"
 #include "ballistica/shared/math/rect.h"
 #include "ballistica/shared/math/vector2f.h"
@@ -37,6 +39,24 @@ struct GraphicsSettings {
   TextureQualityRequest texture_quality;
   // See Graphics::MSAAFromAppConfig().
   int msaa_samples_requested;
+};
+
+/// Overrides for how ray tracing looks, for comparing looks while the
+/// game runs (the dev console's Vulkan tab). Not saved. The defaults
+/// change nothing.
+struct RenderLook {
+  /// The sun's height in degrees above the horizon; without one, the map
+  /// says where the sun is and sun_direction does nothing.
+  std::optional<float> sun_height;
+  /// Which way the sun is, in degrees clockwise from above: 0 is away
+  /// from the usual camera (-z), 90 to its right (+x).
+  float sun_direction{180.0f};
+  /// Multiplies the strength of reflections.
+  float shininess{1.0f};
+  /// How much of its color a powerup box facing the viewer reflects (0-1).
+  float powerup_shine{0.2f};
+  /// Multiplies how far reflection rays stray from the mirror direction.
+  float blur{1.0f};
 };
 
 }  // namespace ballistica::base
