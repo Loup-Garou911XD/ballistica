@@ -192,7 +192,7 @@ vec3 LitHit(vec3 at, float far) {
 // Per reflection type (see reflect_surface.glsl): how far rays stray from
 // the mirror direction (half the cone's angle, in radians), how many
 // frames their results average over, and how many rays a pixel gets at
-// most when it has no history to lean on.
+// most when it has no history to lean on, or only a short one.
 const float kRoughness[8] =
     float[8](0.0, 0.35, 0.12, 0.35, 0.08, 0.04, 0.01, 0.0);
 const float kHistoryFrames[8] =
@@ -203,50 +203,62 @@ const int kFreshRays[8] = int[8](1, 4, 4, 4, 4, 2, 1, 1);
 // the cone it's blurred by anyway.
 const float kLagShare = 0.5;
 
+// How many frames a pixel treats what it shows as moving after a ray hit
+// something that does. How many rays a pixel takes and how long its
+// history is must never go by what this frame's rays hit, or hits and
+// misses count differently and the average is off: small things all but
+// vanish. So a hit only matters from the next frame on, and for longer
+// than rays may take to find the thing again.
+const uint kMovingHold = 16u;
+
+// How much of its nearness a pixel keeps from one frame to the next.
+const float kNearnessKept = 31.0 / 32.0;
+
 // What a pixel's history was seen from.
 struct HistoryInfo {
   // Distance from the camera.
   float dist;
   // How many frames it averages (0 for none).
   float frames;
-  // Whether its last rays hit something moving.
-  bool moving;
-  // 1 over the distance to the nearest thing the rays hit, fading as that
-  // does from the average (0 for nothing).
+  // Counts down the frames since a ray hit something moving (see
+  // kMovingHold; 0 for none lately).
+  uint moving;
+  // 1 over the distance to the nearest thing rays hit, slowly fading (0
+  // for nothing).
   float nearness;
   vec3 normal;
 };
 
 uvec4 PackHistoryInfo(HistoryInfo info) {
-  uint a = packHalf2x16(
-      vec2(info.dist, info.moving ? -info.frames : info.frames));
-  uint b = packHalf2x16(vec2(info.nearness, 0.0));
+  uint a = packHalf2x16(vec2(info.dist, info.nearness));
   uint n = packUnorm4x8(vec4(0.5 * OctEncode(info.normal) + 0.5, 0.0, 0.0));
-  return uvec4(a & 0xFFFFu, a >> 16, b & 0xFFFFu, n & 0xFFFFu);
+  // Up to 16 frames in 64ths.
+  uint frames = uint(64.0 * info.frames + 0.5);
+  return uvec4(a & 0xFFFFu, (frames << 5) | info.moving, a >> 16, n & 0xFFFFu);
 }
 
 HistoryInfo UnpackHistoryInfo(uvec4 v) {
-  vec2 a = unpackHalf2x16(v.x | (v.y << 16));
-  return HistoryInfo(a.x, abs(a.y), a.y < 0.0, unpackHalf2x16(v.z).x,
+  vec2 a = unpackHalf2x16(v.x | (v.z << 16));
+  return HistoryInfo(a.x, float(v.y >> 5) / 64.0, v.y & 31u, a.y,
                      OctDecode(2.0 * unpackUnorm4x8(v.w).xy - 1.0));
 }
 
 // Last frame's history for the surface point that was at `prev`, facing
 // `n`, then; false for none: the draw is new, there's no history, it was
 // off screen, or what was there wasn't this surface (see ReadHistory in
-// object.frag). Where the last rays hit something moving, what's there now
-// may have just changed, so that's dropped rather than left to trail.
+// object.frag). The tests are written so NaNs fail them. `nearest` is the
+// most nearness any pixel around it had.
 bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
-                 out HistoryInfo info) {
+                 out HistoryInfo info, out float nearest) {
   if (pc.prev_cam_pos.w < 0.5 || motion_slot < 0.0) {
     return false;
   }
   vec4 clip = pc.prev_view_proj * vec4(prev, 1.0);
-  if (clip.w <= 0.0) {
+  if (!(clip.w > 0.0)) {
     return false;
   }
   vec2 at = 0.5 * clip.xy / clip.w + 0.5;
-  if (any(lessThan(at, vec2(0.0))) || any(greaterThanEqual(at, vec2(1.0)))) {
+  if (!(all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, vec2(1.0))))) {
     return false;
   }
   ivec2 p = ivec2(pc.viewport.xy + at * pc.viewport.zw);
@@ -254,12 +266,32 @@ bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
   float expected = distance(prev, pc.prev_cam_pos.xyz);
   // (About 25 degrees: around an edge, or a pixel over on something small
   // and round.)
-  if (info.frames == 0.0 || info.moving
-      || abs(info.dist - expected) > 0.01 * expected
-      || dot(info.normal, n) < 0.9) {
+  if (info.frames == 0.0 || !(abs(info.dist - expected) <= 0.01 * expected)
+      || !(dot(info.normal, n) >= 0.9)) {
     return false;
   }
   result = imageLoad(history_in, p);
+
+  // Something small may take this pixel's rays many frames to find, so it
+  // also goes by what those around it (nearer and farther in turn) hit
+  // in the last few: likely the same, or something on its way here. Not by
+  // what they only heard of, or that would spread.
+  info.moving = max(info.moving, 1u) - 1u;
+  nearest = info.nearness;
+  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  const float kReach[4] = float[4](3.0, 6.0, 10.0, 15.0);
+  const uint kHeard = kMovingHold - 3u;
+  int turn = int(pc.cam_pos.w);
+  for (int i = 0; i < 8; i++) {
+    float phi = 0.7853982 * float(i);
+    ivec2 d = ivec2(round(kReach[(turn + i) & 3] * vec2(cos(phi), sin(phi))));
+    HistoryInfo other = UnpackHistoryInfo(
+        imageLoad(info_in, clamp(p + d, ivec2(0), last)));
+    if (other.moving > kHeard) {
+      info.moving = max(info.moving, kHeard);
+    }
+    nearest = max(nearest, other.nearness);
+  }
   return true;
 }
 
@@ -352,9 +384,11 @@ void main() {
   vec3 prev_dir = reflect(normalize(prev - pc.prev_cam_pos.xyz), prev_n);
   vec4 past;
   HistoryInfo info;
-  if (!ReadHistory(prev, prev_n, motion_slot, past, info)) {
+  float nearest;
+  if (!ReadHistory(prev, prev_n, motion_slot, past, info, nearest)) {
     past = vec4(0.0);
-    info = HistoryInfo(0.0, 0.0, false, 0.0, n);
+    info = HistoryInfo(0.0, 0.0, 0u, 0.0, n);
+    nearest = 0.0;
   }
 
   // Rays that miss show what the cube map sample would have, straight from
@@ -368,12 +402,12 @@ void main() {
   vec3 strength = HitStrength(weight, -dot(view_dir, n));
   float strongest = max(strength.r, max(strength.g, strength.b));
 
-  // The rays, each frame's from the next place in the pixel's sequence.
-  // Without history, or once one hits something moving (which keeps it
-  // short), a few go out, a quarter of the cone's radius and turn apart;
-  // fewer where hits and misses add so little that the noise won't show
-  // (characters, mostly). With history one does, except on bright
-  // highlights that some rays miss into and some don't.
+  // The rays, each frame's from the next places in the pixel's sequence.
+  // Without history, or while something moving is in view (which keeps it
+  // short), a few go out; fewer where hits and misses add so little that
+  // the noise won't show (characters, mostly). Otherwise one does, except
+  // on bright highlights that some rays miss into and some don't. None of
+  // this goes by what this frame's rays hit (see kMovingHold).
   float highlight = max(miss.r, max(miss.g, miss.b));
   float contrast = max(strongest, highlight);
   int fresh_rays = clamp(int(ceil(40.0 * contrast)), 1, kFreshRays[type]);
@@ -381,11 +415,11 @@ void main() {
   float cone = tan(roughness);
   vec3 t, b;
   Basis(dir, t, b);
-  vec2 place = SequenceSample(SequenceStart(vec2(p) + 0.5), pc.cam_pos.w);
+  vec2 start = SequenceStart(vec2(p) + 0.5);
   bool fresh = info.frames == 0.0;
-  int rays = fresh ? fresh_rays : 1;
+  int rays = fresh || info.moving > 0u ? fresh_rays : 1;
   if (!fresh && past.a > 0.05 && past.a < 0.95) {
-    rays = clamp(int(8.0 * highlight), 1, kFreshRays[type]);
+    rays = max(rays, clamp(int(8.0 * highlight), 1, kFreshRays[type]));
   }
   // The pixel's cone, for the hit's mip level. A flat mirror doesn't
   // change how it widens; on a curved one the ray turns by twice what
@@ -394,11 +428,14 @@ void main() {
   float spread = pc.params.w + 2.0 * NormalStep(p, n) + 0.5 * roughness;
   // What they hit: color, and 1 for each that did.
   vec4 now = vec4(0.0);
-  float nearness = 0.0;
-  bool moving = false;
+  float nearness = kNearnessKept * info.nearness;
+  uint moving = info.moving;
   for (int i = 0; i < rays && (flags & kFlagMiss) == 0; i++) {
-    vec3 ray =
-        TiltedRay(dir, t, b, n, cone, fract(place + 0.25 * float(i)));
+    // (Five places a frame, whatever the count: that spreads both one ray
+    // a frame and four evenly over the following frames. Offsets of a
+    // quarter don't: the sequence's own step is close to three quarters.)
+    vec2 place = SequenceSample(start, 5.0 * pc.cam_pos.w + float(i));
+    vec3 ray = TiltedRay(dir, t, b, n, cone, place);
     payload.color = vec3(width, 0.0, 0.0);
     payload.dist = spread;
     payload.add = vec3(0.0);
@@ -418,30 +455,32 @@ void main() {
                 1.0);
     nearness = max(nearness, 1.0 / max(payload.dist, 1e-3));
     if ((payload.flags & kReflectHitMoving) != 0u) {
-      moving = true;
-      rays = max(rays, fresh_rays);
+      moving = kMovingHold;
     }
   }
   now /= float(rays);
+  // One bad value would stay in history, and spread from there.
+  if (any(isnan(now)) || any(isinf(now))) {
+    now = vec4(0.0);
+  }
 
   // Average with history: as many frames as the type allows, but only two
   // while something moving is in view, and fewer the faster the reflection
   // turns, as the camera or the surface moves (the surface point is
   // followed, but what it shows changes). That goes by how far off from
   // now's direction this point looked last frame, seen from where it was
-  // then, at the nearest thing it shows: that shifts the most.
+  // then, at the nearest thing it has shown: that shifts the most.
   float cap = kHistoryFrames[type];
-  if (moving) {
+  if (info.moving > 0u) {
     cap = min(cap, 2.0);
   }
-  vec3 seen = dir + (origin - prev) * max(nearness, info.nearness);
+  vec3 seen = dir + (origin - prev) * nearest;
   float turn = length(normalize(seen) - prev_dir);
   cap = min(cap, 1.0 + kLagShare * roughness / max(turn, 1e-6));
   // A first frame's extra rays count as frames.
   float frames = fresh ? float(rays) : info.frames + 1.0;
   float blend = fresh ? 1.0 : 1.0 / min(frames, cap);
   vec4 result = mix(past, now, blend);
-  nearness = max(nearness, info.nearness * (1.0 - blend));
   imageStore(history_out, p, result);
   imageStore(info_out, p,
              PackHistoryInfo(HistoryInfo(surface.w, min(frames, cap), moving,
