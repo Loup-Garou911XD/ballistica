@@ -1100,11 +1100,9 @@ class RendererVK : public Renderer {
   float ray_model_world_[16]{};
   VkDescriptorSetLayout ray_set_layout_{};
   VkDescriptorPool ray_pool_{};
-  /// The device can index big texture arrays (descriptor indexing), so
-  /// hit data gets texture slots.
-  bool bindless_supported_{};
   /// Every texture with a slot, by slot (2D binding 0, cube binding 1);
-  /// see ray_hit_data_vk.cc. Not bound by drawing pipelines.
+  /// see ray_hit_data_vk.cc. Not bound by drawing pipelines, and only
+  /// there where the device supports reflections.
   VkDescriptorSetLayout bindless_layout_{};
   VkDescriptorPool bindless_pool_{};
   VkDescriptorSet bindless_set_{};

@@ -1465,29 +1465,16 @@ void RendererVK::CreateDevice_() {
     f13.pNext = &f12;
     f12.pNext = &as;
     as.pNext = &rq;
-    // Hit data's bindless texture arrays (ray_hit_data_vk.cc): indexed
-    // per ray, mostly empty, and written while frames in flight read
-    // other slots.
-    VkPhysicalDeviceVulkan12Features have{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    f2.pNext = &have;
-    vkGetPhysicalDeviceFeatures2(physical_device_, &f2);
-    bindless_supported_ = have.runtimeDescriptorArray
-                          && have.shaderSampledImageArrayNonUniformIndexing
-                          && have.descriptorBindingPartiallyBound
-                          && have.descriptorBindingSampledImageUpdateAfterBind
-                          && have.descriptorBindingUpdateUnusedWhilePending;
-    if (bindless_supported_) {
+    // Reflections (WantRayTracing_ checked for all of these): ray tracing
+    // pipelines, and hit data's bindless texture arrays
+    // (ray_hit_data_vk.cc), indexed per ray, mostly empty, and written
+    // while frames in flight read other slots.
+    if (reflections_supported_) {
       f12.runtimeDescriptorArray = VK_TRUE;
       f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
       f12.descriptorBindingPartiallyBound = VK_TRUE;
       f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
       f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
-    }
-    // Reflections need the bindless arrays as well
-    // (WantRayTracing_ checks the same features).
-    if (reflections_supported_ && bindless_supported_) {
       rtp.rayTracingPipeline = VK_TRUE;
       rq.pNext = &rtp;
     }

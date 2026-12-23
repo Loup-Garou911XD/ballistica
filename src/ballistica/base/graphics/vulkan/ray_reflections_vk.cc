@@ -183,9 +183,11 @@ void RendererVK::BeginReflectionFrame_() {
   // Only last frame's results are history, not older ones.
   reflect_history_valid_ = reflect_wrote_ && view_prev_set_;
   reflect_wrote_ = false;
+  // They go on the camera target, which lower qualities don't have. A
+  // frame that starts before it's there keeps its cube maps.
   // (Misses need the bindless cube maps; WantRayTracing_ checked for
   // what they and the targets take.)
-  bool want = ReflectionsWanted_();
+  bool want = ReflectionsWanted_() && HistoryTarget_() != nullptr;
   assert(!want || bindless_set_ != VK_NULL_HANDLE);
   if (want && reflect_pipeline_ == VK_NULL_HANDLE
       && !reflect_pipeline_failed_) {

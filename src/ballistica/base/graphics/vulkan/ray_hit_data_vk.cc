@@ -62,17 +62,9 @@ auto RendererVK::TextureArraysFit_() const -> bool {
 }
 
 void RendererVK::CreateHitDataResources_() {
-  if (!bindless_supported_) {
-    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
-                         "Vulkan hit data: no descriptor indexing, so no"
-                         " texture slots.");
-    return;
-  }
-  if (!TextureArraysFit_()) {
-    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
-                         "Vulkan hit data: texture arrays too big for this"
-                         " device, so no texture slots.");
-    bindless_supported_ = false;
+  // Only reflections look textures up. Without the arrays, every texture's
+  // slot is 0; shadow and occlusion rays only read rows' flags.
+  if (!reflections_supported_) {
     return;
   }
 
