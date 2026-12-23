@@ -525,6 +525,10 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
     ray_builds_.push_back(build);
   }
 
+  if (moving) {
+    ray_moving_frame_ = frame_number_;
+  }
+
   RayFrameVK& rf = ray_frames_[frame_slot_];
   if (rf.count < rf.capacity) {
     VkAccelerationStructureInstanceKHR instance{};
@@ -608,13 +612,18 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
   }
   tlas_info.geometryCount = 1;
   tlas_info.pGeometries = &tlas_geometry;
-  VkAccelerationStructureBuildSizesInfoKHR sizes{
-      VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-  g_rt.build_sizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                   &tlas_info, &count, &sizes);
+  VkDeviceSize tlas_scratch = rf.update_scratch_size;
+  if (!refit) {
+    // (Asking the driver takes several microseconds.)
+    VkAccelerationStructureBuildSizesInfoKHR sizes{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    g_rt.build_sizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                     &tlas_info, &count, &sizes);
+    tlas_scratch = sizes.buildScratchSize;
+    rf.update_scratch_size = sizes.updateScratchSize;
+  }
   VkDeviceSize tlas_offset = total;
-  total += (refit ? sizes.updateScratchSize : sizes.buildScratchSize)
-           + ray_scratch_alignment_;
+  total += tlas_scratch + ray_scratch_alignment_;
   if (rf.scratch.size < total) {
     DestroyBufferDeferred(&rf.scratch);
     rf.scratch = CreateDeviceBuffer_(

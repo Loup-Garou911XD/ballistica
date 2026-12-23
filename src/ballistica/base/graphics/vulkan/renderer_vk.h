@@ -620,8 +620,10 @@ class RendererVK : public Renderer {
     /// How many instances tlas was last built with; none before its first
     /// build.
     std::optional<uint32_t> built_count;
-    /// How often it was updated since its last full build.
+    /// How often it was updated since its last full build, and the
+    /// scratch space that takes with as many instances.
     int refits{};
+    VkDeviceSize update_scratch_size{};
     BufferVK scratch;
     VkDescriptorSet set{};
   };
@@ -751,10 +753,13 @@ class RendererVK : public Renderer {
   /// scope, which must be active.
   void CombineReflections_(VkFormat color_format, VkFormat depth_format,
                            VkSampleCountFlagBits samples);
-  /// Create the trace's pipelines and what they use; logs why and
-  /// returns false, with nothing left behind, if the driver can't.
-  auto CreateReflectionPipeline_() -> bool;
-  void DestroyReflectionPipeline_();
+  /// The trace's pipeline for multisampled targets or for others, created
+  /// when first asked for; null if the driver can't (which gets logged
+  /// once).
+  auto ReflectionPipeline_(bool multisampled) -> VkPipeline;
+  /// The descriptor sets and layout both share.
+  void CreateReflectionLayout_();
+  void DestroyReflectionPipelines_();
   auto ReflectCombinePipeline_(VkFormat color_format, VkFormat depth_format,
                                VkSampleCountFlagBits samples, bool history,
                                bool overwrite) -> VkPipeline;
@@ -1077,13 +1082,12 @@ class RendererVK : public Renderer {
   VkDescriptorSet reflect_sets_[kFramesInFlight]{};
   VkPipelineLayout reflect_layout_{};
   /// Groups: ray generation 0, miss 1, hit group 2. The second reads
-  /// multisampled targets.
-  VkPipeline reflect_pipeline_{};
-  VkPipeline reflect_ms_pipeline_{};
+  /// multisampled targets. See ReflectionPipeline_.
+  VkPipeline reflect_pipelines_[2]{};
   /// Shader binding tables, one per pipeline, and their regions.
   BufferVK reflect_sbt_[2];
   VkStridedDeviceAddressRegionKHR reflect_regions_[2][4]{};
-  bool reflect_pipeline_failed_{};
+  bool reflect_pipeline_failed_[2]{};
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
   RayTracingSettings ray_settings_;
@@ -1093,6 +1097,8 @@ class RendererVK : public Renderer {
   /// The pending draw moved since last frame (or is new), so rays that
   /// hit it shouldn't lean on history (see MotionSlot_).
   bool ray_draw_moving_{};
+  /// The last frame with something moving in the scene.
+  uint64_t ray_moving_frame_{};
   /// This view's lights are in the frame's light buffer, and the shader
   /// lights with them in place of their blobs.
   bool lights_active_{};

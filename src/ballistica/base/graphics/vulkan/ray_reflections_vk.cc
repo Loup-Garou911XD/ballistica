@@ -84,6 +84,11 @@ constexpr int kTraceMiss = 1;
 constexpr int kTraceDebugWeight = 2;
 constexpr int kTraceDebugResult = 4;
 constexpr int kTraceShadowAll = 8;
+constexpr int kTraceAllStill = 16;
+
+/// How many frames before this one reflect.rgen's ReadHistory still looks
+/// for hits on moving things in.
+constexpr uint32_t kMovingHeardFrames = 3;
 
 /// The debug flags the environment and the debug view ask for.
 auto TraceDebugFlags(int debug_view) -> int {
@@ -189,11 +194,11 @@ void RendererVK::BeginReflectionFrame_() {
   // what they and the targets take.)
   bool want = ReflectionsWanted_() && HistoryTarget_() != nullptr;
   assert(!want || bindless_set_ != VK_NULL_HANDLE);
-  if (want && reflect_pipeline_ == VK_NULL_HANDLE
-      && !reflect_pipeline_failed_) {
-    reflect_pipeline_failed_ = !CreateReflectionPipeline_();
-  }
-  reflections_active_ = want && reflect_pipeline_ != VK_NULL_HANDLE;
+  reflections_active_ =
+      want
+      && ReflectionPipeline_(
+             main_view_data()->camera_msaa_render_target.exists())
+             != VK_NULL_HANDLE;
 }
 
 auto RendererVK::ReflectionAttachments_(RenderTarget* target,
@@ -213,8 +218,11 @@ auto RendererVK::ReflectionAttachments_(RenderTarget* target,
   reflect_need_w_ = color->width;
   reflect_need_h_ = color->height;
   reflect_need_samples_ = samples;
-  // Images for a different size get replaced at the end of the frame.
-  if (reflect_weight_.image == VK_NULL_HANDLE
+  // Images for a different size get replaced at the end of the frame. (With
+  // the right images there's a pipeline too, unless the target changed
+  // since the frame began.)
+  if (reflect_pipelines_[samples != VK_SAMPLE_COUNT_1_BIT] == VK_NULL_HANDLE
+      || reflect_weight_.image == VK_NULL_HANDLE
       || reflect_weight_.width != color->width
       || reflect_weight_.height != color->height
       || reflect_weight_.samples != samples) {
@@ -387,8 +395,8 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   }
   Barriers(cmd_, before);
 
-  VkPipeline pipeline = multisampled ? reflect_ms_pipeline_ : reflect_pipeline_;
-  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pipeline);
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                    reflect_pipelines_[multisampled ? 1 : 0]);
   VkDescriptorSet sets[3]{set, ray_frames_[frame_slot_].set, bindless_set_};
   vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                           reflect_layout_, 0, 3, sets, 0, nullptr);
@@ -408,7 +416,9 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.params[1] = reflect_depth_max_ - reflect_depth_min_;
   push.params[2] = static_cast<float>(
       TraceDebugFlags(debug_view_)
-      | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0));
+      | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0)
+      | (frame_number_ > ray_moving_frame_ + kMovingHeardFrames ? kTraceAllStill
+                                                                : 0));
   // One pixel's height at distance 1: the projection's y scale is the
   // length of clip y's row.
   const float* vp = reflect_view_proj_.m;
@@ -585,20 +595,7 @@ auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
   return pipeline;
 }
 
-auto RendererVK::CreateReflectionPipeline_() -> bool {
-  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
-  VkPhysicalDeviceProperties2 p2{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-  p2.pNext = &rtp;
-  vkGetPhysicalDeviceProperties2(physical_device_, &p2);
-  if (rtp.maxRayRecursionDepth < 1 || rtp.shaderGroupHandleSize == 0) {
-    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
-                         "Ray traced reflections: no usable ray tracing"
-                         " pipelines.");
-    return false;
-  }
-
+void RendererVK::CreateReflectionLayout_() {
   // Set 0: see TraceBindingType; set 1: the scene (the ray set); set 2:
   // the bindless textures.
   VkDescriptorSetLayoutBinding bindings[kTraceBindings]{};
@@ -651,6 +648,32 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
   plinfo.pPushConstantRanges = &range;
   BA_VK_CHECK(
       vkCreatePipelineLayout(device_, &plinfo, nullptr, &reflect_layout_));
+}
+
+auto RendererVK::ReflectionPipeline_(bool multisampled) -> VkPipeline {
+  // Only the one in use, as creating them can take half a second each
+  // where the driver hasn't cached them.
+  int variant = multisampled ? 1 : 0;
+  VkPipeline& pipeline = reflect_pipelines_[variant];
+  if (pipeline != VK_NULL_HANDLE || reflect_pipeline_failed_[variant]) {
+    return pipeline;
+  }
+  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+  VkPhysicalDeviceProperties2 p2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  p2.pNext = &rtp;
+  vkGetPhysicalDeviceProperties2(physical_device_, &p2);
+  if (rtp.maxRayRecursionDepth < 1 || rtp.shaderGroupHandleSize == 0) {
+    reflect_pipeline_failed_[variant] = true;
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
+                         "Ray traced reflections: no usable ray tracing"
+                         " pipelines.");
+    return VK_NULL_HANDLE;
+  }
+  if (reflect_layout_ == VK_NULL_HANDLE) {
+    CreateReflectionLayout_();
+  }
 
   auto make_module = [this](const uint32_t* code, size_t size) {
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -660,107 +683,100 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
     BA_VK_CHECK(vkCreateShaderModule(device_, &info, nullptr, &m));
     return m;
   };
-  VkShaderModule rgen[2]{
-      make_module(kVkShaderReflectRgen, sizeof(kVkShaderReflectRgen)),
-      make_module(kVkShaderReflectMsRgen, sizeof(kVkShaderReflectMsRgen))};
-  VkShaderModule rmiss =
-      make_module(kVkShaderReflectRmiss, sizeof(kVkShaderReflectRmiss));
-  VkShaderModule rchit =
-      make_module(kVkShaderReflectRchit, sizeof(kVkShaderReflectRchit));
-
+  VkShaderModule modules[3]{
+      multisampled
+          ? make_module(kVkShaderReflectMsRgen, sizeof(kVkShaderReflectMsRgen))
+          : make_module(kVkShaderReflectRgen, sizeof(kVkShaderReflectRgen)),
+      make_module(kVkShaderReflectRmiss, sizeof(kVkShaderReflectRmiss)),
+      make_module(kVkShaderReflectRchit, sizeof(kVkShaderReflectRchit))};
+  VkShaderStageFlagBits stage_bits[3]{VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                                      VK_SHADER_STAGE_MISS_BIT_KHR,
+                                      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
+  VkPipelineShaderStageCreateInfo stages[3]{};
+  for (int s = 0; s < 3; s++) {
+    stages[s].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[s].stage = stage_bits[s];
+    stages[s].module = modules[s];
+    stages[s].pName = "main";
+  }
   // Groups: ray generation 0, miss 1, hit group 2 (closest hit).
   constexpr uint32_t kGroups = 3;
+  VkRayTracingShaderGroupCreateInfoKHR groups[kGroups]{};
+  for (uint32_t g = 0; g < kGroups; g++) {
+    groups[g].sType =
+        VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+    groups[g].generalShader = VK_SHADER_UNUSED_KHR;
+    groups[g].closestHitShader = VK_SHADER_UNUSED_KHR;
+    groups[g].anyHitShader = VK_SHADER_UNUSED_KHR;
+    groups[g].intersectionShader = VK_SHADER_UNUSED_KHR;
+  }
+  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[0].generalShader = 0;
+  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[1].generalShader = 1;
+  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+  groups[2].closestHitShader = 2;
+  VkRayTracingPipelineCreateInfoKHR info{
+      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+  info.stageCount = 3;
+  info.pStages = stages;
+  info.groupCount = kGroups;
+  info.pGroups = groups;
+  // The sun shadow ray for a hit is a ray query in ray generation, so
+  // shaders never trace from a hit.
+  info.maxPipelineRayRecursionDepth = 1;
+  info.layout = reflect_layout_;
+  VkResult result = vkCreateRayTracingPipelinesKHR(
+      device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+  for (VkShaderModule m : modules) {
+    vkDestroyShaderModule(device_, m, nullptr);
+  }
+
   VkDeviceSize handle_size = rtp.shaderGroupHandleSize;
+  std::vector<uint8_t> handles(kGroups * handle_size);
+  if (result == VK_SUCCESS) {
+    result = vkGetRayTracingShaderGroupHandlesKHR(
+        device_, pipeline, 0, kGroups, handles.size(), handles.data());
+  }
+  if (result != VK_SUCCESS) {
+    // Everything keeps its cube map then (see BeginReflectionFrame_).
+    vkDestroyPipeline(device_, pipeline, nullptr);
+    pipeline = VK_NULL_HANDLE;
+    reflect_pipeline_failed_[variant] = true;
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kWarning,
+        std::string("Ray traced reflections: can't create their pipeline (")
+            + VkResultName(result) + "); leaving them off.");
+    return VK_NULL_HANDLE;
+  }
+
+  // Each group's handle at the start of its own aligned region.
   VkDeviceSize base_align = std::max<VkDeviceSize>(
       1,
       std::max(rtp.shaderGroupBaseAlignment, rtp.shaderGroupHandleAlignment));
   VkDeviceSize region = AlignUp(handle_size, base_align);
-  VkResult result = VK_SUCCESS;
-  for (int variant = 0; variant < 2 && result == VK_SUCCESS; variant++) {
-    VkPipelineShaderStageCreateInfo stages[3]{};
-    VkShaderStageFlagBits stage_bits[3]{VK_SHADER_STAGE_RAYGEN_BIT_KHR,
-                                        VK_SHADER_STAGE_MISS_BIT_KHR,
-                                        VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
-    VkShaderModule modules[3]{rgen[variant], rmiss, rchit};
-    for (int s = 0; s < 3; s++) {
-      stages[s].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-      stages[s].stage = stage_bits[s];
-      stages[s].module = modules[s];
-      stages[s].pName = "main";
-    }
-    VkRayTracingShaderGroupCreateInfoKHR groups[kGroups]{};
-    for (uint32_t g = 0; g < kGroups; g++) {
-      groups[g].sType =
-          VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-      groups[g].generalShader = VK_SHADER_UNUSED_KHR;
-      groups[g].closestHitShader = VK_SHADER_UNUSED_KHR;
-      groups[g].anyHitShader = VK_SHADER_UNUSED_KHR;
-      groups[g].intersectionShader = VK_SHADER_UNUSED_KHR;
-    }
-    groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-    groups[0].generalShader = 0;
-    groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-    groups[1].generalShader = 1;
-    groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-    groups[2].closestHitShader = 2;
-    VkRayTracingPipelineCreateInfoKHR info{
-        VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
-    info.stageCount = 3;
-    info.pStages = stages;
-    info.groupCount = kGroups;
-    info.pGroups = groups;
-    // The sun shadow ray for a hit is a ray query in ray generation, so
-    // shaders never trace from a hit.
-    info.maxPipelineRayRecursionDepth = 1;
-    info.layout = reflect_layout_;
-    VkPipeline* out = variant == 0 ? &reflect_pipeline_ : &reflect_ms_pipeline_;
-    result = vkCreateRayTracingPipelinesKHR(
-        device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, out);
-    if (result != VK_SUCCESS) {
-      break;
-    }
-
-    // Each group's handle at the start of its own aligned region.
-    std::vector<uint8_t> handles(kGroups * handle_size);
-    result = vkGetRayTracingShaderGroupHandlesKHR(
-        device_, *out, 0, kGroups, handles.size(), handles.data());
-    if (result != VK_SUCCESS) {
-      break;
-    }
-    BufferVK& sbt = reflect_sbt_[variant];
-    sbt = CreateBuffer(kGroups * region + base_align,
-                       VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
-                           | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                       nullptr);
-    VkDeviceAddress address = BufferAddress_(sbt);
-    VkDeviceAddress start = AlignUp(address, base_align);
-    for (uint32_t g = 0; g < kGroups; g++) {
-      memcpy(static_cast<uint8_t*>(sbt.mapped) + (start - address) + g * region,
-             handles.data() + g * handle_size, handle_size);
-    }
-    vmaFlushAllocation(allocator_, sbt.allocation, 0, VK_WHOLE_SIZE);
-    VkStridedDeviceAddressRegionKHR* regions = reflect_regions_[variant];
-    // Ray generation's size must equal its stride.
-    regions[0] = {start, region, region};
-    regions[1] = {start + region, region, region};
-    regions[2] = {start + 2 * region, region, region};
-    regions[3] = {};
+  BufferVK& sbt = reflect_sbt_[variant];
+  sbt = CreateBuffer(kGroups * region + base_align,
+                     VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+                         | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     nullptr);
+  VkDeviceAddress address = BufferAddress_(sbt);
+  VkDeviceAddress start = AlignUp(address, base_align);
+  for (uint32_t g = 0; g < kGroups; g++) {
+    memcpy(static_cast<uint8_t*>(sbt.mapped) + (start - address) + g * region,
+           handles.data() + g * handle_size, handle_size);
   }
-  for (VkShaderModule m : {rgen[0], rgen[1], rmiss, rchit}) {
-    vkDestroyShaderModule(device_, m, nullptr);
-  }
-  if (result != VK_SUCCESS) {
-    // Everything keeps its cube map then (see BeginReflectionFrame_).
-    DestroyReflectionPipeline_();
-    g_core->logging->Log(
-        LogName::kBaGraphics, LogLevel::kWarning,
-        std::string("Ray traced reflections: can't create their pipelines (")
-            + VkResultName(result) + "); leaving them off.");
-    return false;
-  }
+  vmaFlushAllocation(allocator_, sbt.allocation, 0, VK_WHOLE_SIZE);
+  VkStridedDeviceAddressRegionKHR* regions = reflect_regions_[variant];
+  // Ray generation's size must equal its stride.
+  regions[0] = {start, region, region};
+  regions[1] = {start + region, region, region};
+  regions[2] = {start + 2 * region, region, region};
+  regions[3] = {};
   g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
-                       "Ray traced reflections: pipeline ready.");
-  return true;
+                       std::string("Ray traced reflections: pipeline ready")
+                           + (multisampled ? " (MSAA)." : "."));
+  return pipeline;
 }
 
 void RendererVK::DestroyReflectionResources_() {
@@ -771,20 +787,21 @@ void RendererVK::DestroyReflectionResources_() {
     DestroyImageNow(&reflect_info_[i]);
   }
   DestroyImageNow(&reflect_add_);
-  DestroyReflectionPipeline_();
+  DestroyReflectionPipelines_();
 }
 
-void RendererVK::DestroyReflectionPipeline_() {
+void RendererVK::DestroyReflectionPipelines_() {
   for (auto& sbt : reflect_sbt_) {
     DestroyBufferNow(&sbt);
   }
   // (Destroying null handles does nothing.)
-  vkDestroyPipeline(device_, reflect_pipeline_, nullptr);
-  vkDestroyPipeline(device_, reflect_ms_pipeline_, nullptr);
+  for (auto& pipeline : reflect_pipelines_) {
+    vkDestroyPipeline(device_, pipeline, nullptr);
+    pipeline = VK_NULL_HANDLE;
+  }
   vkDestroyPipelineLayout(device_, reflect_layout_, nullptr);
   vkDestroyDescriptorPool(device_, reflect_pool_, nullptr);
   vkDestroyDescriptorSetLayout(device_, reflect_set_layout_, nullptr);
-  reflect_pipeline_ = reflect_ms_pipeline_ = VK_NULL_HANDLE;
   reflect_layout_ = VK_NULL_HANDLE;
   reflect_pool_ = VK_NULL_HANDLE;
   reflect_set_layout_ = VK_NULL_HANDLE;

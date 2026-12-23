@@ -111,19 +111,16 @@ int High16(uint word) { return int(word) >> 16; }
 // object-to-world matrix for world space), normalized: interpolated
 // from the vertices' normalized int16 normals, or the triangle's own
 // normal for meshes without (pointing whichever way its winding says).
-// Up where neither has a direction.
-vec3 HitNormal(uint row, uint prim, vec2 bary) {
-  uint v0 = HitVertex(row, prim, 0u);
-  uint v1 = HitVertex(row, prim, 1u);
-  uint v2 = HitVertex(row, prim, 2u);
+// Up where neither has a direction. `verts` are the triangle's.
+vec3 HitNormal(uint row, uint verts[3], vec2 bary) {
   if ((instances[row].flags & kInstanceHasNormals) == 0u) {
-    vec3 p0 = HitPosition(row, v0);
-    return UnitOr(cross(HitPosition(row, v1) - p0, HitPosition(row, v2) - p0),
+    vec3 p0 = HitPosition(row, verts[0]);
+    return UnitOr(cross(HitPosition(row, verts[1]) - p0,
+                        HitPosition(row, verts[2]) - p0),
                   vec3(0.0, 1.0, 0.0));
   }
   RayWords words = RayWords(instances[row].positions);
   vec3 k = HitWeights(bary);
-  uint verts[3] = uint[3](v0, v1, v2);
   vec3 n = vec3(0.0);
   for (uint c = 0u; c < 3u; c++) {
     uint at = (verts[c] * instances[row].position_stride
