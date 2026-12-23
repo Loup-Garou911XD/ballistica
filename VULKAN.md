@@ -1056,9 +1056,12 @@ differs from it:
   for char and soft, 0.12 powerup, 0.08 sharp, 0.04 sharper, 0.01
   sharpest) and get averaged over up to 16, 16, 8, 8, 4 and 2 frames,
   found again by the draw's motion and last frame's camera as the shadow
-  history is. History gets shorter the faster a reflection turns, and is
-  capped at 2 frames where rays hit something moving in the last 15
-  frames. A pixel also asks 8 others around it whether theirs did in the
+  history is, and blended from four pixels like it. The nearest one alone
+  left sharper reflections about 2 pixels behind under a slow camera, and
+  very blurry ones about 6 (now under half a pixel, and 2). Rays start at
+  a random place per pixel, as a patterned start showed on flat sides.
+  History gets shorter the faster a reflection turns, and is capped at 2
+  frames where rays hit something moving in the last 15 frames. A pixel also asks 8 others around it whether theirs did in the
   last three; surfaces that stay put skip that while nothing in the scene
   has moved for as long (0.1 ms less in the menu and with the still boxes;
   the table below is from before that).

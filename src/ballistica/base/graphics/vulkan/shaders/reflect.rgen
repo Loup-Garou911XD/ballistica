@@ -280,16 +280,46 @@ bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
   if (!(all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, vec2(1.0))))) {
     return false;
   }
-  ivec2 p = ivec2(pc.viewport.xy + at * pc.viewport.zw);
-  info = UnpackHistoryInfo(imageLoad(info_in, p));
   float expected = distance(prev, pc.prev_cam_pos.xyz);
-  // (About 25 degrees: around an edge, or a pixel over on something small
-  // and round.)
-  if (info.frames == 0.0 || !(abs(info.dist - expected) <= 0.01 * expected)
-      || !(dot(info.normal, n) >= 0.9)) {
+  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  // Blended from the pixels around the point, as in object.frag: the
+  // nearest one alone would leave reflections stuck to the screen while
+  // the camera moves slowly.
+  vec2 pixel = pc.viewport.xy + at * pc.viewport.zw - 0.5;
+  ivec2 corner = ivec2(floor(pixel));
+  vec2 f = pixel - vec2(corner);
+  result = vec4(0.0);
+  info = HistoryInfo(expected, 0.0, 0u, 0.0, n);
+  float total = 0.0;
+  for (int i = 0; i < 4; i++) {
+    ivec2 d = ivec2(i & 1, i >> 1);
+    vec2 w2 = mix(1.0 - f, f, vec2(d));
+    float w = w2.x * w2.y;
+    ivec2 q = corner + d;
+    // (A still camera lands on one pixel, give or take rounding.)
+    if (w < 0.01 || any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) {
+      continue;
+    }
+    HistoryInfo tap = UnpackHistoryInfo(imageLoad(info_in, q));
+    // (About 25 degrees: around an edge, or a pixel over on something
+    // small and round.)
+    if (tap.frames == 0.0 || !(abs(tap.dist - expected) <= 0.01 * expected)
+        || !(dot(tap.normal, n) >= 0.9)) {
+      continue;
+    }
+    result += w * imageLoad(history_in, q);
+    info.frames += w * tap.frames;
+    info.nearness += w * tap.nearness;
+    info.moving = max(info.moving, tap.moving);
+    total += w;
+  }
+  if (total == 0.0) {
     return false;
   }
-  result = imageLoad(history_in, p);
+  result /= total;
+  info.frames /= total;
+  info.nearness /= total;
+  ivec2 p = ivec2(pixel + 0.5);
 
   // Something small may take this pixel's rays many frames to find, so it
   // also goes by what those around it (nearer and farther in turn) hit
@@ -302,7 +332,6 @@ bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
   if (motion_slot == 0.0 && (int(pc.params.z) & kFlagAllStill) != 0) {
     return true;
   }
-  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
   const float kReach[4] = float[4](3.0, 6.0, 10.0, 15.0);
   // (3 is kMovingHeardFrames in ray_reflections_vk.cc.)
   const uint kHeard = kMovingHold - 3u;
@@ -454,7 +483,7 @@ void main() {
   float cone = tan(roughness);
   vec3 t, b;
   Basis(dir, t, b);
-  vec2 start = SequenceStart(vec2(p) + 0.5);
+  vec2 start = RandomSequenceStart(uvec2(p));
   bool fresh = info.frames == 0.0;
   int rays = fresh || info.moving > 0u ? fresh_rays : 1;
   if (!fresh && past.a > 0.05 && past.a < 0.95) {
