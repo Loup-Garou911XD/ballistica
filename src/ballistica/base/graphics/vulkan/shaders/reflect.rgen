@@ -54,6 +54,9 @@ const int kFlagDebugResult = 4;
 // The sun's shadow falls on every hit, not just those that take the light
 // textures (ray traced shadows are on, which do the same).
 const int kFlagShadowAll = 8;
+// Nothing in the scene moved this frame or the last three, which is as far
+// back as ReadHistory looks around for it.
+const int kFlagAllStill = 16;
 
 #ifdef MULTISAMPLE
 layout(set = 0, binding = 0) uniform sampler2DMS weight_tex;
@@ -294,8 +297,14 @@ bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
   // what they only heard of, or that would spread.
   info.moving = max(info.moving, 1u) - 1u;
   nearest = info.nearness;
+  // With nothing moving to hear of, and nearness only mattering to draws
+  // that move, there's nothing to look for.
+  if (motion_slot == 0.0 && (int(pc.params.z) & kFlagAllStill) != 0) {
+    return true;
+  }
   ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
   const float kReach[4] = float[4](3.0, 6.0, 10.0, 15.0);
+  // (3 is kMovingHeardFrames in ray_reflections_vk.cc.)
   const uint kHeard = kMovingHold - 3u;
   int turn = int(pc.cam_pos.w);
   for (int i = 0; i < 8; i++) {

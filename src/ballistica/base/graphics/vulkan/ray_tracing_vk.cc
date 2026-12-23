@@ -525,6 +525,10 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
     ray_builds_.push_back(build);
   }
 
+  if (moving) {
+    ray_moving_frame_ = frame_number_;
+  }
+
   RayFrameVK& rf = ray_frames_[frame_slot_];
   if (rf.count < rf.capacity) {
     VkAccelerationStructureInstanceKHR instance{};

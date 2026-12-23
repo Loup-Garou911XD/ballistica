@@ -84,6 +84,11 @@ constexpr int kTraceMiss = 1;
 constexpr int kTraceDebugWeight = 2;
 constexpr int kTraceDebugResult = 4;
 constexpr int kTraceShadowAll = 8;
+constexpr int kTraceAllStill = 16;
+
+/// How many frames before this one reflect.rgen's ReadHistory still looks
+/// for hits on moving things in.
+constexpr uint32_t kMovingHeardFrames = 3;
 
 /// The debug flags the environment and the debug view ask for.
 auto TraceDebugFlags(int debug_view) -> int {
@@ -408,7 +413,9 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.params[1] = reflect_depth_max_ - reflect_depth_min_;
   push.params[2] = static_cast<float>(
       TraceDebugFlags(debug_view_)
-      | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0));
+      | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0)
+      | (frame_number_ > ray_moving_frame_ + kMovingHeardFrames ? kTraceAllStill
+                                                                : 0));
   // One pixel's height at distance 1: the projection's y scale is the
   // length of clip y's row.
   const float* vp = reflect_view_proj_.m;

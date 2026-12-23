@@ -1093,6 +1093,8 @@ class RendererVK : public Renderer {
   /// The pending draw moved since last frame (or is new), so rays that
   /// hit it shouldn't lean on history (see MotionSlot_).
   bool ray_draw_moving_{};
+  /// The last frame with something moving in the scene.
+  uint64_t ray_moving_frame_{};
   /// This view's lights are in the frame's light buffer, and the shader
   /// lights with them in place of their blobs.
   bool lights_active_{};
