@@ -812,8 +812,9 @@ that runs about once per pixel.
 - Where two opaque surfaces have exactly the same depth, the last one
   drawn wins instead of the first. In fixed views of the main menu and
   every map (ray tracing off, so pictures repeat to the bit) that
-  changes overlapping planks and stones on a few maps by up to 5 of 255,
-  and single pixels where models cross. Nothing visible.
+  changes overlapping planks and stones on some maps by a few steps of
+  255 (10 at most), and a few pixels where models meet by up to 70. None
+  of it was visible at normal size.
 
 GPU time per frame on the RTX 3050 Laptop at 1080p, the gameplay replay
 and the main menu, Medium occlusion quality, radius 0.75, smoothing on:
@@ -829,6 +830,10 @@ and the main menu, Medium occlusion quality, radius 0.75, smoothing on:
 | Menu, with reflections too | 2.81 ms | 2.23 ms |
 | Replay, reflections only (forced on) | 1.62 ms | 1.58 ms |
 | Replay, no ray tracing (forced on) | 333us | 337us |
+
+Only the shadows and occlusion rows at Medium occlusion quality were
+timed again on the finished code; the rest come from the experiment
+before it, which did the same work.
 
 It adds about 30 draws a frame in the replay, with no CPU cost that
 stood out from the noise. The costs given elsewhere under "Ray tracing"
