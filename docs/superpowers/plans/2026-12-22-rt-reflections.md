@@ -4,7 +4,7 @@
 
 **Architecture:** Object draws in the main view's camera target write a reflection weight target and a surface target instead of sampling their cube map. Between the camera's opaque and transparent passes, a ray generation shader traces one jittered ray per reflecting pixel; a closest-hit shader shades the hit from an instance table (buffer addresses, material) and a bindless texture array, a miss shader samples the pixel's cube map. The result is smoothed with a reflection history and added to the color by a full-screen combine draw.
 
-**Tech Stack:** C++17, Vulkan 1.3 (dynamic rendering, VK_KHR_ray_tracing_pipeline, ray queries, descriptor indexing, buffer device address), GLSL compiled by glslc into `shaders_spv.h`, Python UI (bauiv1).
+**Tech Stack:** C++23, Vulkan 1.3 (dynamic rendering, VK_KHR_ray_tracing_pipeline, ray queries, descriptor indexing, buffer device address), GLSL compiled by glslc into `shaders_spv.h`, Python UI (bauiv1).
 
 **Spec:** `docs/superpowers/specs/2026-12-22-rt-reflections-design.md`
 

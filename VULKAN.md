@@ -953,9 +953,9 @@ differs from it:
   update-after-bind sampled images, updates to unused slots while frames
   are in flight, and limits that fit the texture arrays below) and
   `independentBlend`. It also needs the camera target, so High or Higher
-  quality; below that, everything keeps its cube map. It works with the
-  other ray-traced effects off, and averages over frames whatever
-  Temporal Smoothing says.
+  quality; below that, everything keeps its cube map and nothing gets
+  set up for reflections. It works with the other ray-traced effects
+  off, and averages over frames whatever Temporal Smoothing says.
 - Hit data: each scene instance has a 160-byte row (vertex and index
   buffer addresses, colors, texture slots, flags) in a per-frame buffer,
   found by the instance's custom index. Textures and cube maps get
@@ -979,22 +979,25 @@ differs from it:
   sprites and shields still cover reflections.
 - Strength: misses add just what the cube map sample would have. Hits
   replace part of the surface's color instead, by Schlick's Fresnel from
-  a face-on strength per type (char and soft 0.1, powerup and sharp 0.2,
-  sharper 0.25, sharpest 0.3; `kFaceOnStrength` in `reflect.rgen`),
-  times the draw's reflection color, which can only lower it. The cube
-  maps are mostly black, and adding a whole lit scene by weights made
-  for them turned surfaces white.
-- Blur: rays spread over a cone by type (0.35 radians for char and soft,
-  0.12 powerup, 0.08 sharp, 0.04 sharper, 0.01 sharpest) and get
-  averaged over up to 16, 16, 8, 8, 4 and 2 frames, found again by the
-  draw's motion and last frame's camera as the shadow history is.
-  History gets shorter the faster a reflection turns, and is capped at 2
-  frames where rays hit something moving in the last 16 frames.
-- Ray count: one per pixel, and up to 4 where there's no history, where
-  something moving was hit lately, and on bright cube map highlights that
-  some rays miss into. Ray count and history length go by earlier frames
-  only. Going by what this frame's rays hit counts hits and misses
-  differently, and small moving things came out far too weak.
+  a face-on strength per type (char and soft 0.1, sharp 0.2, sharper
+  0.25, sharpest 0.3, from `kFaceOnStrength` in `reflect.rgen`; powerup
+  0.2, from `RenderLook::powerup_shine`), times the draw's reflection
+  color, which can only lower it. The cube maps are mostly black, and
+  adding a whole lit scene by weights made for them turned surfaces
+  white.
+- Blur: rays spread over a cone by type (half its angle is 0.35 radians
+  for char and soft, 0.12 powerup, 0.08 sharp, 0.04 sharper, 0.01
+  sharpest) and get averaged over up to 16, 16, 8, 8, 4 and 2 frames,
+  found again by the draw's motion and last frame's camera as the shadow
+  history is. History gets shorter the faster a reflection turns, and is
+  capped at 2 frames where rays hit something moving in the last 15
+  frames.
+- Ray count: one per pixel, and up to 4 (2 for sharper, always 1 for
+  sharpest) where there's no history, where something moving was hit
+  lately, and on bright cube map highlights that some rays miss into.
+  Ray count and history length go by earlier frames only. Going by what
+  this frame's rays hit counts hits and misses differently, and small
+  moving things came out far too weak.
 - MSAA: the trace runs once per pixel, for the first sample that
   reflects, and scales the result by the share of samples that show that
   surface. That share is an average, so outlines aren't quite as smooth
@@ -1003,13 +1006,13 @@ differs from it:
 - Each frame either traces or samples cube maps everywhere. The first
   frame after switching it on, a resize or an MSAA change still samples
   cube maps, while the targets get made.
-- Memory: 64 bytes per pixel (weight 8, surface 16, history 2 x 16,
-  result 8), 127 MiB at 1080p. At MSAA 4x the first two are
-  multisampled: 136 bytes, 269 MiB. These images are freed when the
-  setting goes off. Some things don't depend on it: texture slots, the
-  instance table, and, on devices that support reflections, a sampled
-  usage flag on the multisampled camera depth. What that flag costs
-  wasn't measured.
+- Memory: 64 bytes per pixel (weight 8, surface 16, two frames of
+  history at 16, half of that its info, result 8), 127 MiB at 1080p. At
+  MSAA 4x the first two are multisampled: 136 bytes, 269 MiB. These
+  images are freed when the setting goes off. Some things don't depend
+  on it: the instance table and, on devices that support reflections,
+  texture slots and a sampled usage flag on the multisampled camera
+  depth. What that flag costs wasn't measured.
 
 Results (RTX 3050 Laptop, release, fullscreen 1080p, Higher quality,
 shadows, occlusion and smoothing on), GPU time per frame:

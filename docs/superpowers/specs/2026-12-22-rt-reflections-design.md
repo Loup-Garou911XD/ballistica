@@ -214,7 +214,7 @@ open:
 - Ray count and history length go by earlier frames only, never by what
   this frame's rays hit: that would count hits and misses differently
   and fade out small moving things. So the cap of 2 frames for moving
-  hits starts the frame after the hit. It holds for 16 frames, and also
+  hits starts the frame after the hit. It holds for 15 frames, and also
   spreads to pixels 3 to 15 pixels around the hit.
 - History also gets shorter the faster a reflection turns, on spinning
   boxes or as the camera moves.
