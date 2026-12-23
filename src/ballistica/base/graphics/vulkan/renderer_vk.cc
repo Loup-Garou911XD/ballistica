@@ -4460,6 +4460,10 @@ void RendererVK::BlitBuffer(RenderTarget* src_in, RenderTarget* dst_in,
     vkCmdClearColorImage(cmd_, dst_img->image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1,
                          &range);
+    // The blit writes over part of what that cleared.
+    ImageBarrier(cmd_, dst_img->image, range,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   }
 
   // Source rows run bottom-up unless it's the screen; flip as needed
