@@ -194,11 +194,19 @@ void RendererVK::BeginReflectionFrame_() {
   // what they and the targets take.)
   bool want = ReflectionsWanted_() && HistoryTarget_() != nullptr;
   assert(!want || bindless_set_ != VK_NULL_HANDLE);
-  reflections_active_ =
-      want
-      && ReflectionPipeline_(
-             main_view_data()->camera_msaa_render_target.exists())
-             != VK_NULL_HANDLE;
+  bool msaa = want && main_view_data()->camera_msaa_render_target.exists();
+  reflections_active_ = want
+                        && ReflectionSamplesSupported_(
+                            msaa ? msaa_samples_ : VK_SAMPLE_COUNT_1_BIT)
+                        && ReflectionPipeline_(msaa) != VK_NULL_HANDLE;
+}
+
+auto RendererVK::ReflectionSamplesSupported_(
+    VkSampleCountFlagBits samples) const -> bool {
+  // The trace reads single samples of the targets and of depth.
+  return samples == VK_SAMPLE_COUNT_1_BIT
+         || (reflect_sample_counts_ & reflect_depth_sample_counts_ & samples)
+                != 0;
 }
 
 auto RendererVK::ReflectionAttachments_(RenderTarget* target,
@@ -206,13 +214,7 @@ auto RendererVK::ReflectionAttachments_(RenderTarget* target,
                                         VkSampleCountFlagBits samples,
                                         ImageVK** weight, ImageVK** surface)
     -> bool {
-  if (target != HistoryTarget_()) {
-    return false;
-  }
-  // The trace reads single samples of the targets and of depth.
-  if (samples != VK_SAMPLE_COUNT_1_BIT
-      && ((reflect_sample_counts_ & samples) == 0
-          || (reflect_depth_sample_counts_ & samples) == 0)) {
+  if (target != HistoryTarget_() || !ReflectionSamplesSupported_(samples)) {
     return false;
   }
   reflect_need_w_ = color->width;
@@ -739,14 +741,15 @@ auto RendererVK::ReflectionPipeline_(bool multisampled) -> VkPipeline {
         device_, pipeline, 0, kGroups, handles.size(), handles.data());
   }
   if (result != VK_SUCCESS) {
-    // Everything keeps its cube map then (see BeginReflectionFrame_).
+    // This mode keeps its cube maps then (see BeginReflectionFrame_).
     vkDestroyPipeline(device_, pipeline, nullptr);
     pipeline = VK_NULL_HANDLE;
     reflect_pipeline_failed_[variant] = true;
     g_core->logging->Log(
         LogName::kBaGraphics, LogLevel::kWarning,
-        std::string("Ray traced reflections: can't create their pipeline (")
-            + VkResultName(result) + "); leaving them off.");
+        std::string("Ray traced reflections: can't create their pipeline for ")
+            + (multisampled ? "MSAA" : "no MSAA") + " (" + VkResultName(result)
+            + "); leaving them off in that mode.");
     return VK_NULL_HANDLE;
   }
 

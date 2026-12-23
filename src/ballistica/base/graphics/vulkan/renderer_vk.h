@@ -753,6 +753,9 @@ class RendererVK : public Renderer {
   /// scope, which must be active.
   void CombineReflections_(VkFormat color_format, VkFormat depth_format,
                            VkSampleCountFlagBits samples);
+  /// Whether the reflection targets and the camera's depth can have this
+  /// many samples and be read by the trace.
+  auto ReflectionSamplesSupported_(VkSampleCountFlagBits samples) const -> bool;
   /// The trace's pipeline for multisampled targets or for others, created
   /// when first asked for; null if the driver can't (which gets logged
   /// once).

@@ -1053,8 +1053,8 @@ differs from it:
   capped at 2 frames where rays hit something moving in the last 15
   frames. A pixel also asks 8 others around it whether theirs did in the
   last three; surfaces that stay put skip that while nothing in the scene
-  has moved for as long (0.1 ms less in the menu and with the still boxes
-  below).
+  has moved for as long (0.1 ms less in the menu and with the still boxes;
+  the table below is from before that).
 - Ray count: one per pixel, and up to 4 (2 for sharper, always 1 for
   sharpest) where there's no history, where something moving was hit
   lately, and on bright cube map highlights that some rays miss into.
