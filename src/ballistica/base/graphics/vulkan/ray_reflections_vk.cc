@@ -282,15 +282,12 @@ void RendererVK::EndReflectionFrame_() {
                            + ".");
 }
 
-void RendererVK::NoteReflectionView_(const Matrix44f& model_world) {
+void RendererVK::NoteReflectionView_() {
   if (reflect_view_set_) {
     return;
   }
-  auto* gs = g_base->graphics_server;
-  // GL-style world to clip, from this draw's model-view-projection.
-  reflect_view_proj_ =
-      model_world.Inverse() * gs->GetModelViewProjectionMatrix();
-  reflect_cam_ = gs->cam_pos();
+  reflect_view_proj_ = MainViewProjection_();
+  reflect_cam_ = g_base->graphics_server->cam_pos();
   reflect_depth_min_ = depth_range_min_;
   reflect_depth_max_ = depth_range_max_;
   reflect_view_set_ = true;
@@ -676,7 +673,8 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
       1,
       std::max(rtp.shaderGroupBaseAlignment, rtp.shaderGroupHandleAlignment));
   VkDeviceSize region = AlignUp(handle_size, base_align);
-  for (int variant = 0; variant < 2; variant++) {
+  VkResult result = VK_SUCCESS;
+  for (int variant = 0; variant < 2 && result == VK_SUCCESS; variant++) {
     VkPipelineShaderStageCreateInfo stages[3]{};
     VkShaderStageFlagBits stage_bits[3]{VK_SHADER_STAGE_RAYGEN_BIT_KHR,
                                         VK_SHADER_STAGE_MISS_BIT_KHR,
@@ -714,13 +712,19 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
     info.maxPipelineRayRecursionDepth = 1;
     info.layout = reflect_layout_;
     VkPipeline* out = variant == 0 ? &reflect_pipeline_ : &reflect_ms_pipeline_;
-    BA_VK_CHECK(vkCreateRayTracingPipelinesKHR(
-        device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, out));
+    result = vkCreateRayTracingPipelinesKHR(
+        device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, out);
+    if (result != VK_SUCCESS) {
+      break;
+    }
 
     // Each group's handle at the start of its own aligned region.
     std::vector<uint8_t> handles(kGroups * handle_size);
-    BA_VK_CHECK(vkGetRayTracingShaderGroupHandlesKHR(
-        device_, *out, 0, kGroups, handles.size(), handles.data()));
+    result = vkGetRayTracingShaderGroupHandlesKHR(
+        device_, *out, 0, kGroups, handles.size(), handles.data());
+    if (result != VK_SUCCESS) {
+      break;
+    }
     BufferVK& sbt = reflect_sbt_[variant];
     sbt = CreateBuffer(kGroups * region + base_align,
                        VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
@@ -743,6 +747,15 @@ auto RendererVK::CreateReflectionPipeline_() -> bool {
   for (VkShaderModule m : {rgen[0], rgen[1], rmiss, rchit}) {
     vkDestroyShaderModule(device_, m, nullptr);
   }
+  if (result != VK_SUCCESS) {
+    // Everything keeps its cube map then (see BeginReflectionFrame_).
+    DestroyReflectionPipeline_();
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kWarning,
+        std::string("Ray traced reflections: can't create their pipelines (")
+            + VkResultName(result) + "); leaving them off.");
+    return false;
+  }
   g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
                        "Ray traced reflections: pipeline ready.");
   return true;
@@ -756,18 +769,26 @@ void RendererVK::DestroyReflectionResources_() {
     DestroyImageNow(&reflect_info_[i]);
   }
   DestroyImageNow(&reflect_add_);
+  DestroyReflectionPipeline_();
+}
+
+void RendererVK::DestroyReflectionPipeline_() {
   for (auto& sbt : reflect_sbt_) {
     DestroyBufferNow(&sbt);
   }
-  if (reflect_pipeline_ != VK_NULL_HANDLE) {
-    vkDestroyPipeline(device_, reflect_pipeline_, nullptr);
-  }
-  if (reflect_ms_pipeline_ != VK_NULL_HANDLE) {
-    vkDestroyPipeline(device_, reflect_ms_pipeline_, nullptr);
-  }
+  // (Destroying null handles does nothing.)
+  vkDestroyPipeline(device_, reflect_pipeline_, nullptr);
+  vkDestroyPipeline(device_, reflect_ms_pipeline_, nullptr);
   vkDestroyPipelineLayout(device_, reflect_layout_, nullptr);
   vkDestroyDescriptorPool(device_, reflect_pool_, nullptr);
   vkDestroyDescriptorSetLayout(device_, reflect_set_layout_, nullptr);
+  reflect_pipeline_ = reflect_ms_pipeline_ = VK_NULL_HANDLE;
+  reflect_layout_ = VK_NULL_HANDLE;
+  reflect_pool_ = VK_NULL_HANDLE;
+  reflect_set_layout_ = VK_NULL_HANDLE;
+  for (auto& set : reflect_sets_) {
+    set = VK_NULL_HANDLE;
+  }
 }
 
 }  // namespace ballistica::base

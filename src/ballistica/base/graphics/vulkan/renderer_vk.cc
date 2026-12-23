@@ -3048,7 +3048,7 @@ void RendererVK::ScissorPop_() {
 // Pipelines and drawing.
 
 // Pipeline cache key: layout (4 bits), blend (2), lines (1), program
-// (4), the color and depth formats (16 each), the feature bits (7), the
+// (4), the color and depth formats (16 each), the feature bits (8), the
 // sample count's log2 (3), whether there's a history attachment (1) and
 // whether there are reflection targets (1). Bit 63 is left for
 // ReflectCombinePipeline_'s keys.
@@ -3443,9 +3443,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       && (material_.texture_slots[kReflectionSlot] != 0
           || material_.sets[kReflectionSlot] == white_cube_set_);
   if (reflect_trace) {
-    NoteReflectionView_(material_.world_space
-                            ? kMatrix44fIdentity
-                            : g_base->graphics_server->GetModelWorldMatrix());
+    NoteReflectionView_();
   }
   uint64_t key = PipelineKey(static_cast<int>(program), layout,
                              static_cast<int>(material_.blend), lines,

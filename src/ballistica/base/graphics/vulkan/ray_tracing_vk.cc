@@ -87,6 +87,14 @@ void MemoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage,
   vkCmdPipelineBarrier2(cmd, &dep);
 }
 
+/// The determinant of a GL-style matrix's upper 3x3: how much it scales
+/// volumes, negative where it mirrors.
+auto Determinant3x3(const float* m) -> float {
+  return m[0] * (m[5] * m[10] - m[6] * m[9])
+         - m[4] * (m[1] * m[10] - m[2] * m[9])
+         + m[8] * (m[1] * m[6] - m[2] * m[5]);
+}
+
 }  // namespace
 
 auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
@@ -177,6 +185,7 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
 
 void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   assert(g_base->app_adapter->InGraphicsContext());
+  const RayTracingSettings old = ray_settings_;
   ray_settings_ = settings;
   static const auto shadows_env = EnvToggle("BA_VULKAN_RT_SHADOWS");
   static const auto ao_env = EnvToggle("BA_VULKAN_RT_AO");
@@ -198,6 +207,17 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
     features = (ray_settings_.shadows ? kObjectRayShadows : 0)
                | (ray_settings_.ao ? kObjectRayAO : 0)
                | (ray_settings_.lights ? kObjectRayLights : 0);
+  }
+  // Reflections' history has what rays hit as it was lit then, by the
+  // sun's shadow and the ray traced lights. Drop it when that changes, or
+  // the old light would fade out over the next frames (see SetLook, also
+  // for why both flags). Nothing else here is in it: hits get no
+  // occlusion, their shadow is always sharp, and it doesn't go by the
+  // smoothing setting.
+  if (ray_settings_.shadows != old.shadows
+      || ray_settings_.shadow_strength != old.shadow_strength
+      || ray_settings_.lights != old.lights) {
+    reflect_wrote_ = reflect_history_valid_ = false;
   }
   bool reflections = ReflectionsWanted_();
   if (features != ray_features_ || reflections != reflections_on_) {
@@ -427,11 +447,23 @@ void RendererVK::DestroyRayMesh_(RayMeshVK* mesh) {
   mesh->address = 0;
 }
 
+auto RendererVK::IsDegenerate_(const float* model_world) -> bool {
+  // A uniform scale of a ten thousandth, far too small to see. Well above
+  // where inverting it runs out of float range. (NaNs count too.)
+  return !(std::abs(Determinant3x3(model_world)) > 1e-12f);
+}
+
 void RendererVK::AddRayInstance_(RayMeshVK* mesh,
                                  const RayGeometryVK& geometry) {
   if (mesh->left_out || geometry.positions == nullptr
       || geometry.indices == nullptr || geometry.stride == 0
       || geometry.index_count < 3 || geometry.vertex_count == 0) {
+    return;
+  }
+  // Vulkan wants instance transforms to have an inverse, and there's
+  // nothing to hit. Rows and instances are only numbered below, so nothing
+  // misses this one.
+  if (IsDegenerate_(ray_model_world_)) {
     return;
   }
   // Rays hitting things that moved since last frame get less history
@@ -509,11 +541,7 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
     // hit both sides). Facing goes by the mesh's own winding, whatever
     // the transform; mirroring ones come with flipped culling. (What GL
     // calls counterclockwise is Vulkan rays' clockwise, their default.)
-    const float* t = ray_model_world_;
-    bool mirrored = t[0] * (t[5] * t[10] - t[6] * t[9])
-                        - t[4] * (t[1] * t[10] - t[2] * t[9])
-                        + t[8] * (t[1] * t[6] - t[2] * t[5])
-                    < 0.0f;
+    bool mirrored = Determinant3x3(ray_model_world_) < 0.0f;
     if (material_.double_sided) {
       instance.flags =
           VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;

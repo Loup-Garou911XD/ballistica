@@ -224,19 +224,29 @@ void RendererVK::EndHistoryFrame_() {
           + ".");
 }
 
+auto RendererVK::MainViewProjection_() const -> const Matrix44f& {
+  assert(pass_ != nullptr && view_data() == main_view_data());
+  // From the pass, which works it out before its first draw (and before
+  // the background's pass, which has the same camera). Taking it from a
+  // draw would mean undoing the draw's placement, which not every one
+  // allows (see IsDegenerate_).
+  return pass_->frame_def()->beauty_pass()->model_view_projection_matrix();
+}
+
 auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
     -> float {
-  auto* gs = g_base->graphics_server;
-  // The camera this frame, for next frame to reproject with: GL-style
-  // world to clip, from this draw's model-view-projection (model_world
-  // is identity for world-space meshes, whose mvp is that already).
+  // The camera this frame, for next frame to reproject with.
   if (!view_now_set_) {
-    view_proj_now_ = model_world.Inverse() * gs->GetModelViewProjectionMatrix();
-    cam_now_ = gs->cam_pos();
+    view_proj_now_ = MainViewProjection_();
+    cam_now_ = g_base->graphics_server->cam_pos();
     view_now_set_ = true;
   }
   if (id == 0) {
     return 0.0f;
+  }
+  // Shows nothing now, and counts as new once it does.
+  if (IsDegenerate_(model_world.m)) {
+    return -1.0f;
   }
   motion_keyed_++;
   motion_now_[id] = model_world;

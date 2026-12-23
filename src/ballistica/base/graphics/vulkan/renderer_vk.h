@@ -659,6 +659,13 @@ class RendererVK : public Renderer {
   /// holding world space to last frame's world space. Also records the
   /// main view's camera the first time in a frame.
   auto MotionSlot_(uint64_t id, const Matrix44f& model_world) -> float;
+  /// The main view's GL-style world to clip matrix; for its beauty
+  /// passes' draws.
+  auto MainViewProjection_() const -> const Matrix44f&;
+  /// Whether a model-to-world matrix flattens what it places to nothing
+  /// (props grow from scale 0 as they spawn). Such a draw shows nothing
+  /// and has no inverse, which the ray scene and history need.
+  static auto IsDegenerate_(const float* model_world) -> bool;
   void LogMotionStats_();
   /// After DrawMesh_: whether that draw goes into the scene.
   auto RayDrawPending_() const -> bool { return ray_draw_pending_; }
@@ -733,7 +740,7 @@ class RendererVK : public Renderer {
                               ImageVK** surface) -> bool;
   /// For a draw writing the reflection targets: note the main view's
   /// camera, once a frame, for the trace to rebuild positions with.
-  void NoteReflectionView_(const Matrix44f& model_world);
+  void NoteReflectionView_();
   /// Trace into reflect_add_, reading the targets and `depth` (the
   /// camera target's, drawn through `viewport`), outside rendering.
   void TraceReflections_(ImageVK* depth, VkSampleCountFlagBits samples,
@@ -742,7 +749,10 @@ class RendererVK : public Renderer {
   /// scope, which must be active.
   void CombineReflections_(VkFormat color_format, VkFormat depth_format,
                            VkSampleCountFlagBits samples);
+  /// Create the trace's pipelines and what they use; logs why and
+  /// returns false, with nothing left behind, if the driver can't.
   auto CreateReflectionPipeline_() -> bool;
+  void DestroyReflectionPipeline_();
   auto ReflectCombinePipeline_(VkFormat color_format, VkFormat depth_format,
                                VkSampleCountFlagBits samples, bool history,
                                bool overwrite) -> VkPipeline;
