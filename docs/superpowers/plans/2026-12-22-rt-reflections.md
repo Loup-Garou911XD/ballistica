@@ -41,6 +41,12 @@
 
 ---
 
+All tasks are done. Two checks were run differently than written: Task
+3 compared setting on and off within one paused run, as the camera
+drifts between runs, and Task 4's "shifting toward blue" was checked in
+Task 5, whose colorize masks are what makes the character blue. Where
+the result differs from the steps below, see "As built" in the spec.
+
 ### Task 1: Setting, capability and device support
 
 **Files:**
@@ -56,11 +62,11 @@
 **Interfaces:**
 - Produces: `ray_settings_.reflections` (bool, user setting), `reflections_supported_` (device can do it), `RendererVK::CameraOpaqueDone(FrameDef*)` override point, `ReflectionsWanted_() -> bool` (supported, setting on, ray tracing on).
 
-- [ ] **Step 1: Failing check.** `python3 -c "import json;print(json.load(open('/home/loup/.ballisticakit/config.json')).get('Ray Traced Reflections','<absent>'))"` and launch the game with `BA_LOG_LEVELS=ba.gfx=DEBUG`; grep the log for the ray tracing line.
+- [x] **Step 1: Failing check.** `python3 -c "import json;print(json.load(open('/home/loup/.ballisticakit/config.json')).get('Ray Traced Reflections','<absent>'))"` and launch the game with `BA_LOG_LEVELS=ba.gfx=DEBUG`; grep the log for the ray tracing line.
   Expected: no " reflections" in the ray tracing log line; the settings window has no "Ray-Traced Reflections" row.
-- [ ] **Step 2: Implement** the files above. Row: `gstate.checkbox_row(lambda s: s.ray_reflections, label=lit('Ray-Traced Reflections'), footnote=lit('Shiny surfaces show the actual scene: characters, bombs and blasts.'), on_change=apply, disabled=unsupported or not info['ray_reflections'])`, placed after the lights row. Support: ray tracing on, `rayTracingPipeline` feature true, the four descriptor indexing features true, `maxRayRecursionDepth >= 1`.
-- [ ] **Step 3: Verify.** Build release; on the NVIDIA device with the setting on, the log line includes " reflections"; UI screenshot shows the row enabled on NVIDIA and greyed on Intel; `make pylint mypy cpplint` pass; `tools/pcommand update_project --check` passes. Still-scene captures (`lscap.sh t1r_gl gl`, `lscap.sh t1r_vk vulkan`) match the pre-change captures within 0.002 (`cmp_means.py`).
-- [ ] **Step 4: Commit** `Settings: Ray Traced Reflections` (all files above; not base.cc).
+- [x] **Step 2: Implement** the files above. Row: `gstate.checkbox_row(lambda s: s.ray_reflections, label=lit('Ray-Traced Reflections'), footnote=lit('Shiny surfaces show the actual scene: characters, bombs and blasts.'), on_change=apply, disabled=unsupported or not info['ray_reflections'])`, placed after the lights row. Support: ray tracing on, `rayTracingPipeline` feature true, the four descriptor indexing features true, `maxRayRecursionDepth >= 1`.
+- [x] **Step 3: Verify.** Build release; on the NVIDIA device with the setting on, the log line includes " reflections"; UI screenshot shows the row enabled on NVIDIA and greyed on Intel; `make pylint mypy cpplint` pass; `tools/pcommand update_project --check` passes. Still-scene captures (`lscap.sh t1r_gl gl`, `lscap.sh t1r_vk vulkan`) match the pre-change captures within 0.002 (`cmp_means.py`).
+- [x] **Step 4: Commit** `Settings: Ray Traced Reflections` (all files above; not base.cc).
 
 ### Task 2: Hit data (texture slots and instance table)
 
@@ -75,10 +81,10 @@
   - `auto TextureSlot_(TextureDataVK*) -> uint32_t` (0 when none), `VkDescriptorSet bindless_set_` (set layout: binding 0 `sampler2D[4096]`, binding 1 `samplerCube[64]`, partially bound, update-after-bind), `FrameResources::instance_rows` (BufferVK, same capacity as the instance buffer).
   - GLSL `shaders/ray_hit.glsl`: `Instance` struct, `layout(buffer_reference)` vertex/index readers, `HitUV(Instance, uint prim, vec2 bary)`, `HitNormal(...)`.
 
-- [ ] **Step 1: Failing check (moving flag parity).** Capture the replay with RT shadows, smoothing and `BA_VULKAN_RT_DEBUG=history` before the change (`dlcap.sh t2_hist_pre vulkan`). This is the baseline the moved flag must reproduce.
-- [ ] **Step 2: Implement** slots, table and row writes. Slot reuse goes through the deferred delete (`DeferredDelete` with `frame_number_`), never immediately. Array full: return 0 and log once at warning.
-- [ ] **Step 3: Verify.** `dlcap.sh t2_hist vulkan` matches `t2_hist_pre` frame by frame within the replay's run-to-run spread (history lengths read the moving flag from the row now). Still-scene RT-on captures match pre-change within 0.002. Debug build with sync validation on the replay: 0 hazards, 0 VUIDs. Review Focus 3 test: run the replay with a debug env `BA_VULKAN_RT_SLOT_STRESS=1` that frees and re-creates every texture's slot each 60 frames (debug builds only); validation stays clean and the log shows slots reused only after their frame number passed.
-- [ ] **Step 4: Commit** `Vulkan renderer: hit data for the ray scene`.
+- [x] **Step 1: Failing check (moving flag parity).** Capture the replay with RT shadows, smoothing and `BA_VULKAN_RT_DEBUG=history` before the change (`dlcap.sh t2_hist_pre vulkan`). This is the baseline the moved flag must reproduce.
+- [x] **Step 2: Implement** slots, table and row writes. Slot reuse goes through the deferred delete (`DeferredDelete` with `frame_number_`), never immediately. Array full: return 0 and log once at warning.
+- [x] **Step 3: Verify.** `dlcap.sh t2_hist vulkan` matches `t2_hist_pre` frame by frame within the replay's run-to-run spread (history lengths read the moving flag from the row now). Still-scene RT-on captures match pre-change within 0.002. Debug build with sync validation on the replay: 0 hazards, 0 VUIDs. Review Focus 3 test: run the replay with a debug env `BA_VULKAN_RT_SLOT_STRESS=1` that frees and re-creates every texture's slot each 60 frames (debug builds only); validation stays clean and the log shows slots reused only after their frame number passed.
+- [x] **Step 4: Commit** `Vulkan renderer: hit data for the ray scene`.
 
 ### Task 3: Reflection targets, trace pass (miss only) and combine
 
@@ -90,10 +96,10 @@
 - Consumes: Task 1 `ReflectionsWanted_()`, `CameraOpaqueDone`; Task 2 nothing yet.
 - Produces: `reflections_active_` (decided in `SetViewLights`-like per-frame hook before the camera pass: `BeginReflectionFrame_()`), images `reflect_weight_` (RGBA16F: weight rgb, type a with 1 char, 2 powerup, 3 soft, 4 sharp, 5 sharper, 6 sharpest), `reflect_surface_` (RGBA32F: octahedral normal xy, motion slot, camera distance), `reflect_history_[2]` (RGBA16F storage: rgb result, a frames), `reflect_add_` (RGBA16F storage: weight times result), RT pipeline `reflect_pipeline_` with groups raygen 0, miss 1, hit group 2; `TraceReflections_()`, `CombineReflections_()`.
 
-- [ ] **Step 1: Failing test (miss parity).** With `BA_VULKAN_RT_REFLECTIONS=1` and a debug env `BA_VULKAN_RT_REFLECT_MISS=1` (every ray reports a miss), a frame must look exactly like the cube-map frame. Write `lscap.sh` variant `LS_SHINY=1` (adds a powerup box at the Spaz's side, `PowerupBox(position=..., poweruptype='punch')`). Capture `t3_off` (setting off). Run the same with the setting on before implementing: identical (feature does nothing yet), which proves the harness; then implement.
-- [ ] **Step 2: Implement** targets, the object variant, the trace pass with real miss shading and the stub hit, and the combine draw (additive ONE/ONE onto color only).
-- [ ] **Step 3: Verify.** `t3_miss` (setting on, MISS=1) matches `t3_off` within 0.003 mean and per-region (`grid.py`) within 0.006. Review Focus 1: `LS_MAP=HockeyStadium` on vs off with MISS=1 within 0.003. Review Focus 2: a debug env `BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT=1` shows weight alone; a simple-program opaque draw over reflecting terrain (the scene's flag pole, or a `bs.newnode('prop')` with a simple-shaded mesh in front of the box) shows zero weight after the distance check. Review Focus 5: `pre_reflect_toggle.py` (toggle at 3 to 7.5 s, as `pre_lights_toggle.py`) with sync validation and 4x MSAA: 0 hazards, 0 VUIDs; also `"Graphics Quality": "Medium"` with the setting on matches off within 0.002. Review Focus 4: resize the window mid-run (automation `set_window_size` or toggling fullscreen in the pre script) under validation: clean.
-- [ ] **Step 4: Commit** `Vulkan renderer: reflection pass with cube map misses`.
+- [x] **Step 1: Failing test (miss parity).** With `BA_VULKAN_RT_REFLECTIONS=1` and a debug env `BA_VULKAN_RT_REFLECT_MISS=1` (every ray reports a miss), a frame must look exactly like the cube-map frame. Write `lscap.sh` variant `LS_SHINY=1` (adds a powerup box at the Spaz's side, `PowerupBox(position=..., poweruptype='punch')`). Capture `t3_off` (setting off). Run the same with the setting on before implementing: identical (feature does nothing yet), which proves the harness; then implement.
+- [x] **Step 2: Implement** targets, the object variant, the trace pass with real miss shading and the stub hit, and the combine draw (additive ONE/ONE onto color only).
+- [x] **Step 3: Verify.** `t3_miss` (setting on, MISS=1) matches `t3_off` within 0.003 mean and per-region (`grid.py`) within 0.006. Review Focus 1: `LS_MAP=HockeyStadium` on vs off with MISS=1 within 0.003. Review Focus 2: a debug env `BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT=1` shows weight alone; a simple-program opaque draw over reflecting terrain (the scene's flag pole, or a `bs.newnode('prop')` with a simple-shaded mesh in front of the box) shows zero weight after the distance check. Review Focus 5: `pre_reflect_toggle.py` (toggle at 3 to 7.5 s, as `pre_lights_toggle.py`) with sync validation and 4x MSAA: 0 hazards, 0 VUIDs; also `"Graphics Quality": "Medium"` with the setting on matches off within 0.002. Review Focus 4: resize the window mid-run (automation `set_window_size` or toggling fullscreen in the pre script) under validation: clean.
+- [x] **Step 4: Commit** `Vulkan renderer: reflection pass with cube map misses`.
 
 ### Task 4: Hit shading with texture and color
 
@@ -104,10 +110,10 @@
 - Consumes: Task 2 `RayInstanceGPU`, `ray_hit.glsl`, `bindless_set_`; Task 3 pipeline and payload.
 - Produces: payload `struct ReflectPayload { vec3 color; float dist; uint instance; uint flags; }` (flags bit 1 hit moving).
 
-- [ ] **Step 1: Failing test.** `t4_shiny` with `BA_VULKAN_RT_DEBUG=reflections`: before this task the debug view shows only cube map colors where the box faces the Spaz (stub hit). Record the box region's mean.
-- [ ] **Step 2: Implement.**
-- [ ] **Step 3: Verify.** The debug view shows the Spaz's blue in the box face toward it and TNT's texture in faces toward the TNT (visual check plus the box region's hue shifting toward blue against step 1). Miss-only regions still match `t3_off` within 0.003. Validation clean (debug build, sync validation).
-- [ ] **Step 4: Commit** `Vulkan renderer: reflections show what rays hit`.
+- [x] **Step 1: Failing test.** `t4_shiny` with `BA_VULKAN_RT_DEBUG=reflections`: before this task the debug view shows only cube map colors where the box faces the Spaz (stub hit). Record the box region's mean.
+- [x] **Step 2: Implement.**
+- [x] **Step 3: Verify.** The debug view shows the Spaz's blue in the box face toward it and TNT's texture in faces toward the TNT (visual check plus the box region's hue shifting toward blue against step 1). Miss-only regions still match `t3_off` within 0.003. Validation clean (debug build, sync validation).
+- [x] **Step 4: Commit** `Vulkan renderer: reflections show what rays hit`.
 
 ### Task 5: Full material and lighting at hits
 
@@ -118,27 +124,27 @@
 **Interfaces:**
 - Consumes: Task 4 payload and row reads; `FrameLights`-style light loop from `object.frag` (move it into `object_material.glsl` too, without the shadow ray part).
 
-- [ ] **Step 1: Failing test (shared include parity).** Capture RT off still scene and replay (`t5_pre`) before moving the material math.
-- [ ] **Step 2: Implement** the include, switch `object.frag` to it, then the hit material and lighting.
-- [ ] **Step 3: Verify.** RT-off and RT-on (reflections off) captures match `t5_pre` within 0.002 (the include changed nothing). With reflections on: a shadowed region of the floor reflected in the box is darker than its lit neighbor (debug view, two sample points); a blast light near the box shows in its reflection (`LS_INT=2`, lights on). Validation clean.
-- [ ] **Step 4: Commit** `Vulkan renderer: reflected surfaces shaded like the scene`.
+- [x] **Step 1: Failing test (shared include parity).** Capture RT off still scene and replay (`t5_pre`) before moving the material math.
+- [x] **Step 2: Implement** the include, switch `object.frag` to it, then the hit material and lighting.
+- [x] **Step 3: Verify.** RT-off and RT-on (reflections off) captures match `t5_pre` within 0.002 (the include changed nothing). With reflections on: a shadowed region of the floor reflected in the box is darker than its lit neighbor (debug view, two sample points); a blast light near the box shows in its reflection (`LS_INT=2`, lights on). Validation clean.
+- [x] **Step 4: Commit** `Vulkan renderer: reflected surfaces shaded like the scene`.
 
 ### Task 6: Glossy rays and reflection history
 
 **Files:**
 - Modify: `shaders/reflect.rgen` (roughness by type, jitter with the frame index, reprojection through the motion buffer and `prev_view_proj`, history blend with the Global Constraints lengths, moving-hit cap 2, reset on distance or normal change), `ray_reflections_vk.cc` (history ping-pong and resize handling like `ray_history_vk.cc`)
 
-- [ ] **Step 1: Failing test.** Replay with reflections on, `BA_VULKAN_RT_DEBUG=reflections`: before this task soft terrain shows a mirror-sharp reflection (record a crop of terrain under the Spaz).
-- [ ] **Step 2: Implement.** Roughness (cone half-angle in radians): char 0.35, soft 0.35, powerup 0.12, sharp 0.08, sharper 0.04, sharpest 0.01.
-- [ ] **Step 3: Verify.** Still scene: terrain reflection blurred (crop's high-frequency energy, `magick ... -morphology Edge Disk:1 -format %[fx:mean]`, drops by at least half against step 1); shots 1 to 3 of the still scene agree within 0.002 (history converges, no shimmer). Replay: no trails behind moving characters in reflections (visual check of 3 frames, as for the shadow history). Validation clean with 4x MSAA.
-- [ ] **Step 4: Commit** `Vulkan renderer: glossy reflections smoothed over frames`.
+- [x] **Step 1: Failing test.** Replay with reflections on, `BA_VULKAN_RT_DEBUG=reflections`: before this task soft terrain shows a mirror-sharp reflection (record a crop of terrain under the Spaz).
+- [x] **Step 2: Implement.** Roughness (cone half-angle in radians): char 0.35, soft 0.35, powerup 0.12, sharp 0.08, sharper 0.04, sharpest 0.01.
+- [x] **Step 3: Verify.** Still scene: terrain reflection blurred (crop's high-frequency energy, `magick ... -morphology Edge Disk:1 -format %[fx:mean]`, drops by at least half against step 1); shots 1 to 3 of the still scene agree within 0.002 (history converges, no shimmer). Replay: no trails behind moving characters in reflections (visual check of 3 frames, as for the shadow history). Validation clean with 4x MSAA.
+- [x] **Step 4: Commit** `Vulkan renderer: glossy reflections smoothed over frames`.
 
 ### Task 7: Cost, docs and final validation
 
 **Files:**
 - Modify: `VULKAN.md` (env and settings rows, "### Ray traced reflections" section with results and cost, idea 5 marked done, B2 and half resolution as next steps), spec "Status: implemented" plus an "As built" list, plan boxes
 
-- [ ] **Step 1: Measure.** `perf.sh` replay at 1080p with `BA_RENDER_PROFILE=1`, reflections off and on (other RT settings as the user has them). Record the GPU time per frame both ways; apply the cost rule.
-- [ ] **Step 2: Final sweep.** Debug build, sync validation: still scene 4x MSAA, toggle in play, replay, Hockey Stadium, Intel (row greyed, feature off). All 0 hazards, 0 VUIDs, 0 Traceback, 0 FATAL.
-- [ ] **Step 3: Docs.** As listed; no em dashes (`grep -cP '\x{2014}'` is 0 on changed docs).
-- [ ] **Step 4: Checks and commit.** `make cpplint pylint mypy`, `tools/pcommand formatcode`, `tools/pcommand update_project --check`; commit `Docs: ray traced reflections`.
+- [x] **Step 1: Measure.** `perf.sh` replay at 1080p with `BA_RENDER_PROFILE=1`, reflections off and on (other RT settings as the user has them). Record the GPU time per frame both ways; apply the cost rule.
+- [x] **Step 2: Final sweep.** Debug build, sync validation: still scene 4x MSAA, toggle in play, replay, Hockey Stadium, Intel (row greyed, feature off). All 0 hazards, 0 VUIDs, 0 Traceback, 0 FATAL.
+- [x] **Step 3: Docs.** As listed; no em dashes (`grep -cP '\x{2014}'` is 0 on changed docs).
+- [x] **Step 4: Checks and commit.** `make cpplint pylint mypy`, `tools/pcommand formatcode`, `tools/pcommand update_project --check`; commit `Docs: ray traced reflections`.

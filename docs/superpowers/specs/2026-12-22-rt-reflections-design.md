@@ -1,6 +1,8 @@
 # Ray traced reflections and hit data (part B1)
 
-Status: approved design, not started.
+Status: implemented. The sections below are the approved design; "As
+built" at the end lists where the result differs. Results, costs and
+known limits are in VULKAN.md, "Ray traced reflections".
 
 Part B of the ray tracing follow-ups (VULKAN.md ideas 5 and 6) is split
 in two specs. This one (B1) builds hit data, so a ray can tell what it
@@ -107,9 +109,11 @@ this one ships and reuses the hit data and pipeline built here.
 - Lighting at a hit: the frame's ambient and tint, times the sun shadow
   (one ray toward the sun: lit, or the game's shadow darkness), plus
   the ray traced lights when that toggle is on (no shadow rays). The
-  main view's screen-space light/shadow images can't be read at a hit,
-  so terrain blob shadows don't appear in reflections; the traced sun
-  shadow replaces them.
+  light/shadow images aren't read at a hit, so blob shadows and blob
+  lights don't appear in reflections; the traced sun shadow replaces
+  the former. (Corrected: this said the images are screen-space and so
+  can't be read there. They are projected from the light's view, so a
+  hit could sample them; see "Later".)
 
 ## Fallbacks and edge cases
 
@@ -150,3 +154,72 @@ logs and the GPU profiler, as for earlier parts.
 - Half-resolution tracing with an edge-aware upscale in the combine.
 - B2: one-bounce color bleeding on the same hit data and pipeline.
 - Part C: any-hit shaders for see-through blockers and tinted shadows.
+- Blob lights at hits: with ray traced lights off, sample the light
+  textures where a ray hit, so blob lights show in reflections. The blob
+  shadows in them would double the traced sun shadow, so those need
+  leaving out.
+
+## As built
+
+Where the result differs from the design above, or settles what it left
+open:
+
+- Support also needs `descriptorBindingUpdateUnusedWhilePending`,
+  `independentBlend` and descriptor limits that fit the two texture
+  arrays.
+- Reflections need the camera target, so High or Higher quality. Below
+  that, and in the first frame after switching on, a resize or an MSAA
+  change, frames keep cube maps everywhere.
+- The ray scene only has opaque draws of the object program from the
+  main world's beauty pass, so the "simple" and "other" programs never
+  come up at a hit, and the background isn't reflected.
+- Targets: the weight is RGBA16F and its alpha also holds the cube map's
+  slot. The second target is RGBA32F and holds the normal, the motion
+  slot, the cube map's mip level, the camera distance and the color's
+  deficit (how far below black the color came out, which the color
+  target clamps away). Ray generation works out last frame's position
+  itself. Its distance check against the depth buffer backs up the zeros
+  that other opaque draws write.
+- MSAA: the targets and depth aren't resolved. The trace runs for the
+  first sample that reflects, not sample 0, and scales the result by the
+  share of samples that show the same surface. That share is an average,
+  so outlines aren't quite as smooth as with reflections off.
+- Trace and combine run between the camera's opaque and transparent
+  passes (`Renderer::CameraOpaqueDone`), so transparent draws land on top
+  of reflections.
+- Misses: ray generation, not the miss shader, samples the cube map,
+  straight along the mirror direction and at the draw's own mip level.
+  Only the share of rays that missed is averaged over frames.
+- Hits don't use the cube map's weight as it is, which turned surfaces
+  white. Their strength is Schlick's Fresnel from a face-on value per
+  type (char and soft 0.1, powerup and sharp 0.2, sharper 0.25, sharpest
+  0.3) times the draw's reflection color. A reflection scale above 1
+  counts as 1, so it never raises the strength above the type's Fresnel;
+  one below 1 lowers it (facing the viewer, a TNT box reflects about 2%
+  and Spaz about 1%).
+- The combine isn't a plain add: hits take away as much of the surface's
+  own color as their strength. Misses only add, as the draw would have.
+- Lighting at a hit: the ambient is the light textures' neutral value,
+  times the tint. With ray traced shadows on, the sun's shadow falls on
+  every hit; with them off, only on hits that take the light textures.
+  There's no occlusion or vignette.
+- Cone half-angles in radians: char and soft 0.35, powerup 0.12, sharp
+  0.08, sharper 0.04, sharpest 0.01.
+- More than one ray in some pixels: up to 4 (2 for sharper, 1 for
+  sharpest) without history, while something moving is in view, and on
+  bright cube map highlights that some of the rays miss into.
+- Ray count and history length go by earlier frames only, never by what
+  this frame's rays hit: that would count hits and misses differently
+  and fade out small moving things. So the cap of 2 frames for moving
+  hits starts the frame after the hit. It holds for 16 frames, and also
+  spreads to pixels a few pixels around the hit.
+- History also gets shorter the faster a reflection turns, on spinning
+  boxes or as the camera moves.
+- History keeps what rays hit before strength and weight apply, so only
+  that is ever old. It doesn't depend on the Temporal Smoothing setting.
+- Cost: 0.61 ms added in the replay at 1080p (0.75 ms with MSAA 4x), so
+  half resolution stays a later option.
+- More debugging help: the dev console's Vulkan tab switches the
+  reflections view in play, and `BA_VULKAN_RT_REFLECT_MISS`,
+  `BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT` and (debug builds)
+  `BA_VULKAN_RT_SLOT_STRESS` are described in VULKAN.md.

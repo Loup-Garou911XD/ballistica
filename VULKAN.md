@@ -36,7 +36,8 @@ Tested here: the extension path on both GPUs and on lavapipe
 
 Milestone 5 (ray tracing) is done: optional ray-traced shadows and
 ambient occlusion with `VK_KHR_ray_query`, each behind its own
-environment variable. See "Ray tracing" below.
+environment variable. See "Ray tracing" below. Smoothing over frames,
+ray-traced lights and ray-traced reflections came after it.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -70,11 +71,15 @@ below). Environment variables override the settings, for testing:
 | `BA_VULKAN_RT_SHADOWS=0/1` | Ray-traced shadows on or off, over the setting (needs ray query support; RTX and similar). |
 | `BA_VULKAN_RT_AO=0/1` | Ray-traced ambient occlusion on or off, over the setting. |
 | `BA_VULKAN_RT_LIGHTS=0/1` | Ray-traced lights (light nodes, shields and fuses as point lights with shadows) on or off, over the setting. |
+| `BA_VULKAN_RT_REFLECTIONS=0/1` | Ray-traced reflections on or off, over the setting (needs ray tracing pipelines and descriptor indexing on top of ray queries). |
 | `BA_VULKAN_RAY_TRACING=0` | Don't set up ray tracing at all, even on capable devices. |
-| `BA_VULKAN_RT_DEBUG=history/light/lights` | Show each ray-traced pixel's history length (white at the cap), the ray-traced light alone, or the ray-traced lights alone (with their shadows), instead of shading. |
+| `BA_VULKAN_RT_DEBUG=history/light/lights/reflections` | Show each ray-traced pixel's history length (white at the cap), the ray-traced light alone, the ray-traced lights alone (with their shadows), or what reflecting pixels reflect, at full strength, instead of shading. |
+| `BA_VULKAN_RT_REFLECT_MISS=1` | Treat every reflection ray as a miss; the picture should match reflections off. |
+| `BA_VULKAN_RT_REFLECT_DEBUG_WEIGHT=1` | Show reflecting pixels' weights alone. |
+| `BA_VULKAN_RT_SLOT_STRESS=1` | Debug builds: move every texture to a new slot each 60 frames, to test slot reuse. |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
-| `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries. Needs `ba.gfx` at INFO. |
+| `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries (without uploads and acceleration structure builds, see "Ray tracing"). Needs `ba.gfx` at INFO. |
 
 Graphics log output (device choice, texture compression, validation
 messages) goes to the `ba.gfx` logger; `BA_LOG_LEVELS="ba.gfx=DEBUG"`
@@ -632,18 +637,22 @@ in the app config like the other graphics settings:
 | Occlusion Radius | `Ray Traced AO Radius` | 0.25 to 3 | at once |
 | Occlusion Quality | `Ray Traced AO Quality` | Low, Medium, High | at once |
 | Ray-Traced Lights | `Ray Traced Lights` | on/off (off) | at once |
+| Ray-Traced Reflections | `Ray Traced Reflections` | on/off (off) | at once |
 | Temporal Smoothing | `Ray Traced Smoothing` | on/off (on) | at once |
 
 - The Renderer row shows in builds with Vulkan support; the rest only
   while running on Vulkan, the GPU row only with more than one usable
   device, and the ray tracing rows greyed out (with a note) on devices
-  without ray queries. MSAA, vsync and max fps are the existing rows,
-  shared with GL (see "MSAA" for Vulkan's).
+  without ray queries. The reflections row is also greyed out on
+  devices that have ray queries but not what reflections need. MSAA,
+  vsync and max fps are the existing rows, shared with GL (see "MSAA"
+  for Vulkan's).
 - The page learns what to show from `get_renderer_info()` (backend,
-  usable device names, the device in use, ray tracing support), which
-  reads the `GraphicsClientContext` the renderer fills in through new
-  `Renderer` virtuals (`GetBackendName`, `GetDeviceNames`,
-  `GetDeviceName`, `SupportsRayTracing`).
+  usable device names, the device in use, ray tracing and reflection
+  support), which reads the `GraphicsClientContext` the renderer fills
+  in through new `Renderer` virtuals (`GetBackendName`,
+  `GetDeviceNames`, `GetDeviceName`, `SupportsRayTracing`,
+  `SupportsRayTracedReflections`).
 - GPUs are stored by name rather than index, so a reordered device
   list doesn't switch them; a name that's no longer usable falls back
   to the automatic choice.
@@ -656,6 +665,13 @@ in the app config like the other graphics settings:
 - The renderer enums and label helpers live in
   `bauiv1lib/settings/_graphicsrenderer.py`, keeping `graphics.py`
   under the module length limit.
+
+The dev console has a Vulkan tab (`babase/_devconsolevulkan.py`) with
+the same ray tracing settings, plus MSAA, vsync and max fps, as rows of
+value buttons that apply at once and are saved to the config. Its Debug
+section switches the `BA_VULKAN_RT_DEBUG` views and the
+`BA_RENDER_PROFILE` profiler while the game runs; those two aren't
+saved. On GL the tab shows, with everything greyed out.
 
 ## Ray tracing
 
@@ -707,6 +723,10 @@ How it works:
   is updated in place rather than built (about 17 against 60us of GPU
   time in the replay), with a full build after 63 updates. An update may
   change the instances' transforms and meshes, just not their number.
+  The GPU profiler doesn't see any of this: its first timestamp is in
+  the frame's command buffer, and the builds are in the upload command
+  buffer ahead of it. These two figures came from a temporary patch, and
+  the costs below leave the builds out.
 - Both builds go into the upload command buffer, which runs ahead of
   the frame's commands in the same submit, so shading sees this
   frame's positions: no frame of lag. A barrier makes the result
@@ -721,15 +741,16 @@ How it works:
 - The scene's top-level structure is descriptor set 6, bound once per
   frame.
 
-Cost on the RTX 3050 Laptop, release build, same window as the other
-numbers (fps, GPU time per frame):
+Cost on the RTX 3050 Laptop, release build, default strengths, Medium
+occlusion quality and smoothing on, in a 1024x576 window (fps, GPU time
+per frame):
 
 | | Menu | Replay |
 | --- | --- | --- |
-| Off | 4,439 (131us) | 4,459 (122us) |
-| Shadows | 3,831 (203us) | 3,605 (167us) |
-| Ambient occlusion | 1,703 (537us) | 2,285 (308us) |
-| Both | 1,496 (619us) | 2,190 (324us) |
+| Off | 4,308 (122us) | 4,416 (123us) |
+| Shadows | 3,781 (224us) | 3,199 (262us) |
+| Ambient occlusion | 2,082 (445us) | 1,712 (532us) |
+| Both | 1,720 (548us) | 1,440 (644us) |
 
 Verified: validation and synchronization validation clean with both
 on, in the menu and gameplay; shadows land under walkways and bridges
@@ -830,9 +851,12 @@ Results (RTX 3050 Laptop, release):
   full history; fast limbs and silhouettes lose it for a frame.
 - Softness: at 100%, shadows stay sharp at contact and blur with
   distance from the caster, without grain.
-- Cost: GPU time per frame in the gameplay replay at Higher quality:
-  about 140us with ray tracing off, 405 to 425us with shadows and
-  occlusion on, with or without smoothing (no measurable difference).
+- Cost: GPU time per frame in the gameplay replay at Higher quality, in
+  a 1024x576 window: 123us with ray tracing off, 645us with shadows and
+  occlusion on, and 955us with those but smoothing off, since only
+  settled pixels get by with fewer occlusion rays. At 1080p, with
+  smoothing: 0.32 ms with ray tracing off, 2.14 ms with shadows and
+  occlusion (radius 0.75).
 - Validation and synchronization validation clean on both GPUs, with
   MSAA off, 4x and 8x, at High, Higher and Medium, through
   `BA_VULKAN_CORE13=0`, and while changing MSAA, resolution scale,
@@ -892,12 +916,127 @@ Results (RTX 3050 Laptop, release):
   and off in play with MSAA 4x, the gameplay replay, the 1.1/1.2 path,
   and Intel (ray tracing unavailable, row greyed out).
 
+### Ray traced reflections
+
+With "Ray Traced Reflections" on, everything that has a cube map
+reflection today (powerup boxes, bombs, TNT, characters, the menu's
+stage) reflects the actual scene where its rays hit something, and its
+cube map where they don't. Off by default. Design, and where the result
+differs from it:
+`docs/superpowers/specs/2026-12-22-rt-reflections-design.md`; code in
+`ray_reflections_vk.cc` and `ray_hit_data_vk.cc`.
+
+- Needs: ray tracing as above, `VK_KHR_ray_tracing_pipeline`, descriptor
+  indexing (runtime arrays, non-uniform indexing, partially bound and
+  update-after-bind sampled images) and `independentBlend`. It also needs
+  the camera target, so High or Higher quality; below that, everything
+  keeps its cube map. It works with the other ray-traced effects off,
+  and averages over frames whatever Temporal Smoothing says.
+- Hit data: each scene instance has a 160-byte row (vertex and index
+  buffer addresses, colors, texture slots, flags) in a per-frame buffer,
+  found by the instance's custom index. Textures and cube maps get
+  permanent slots in two bindless arrays (4096 and 64). A slot is freed
+  through the deferred delete, so a frame in flight never finds another
+  texture in it.
+- Targets: until the frame's trace, the camera target has two more color
+  attachments. Opaque reflecting object draws skip their cube map sample
+  and write a weight (RGBA16F: what the sample would have been
+  multiplied by, the reflection type, the cube map's slot) and a surface
+  (RGBA32F: normal, motion slot, mip level, distance to the camera, and
+  how far below black the draw's color came out). Other opaque draws
+  write zeros, and the trace also compares the distance with the depth
+  buffer, so nothing reflects through what covers it.
+- Trace: `Renderer::CameraOpaqueDone`, a new hook between the camera's
+  opaque and transparent passes, runs the ray generation shader over the
+  target. The closest hit shader gives the hit's full material (texture,
+  colorize, add color, its own cube map), and ray generation lights it
+  with the sun's shadow (one ray query) and the ray traced lights, if
+  on. The combine then draws the result over the opaque scene, so smoke,
+  sprites and shields still cover reflections.
+- Strength: misses add just what the cube map sample would have. Hits
+  replace part of the surface's color instead, by Schlick's Fresnel from
+  a face-on strength per type (char and soft 0.1, powerup and sharp 0.2,
+  sharper 0.25, sharpest 0.3; `kFaceOnStrength` in `reflect.rgen`),
+  times the draw's reflection color, which can only lower it. The cube
+  maps are mostly black, and adding a whole lit scene by weights made
+  for them turned surfaces white.
+- Blur: rays spread over a cone by type (0.35 radians for char and soft,
+  0.12 powerup, 0.08 sharp, 0.04 sharper, 0.01 sharpest) and get
+  averaged over up to 16, 16, 8, 8, 4 and 2 frames, found again by the
+  draw's motion and last frame's camera as the shadow history is.
+  History gets shorter the faster a reflection turns, and is capped at 2
+  frames where rays hit something moving in the last 16 frames.
+- Ray count: one per pixel, and up to 4 where there's no history, where
+  something moving was hit lately, and on bright cube map highlights that
+  some rays miss into. Ray count and history length go by earlier frames
+  only. Going by what this frame's rays hit counts hits and misses
+  differently, and small moving things came out far too weak.
+- MSAA: the trace runs once per pixel, for the first sample that
+  reflects, and scales the result by the share of samples that show that
+  surface, which keeps outlines smooth.
+- Each frame either traces or samples cube maps everywhere. The first
+  frame after switching it on, a resize or an MSAA change still samples
+  cube maps, while the targets get made.
+- Memory: 64 bytes per pixel (weight 8, surface 16, history 2 x 16,
+  result 8), 127 MiB at 1080p. At MSAA 4x the first two are
+  multisampled: 136 bytes, 269 MiB. These images are freed when the
+  setting goes off. Some things don't depend on it: texture slots, the
+  instance table, and, on devices that support reflections, a sampled
+  usage flag on the multisampled camera depth. What that flag costs
+  wasn't measured.
+
+Results (RTX 3050 Laptop, release, fullscreen 1080p, Higher quality,
+shadows, occlusion and smoothing on), GPU time per frame:
+
+| | Off | On | Added |
+| --- | --- | --- | --- |
+| Replay | 2.14 ms | 2.75 ms | 0.61 ms |
+| Replay, MSAA 4x | 2.71 ms | 3.47 ms | 0.75 ms |
+| Main menu | 1.82 ms | 2.80 ms | 0.98 ms |
+| 28 powerup boxes filling the screen | 2.70 ms | 4.82 ms | 2.12 ms |
+| The same, all spinning | 6.00 ms | 12.16 ms | 6.2 ms |
+
+- The replay has only a few reflecting things on screen; the menu's
+  stage reflects as a whole. The boxes are the worst case we know of.
+  The 2 ms we allow for tracing at full resolution goes by the replay,
+  which is well under it.
+- With every ray forced to miss, the picture matches the setting off
+  (worst screen region 0.0015 of full brightness, with MSAA 4x).
+- Validation and synchronization validation clean: a still scene,
+  toggling in play, window resizes and the replay, each with MSAA 4x;
+  Hockey Stadium, a map change, Medium quality, reflections as the only
+  ray-traced effect, the 1.1/1.2 path (no ray tracing there, so cube
+  maps) and Intel (no ray tracing, row greyed out).
+
+Known limits:
+
+- Only what has a cube map reflection today gets a traced one. The game
+  maps' own ground has none; the menu's stage does.
+- Only opaque object draws of the main world are in the ray scene, so
+  transparent things (shields, smoke, sprites, blasts' flashes) and the
+  background don't show in reflections. Neither do meshes left out of
+  the scene for changing too often.
+- Transparent things that reflect, texture views and the mirrored copy
+  of the world under Hockey Stadium's floor keep their cube maps. That
+  floor itself has no cube map reflection and stays as it was.
+- One bounce: a hit shows its own cube map, not another traced
+  reflection.
+- Hits get no occlusion or vignette, and no blob shadows or blob lights
+  (with ray traced lights on, those light hits, without shadows).
+- Small or fast-moving things are grainy in reflections, since they get
+  little history.
+- Light changes, and things that vanish, fade out of reflections over
+  the history length (up to 16 frames) instead of at once.
+- Under MSAA, a pixel where two reflecting surfaces meet only gets the
+  first one's reflection.
+- Tested on one NVIDIA GPU only.
+
 ### Ideas for more ray-traced effects
 
-Today a ray only answers "is something in the way": the
-shader can't tell what it hit. That sets what's cheap. Roughly in order
-of payoff for the effort; each would get its own switch like the two
-above.
+Shadow and occlusion rays only answer "is something in the way", which
+is what makes them cheap; reflection rays also look up what they hit.
+Roughly in order of payoff for the effort; each would get its own switch
+like the ones above.
 
 Cheap, building on what's there:
 
@@ -921,24 +1060,26 @@ Medium, new light sources:
    keep the blobs and subtract each nearby light's blocked share per
    pixel, which keeps today's tuned look where nothing is in the way.
 
-Bigger, needs to know what a ray hit. These need per-instance data
-the shader can look up at a hit (texture, UVs, color): an instance
-index into a table of buffer addresses and texture indices, with
-descriptor indexing for the textures. One piece of infrastructure for
-both:
+Bigger, needs to know what a ray hit. Both use the same per-instance
+data, which reflections brought: a table of buffer addresses, colors and
+texture slots that a shader looks up at a hit.
 
-5. Ray-traced reflections: shiny surfaces reflect a fixed cube map
-   today. With hit data they'd show the actual scene: characters,
-   bombs and blasts in shiny floors and props.
+5. Ray-traced reflections (done; see "Ray traced reflections"): shiny
+   surfaces show the actual scene (characters, bombs, props) instead of
+   a fixed cube map.
 6. One-bounce global illumination: light picks up color from nearby
    surfaces (a red character tints the floor under it, wood glows warm
    near a blast). The most expensive and needs real denoising, but
    changes the look the most.
 
-Suggested order: 1 and 2 together, then 4, then the hit-data work if
-reflections or color bleeding are wanted. 5 and 6 would push a laptop
-RTX 3050 well below today's thousands of fps at high resolutions,
-though there's headroom down to 60.
+Next steps:
+
+- Idea 6 on the hit data and ray tracing pipeline that reflections use.
+  It needs its own design first.
+- Half-resolution reflection tracing with an edge-aware upscale in the
+  combine. The replay doesn't need it, but views full of reflecting
+  boxes would gain (see the costs above).
+- Idea 3 with any-hit shaders, which ray tracing pipelines allow.
 
 ## Known issues not specific to Vulkan
 
@@ -968,4 +1109,6 @@ Seen on GL too while testing, so not treated as renderer bugs:
    level with it on Intel.
 4. Platforms: done here (see "Platforms"). Left: building and running
    on Windows and macOS, an Android app adapter and pre-rotation.
-5. Optional ray tracing: done (see "Ray tracing").
+5. Optional ray tracing: done (see "Ray tracing"), reflections
+   included. Next: one-bounce color bleeding, and half-resolution
+   reflections if their cost matters.
