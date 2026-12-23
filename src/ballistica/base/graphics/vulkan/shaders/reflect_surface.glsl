@@ -72,9 +72,10 @@ uint ReflectType(vec4 weight) { return uint(weight.a + 0.5) & 7u; }
 
 uint ReflectCubeSlot(vec4 weight) { return uint(weight.a + 0.5) >> 3; }
 
-// Mip level clamped to [0, 15.9].
+// Mip level clamped to [0, 15.9]. One that's not a number counts as 0, or
+// it would take the slot, which picks a matrix, with it.
 float PackSurfaceSlot(float motion_slot, float lod) {
-  return floor(motion_slot + 0.5) + clamp(lod, 0.0, 15.9) / 16.0;
+  return floor(motion_slot + 0.5) + (lod > 0.0 ? min(lod, 15.9) : 0.0) / 16.0;
 }
 
 // The draw's motion slot (-1 new, 0 static, else a slot).

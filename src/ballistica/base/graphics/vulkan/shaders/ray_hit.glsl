@@ -63,6 +63,13 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer
   uint w[];
 };
 
+// v at length 1, or `other` where it has no direction: zero, or not a
+// number (which fails the tests).
+vec3 UnitOr(vec3 v, vec3 other) {
+  float len2 = dot(v, v);
+  return len2 > 1e-30 && len2 < 1e30 ? v / sqrt(len2) : other;
+}
+
 // The triangle's vertex `corner` (0-2).
 uint HitVertex(uint row, uint prim, uint corner) {
   uint i = prim * 3u + corner;
@@ -104,14 +111,15 @@ int High16(uint word) { return int(word) >> 16; }
 // object-to-world matrix for world space), normalized: interpolated
 // from the vertices' normalized int16 normals, or the triangle's own
 // normal for meshes without (pointing whichever way its winding says).
+// Up where neither has a direction.
 vec3 HitNormal(uint row, uint prim, vec2 bary) {
   uint v0 = HitVertex(row, prim, 0u);
   uint v1 = HitVertex(row, prim, 1u);
   uint v2 = HitVertex(row, prim, 2u);
   if ((instances[row].flags & kInstanceHasNormals) == 0u) {
     vec3 p0 = HitPosition(row, v0);
-    return normalize(
-        cross(HitPosition(row, v1) - p0, HitPosition(row, v2) - p0));
+    return UnitOr(cross(HitPosition(row, v1) - p0, HitPosition(row, v2) - p0),
+                  vec3(0.0, 1.0, 0.0));
   }
   RayWords words = RayWords(instances[row].positions);
   vec3 k = HitWeights(bary);
@@ -126,5 +134,5 @@ vec3 HitNormal(uint row, uint prim, vec2 bary) {
     vec3 vn = vec3(Low16(xy), High16(xy), Low16(z)) / 32767.0;
     n += k[c] * max(vn, vec3(-1.0));
   }
-  return normalize(n);
+  return UnitOr(n, vec3(0.0, 1.0, 0.0));
 }

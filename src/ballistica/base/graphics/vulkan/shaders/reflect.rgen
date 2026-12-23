@@ -218,8 +218,9 @@ const float kWidestRoughness = 0.8;
 // the cone it's blurred by anyway.
 const float kLagShare = 0.5;
 
-// How many frames a pixel treats what it shows as moving after a ray hit
-// something that does. How many rays a pixel takes and how long its
+// What a pixel counts down from, one a frame, after a ray hit something that
+// moves, treating what it shows as moving until it's at 0: for the 15 frames
+// after the hit's own. How many rays a pixel takes and how long its
 // history is must never go by what this frame's rays hit, or hits and
 // misses count differently and the average is off: small things all but
 // vanish. So a hit only matters from the next frame on, and for longer
@@ -321,13 +322,21 @@ vec3 TiltedRay(vec3 dir, vec3 t, vec3 b, vec3 n, float spread, vec2 s) {
   return up < 0.0 ? tilted - 2.0 * up * n : tilted;
 }
 
+bool Finite(vec4 v) { return !any(isnan(v)) && !any(isinf(v)); }
+
 bool Reflects(vec4 weight) {
   return ReflectType(weight) != 0u && any(notEqual(weight.rgb, vec3(0.0)));
 }
 
+// What a pixel adds: nothing if that's not a number, and no more than the
+// image holds.
+void WriteAdd(ivec2 p, vec4 add) {
+  imageStore(add_img, p, Finite(add) ? min(add, vec4(65504.0)) : vec4(0.0));
+}
+
 // A pixel that adds `add` and leaves no history.
 void WritePlain(ivec2 p, vec4 add) {
-  imageStore(add_img, p, add);
+  WriteAdd(p, add);
   imageStore(history_out, p, vec4(0.0));
   imageStore(info_out, p, uvec4(0u));
 }
@@ -367,7 +376,8 @@ void main() {
 #else
   float tolerance = 0.01 * surface.w + 0.02;
 #endif
-  if (abs(depth_dist - surface.w) > tolerance || depth_dist <= 0.0) {
+  // (Written so NaNs fail.)
+  if (!(abs(depth_dist - surface.w) <= tolerance) || !(depth_dist > 0.0)) {
     WritePlain(p, vec4(0.0));
     return;
   }
@@ -377,7 +387,7 @@ void main() {
   }
 
   vec3 view_dir = to_pixel / depth_dist;
-  vec3 n = SurfaceNormal(surface);
+  vec3 n = UnitOr(SurfaceNormal(surface), -view_dir);
   vec3 dir = reflect(view_dir, n);
   // Rays start on the surface and must not hit it again. The cull flag
   // drops triangles facing away, as drawing does, so a ray starting a
@@ -395,12 +405,17 @@ void main() {
   float motion_slot = SurfaceMotionSlot(surface);
   mat4 to_prev = motion[int(max(motion_slot, 0.0))];
   vec3 prev = (to_prev * vec4(origin, 1.0)).xyz;
-  vec3 prev_n = normalize(mat3(to_prev) * n);
-  vec3 prev_dir = reflect(normalize(prev - pc.prev_cam_pos.xyz), prev_n);
+  // Neither has a direction if the draw was a mere point then, say: no
+  // history, and nothing turned.
+  vec3 prev_n = UnitOr(mat3(to_prev) * n, vec3(0.0));
+  vec3 prev_view = UnitOr(prev - pc.prev_cam_pos.xyz, vec3(0.0));
+  bool followed = prev_n != vec3(0.0) && prev_view != vec3(0.0);
+  vec3 prev_dir = followed ? reflect(prev_view, prev_n) : dir;
   vec4 past;
   HistoryInfo info;
   float nearest;
-  if (!ReadHistory(prev, prev_n, motion_slot, past, info, nearest)) {
+  if (!followed
+      || !ReadHistory(prev, prev_n, motion_slot, past, info, nearest)) {
     past = vec4(0.0);
     info = HistoryInfo(0.0, 0.0, 0u, 0.0, n);
     nearest = 0.0;
@@ -435,6 +450,10 @@ void main() {
   int rays = fresh || info.moving > 0u ? fresh_rays : 1;
   if (!fresh && past.a > 0.05 && past.a < 0.95) {
     rays = max(rays, clamp(int(8.0 * highlight), 1, kFreshRays[type]));
+  }
+  // Without a cone (RenderLook::blur at 0) they'd all be the same.
+  if (cone <= 0.0) {
+    rays = 1;
   }
   // The pixel's cone, for the hit's mip level. A flat mirror doesn't
   // change how it widens; on a curved one the ray turns by twice what
@@ -475,7 +494,7 @@ void main() {
   }
   now /= float(rays);
   // One bad value would stay in history, and spread from there.
-  if (any(isnan(now)) || any(isinf(now))) {
+  if (!Finite(now)) {
     now = vec4(0.0);
   }
 
@@ -490,20 +509,28 @@ void main() {
     cap = min(cap, 2.0);
   }
   vec3 seen = dir + (origin - prev) * nearest;
-  float turn = length(normalize(seen) - prev_dir);
+  float turn = followed ? length(UnitOr(seen, prev_dir) - prev_dir) : 0.0;
   cap = min(cap, 1.0 + kLagShare * roughness / max(turn, 1e-6));
   // A first frame's extra rays count as frames.
   float frames = fresh ? float(rays) : info.frames + 1.0;
   float blend = fresh ? 1.0 : 1.0 / min(frames, cap);
   vec4 result = mix(past, now, blend);
-  imageStore(history_out, p, result);
-  imageStore(info_out, p,
-             PackHistoryInfo(HistoryInfo(surface.w, min(frames, cap), moving,
-                                         nearness, n)));
+  float kept = min(frames, cap);
+  if (Finite(result) && Finite(vec4(surface.w, kept, nearness, 0.0))) {
+    imageStore(history_out, p, result);
+    imageStore(
+        info_out, p,
+        PackHistoryInfo(HistoryInfo(surface.w, kept, moving, nearness, n)));
+  } else {
+    // None of the above should let this happen, but it would stay.
+    result = now;
+    imageStore(history_out, p, vec4(0.0));
+    imageStore(info_out, p, uvec4(0u));
+  }
 
   float missed = 1.0 - result.a;
   if ((flags & kFlagDebugResult) != 0) {
-    imageStore(add_img, p, vec4(result.rgb + missed * cube, 1.0));
+    WriteAdd(p, vec4(result.rgb + missed * cube, 1.0));
     return;
   }
   // Misses add to the surface's color as if the draw had added this
@@ -533,5 +560,5 @@ void main() {
   }
   share = float(same) / float(samples);
 #endif
-  imageStore(add_img, p, vec4(add, cover) * share);
+  WriteAdd(p, vec4(add, cover) * share);
 }
