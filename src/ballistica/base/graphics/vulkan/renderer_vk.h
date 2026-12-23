@@ -142,6 +142,8 @@ class RendererVK : public Renderer {
   auto SupportsRayTracedReflections() -> bool override {
     return reflections_supported_;
   }
+  auto WantsDepthPrepass() -> bool override;
+  void SetDepthPrepass(DepthPrepass stage) override;
   void CameraOpaqueDone(FrameDef* frame_def) override;
 
   /// Where vertex data for a draw comes from. Each of our mesh types
@@ -715,8 +717,8 @@ class RendererVK : public Renderer {
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
                     VkFormat depth_format, VkSampleCountFlagBits samples,
-                    bool history, bool reflect, uint32_t features)
-      -> VkPipeline;
+                    bool history, bool reflect, uint32_t features,
+                    bool depth_only) -> VkPipeline;
   // Ray traced reflections (ray_reflections_vk.cc).
   void DestroyReflectionResources_();
   /// Frame start: decide whether this frame traces reflections
@@ -1190,6 +1192,9 @@ class RendererVK : public Renderer {
   bool depth_writing_{true};
   bool depth_testing_{};
   bool draw_at_equal_depth_{};
+  DepthPrepass depth_prepass_{DepthPrepass::kOff};
+  // Whether the depth compare last set lets equal depths through.
+  bool bound_equal_depth_{};
   bool draw_front_{true};
   float depth_range_min_{0.0f};
   float depth_range_max_{1.0f};

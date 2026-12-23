@@ -51,6 +51,10 @@ layout(location = 5) flat out float v_facing;
 layout(location = 4) out vec3 v_world;
 #endif
 
+// The depth prepass draws objects with simple.vert, and the draws after it
+// have to land on exactly the same depths.
+invariant gl_Position;
+
 void main() {
   vec4 position = vec4(in_position, 1.0);
   v_uv = in_uv;
