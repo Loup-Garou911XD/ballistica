@@ -1707,6 +1707,10 @@ auto Graphics::set_render_look(const RenderLook& look) -> bool {
   out.sun_direction = std::fmod(look.sun_direction, 360.0f);
   if (out.sun_direction < 0.0f) {
     out.sun_direction += 360.0f;
+    // Just below 0 rounds up to a full turn.
+    if (out.sun_direction >= 360.0f) {
+      out.sun_direction = 0.0f;
+    }
   }
   out.shininess = std::clamp(look.shininess, 0.0f, 4.0f);
   out.powerup_shine = std::clamp(look.powerup_shine, 0.0f, 1.0f);

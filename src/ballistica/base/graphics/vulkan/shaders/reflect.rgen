@@ -125,7 +125,8 @@ float NormalStep(ivec2 p, vec3 n) {
 // reflection type (see reflect_surface.glsl), where its reflection color
 // is white. Cube maps are mostly black with a few highlights, so weights
 // made for them would drown surfaces in a whole scene's worth of light.
-// (Powerups go by pc.look.y, which is the same by default.)
+// The powerup entry isn't used: they go by pc.look.y, whose default is
+// RenderLook::powerup_shine in graphics_settings.h; change it there.
 const float kFaceOnStrength[8] =
     float[8](0.0, 0.1, 0.2, 0.1, 0.2, 0.25, 0.3, 0.0);
 
