@@ -730,7 +730,8 @@ How it works:
 - Both builds go into the upload command buffer, which runs ahead of
   the frame's commands in the same submit, so shading sees this
   frame's positions: no frame of lag. A barrier makes the result
-  visible to fragment shaders.
+  visible to fragment shaders, and to the reflection trace on devices
+  that support it.
 - The object shaders get a second build with `-DRAY_QUERY` (SPIR-V
   1.5, since ray queries need 1.4); the normal builds don't change.
   The two effects are specialization constants 3 and 4, so pipelines
@@ -786,8 +787,9 @@ code in `ray_history_vk.cc`.
   frame's start, before anything binds it; that frame goes without
   history.
 - Opaque ray-traced draws in such a scope use a pipeline with the
-  `kObjectRayHistory` feature and a third build of the object fragment
-  shader (`-DRAY_HISTORY`), the only one with the second output.
+  `kObjectRayHistory` feature and a build of the object fragment shader
+  with the second output: `-DRAY_HISTORY`, or that plus `-DRAY_REFLECT`
+  while the scope also has the reflection targets.
 - Reprojection: the draw's motion matrix (world space to last frame's
   world space) and last frame's camera give the pixel last frame and
   the distance it should hold. History is dropped where the draw is
@@ -853,7 +855,7 @@ Results (RTX 3050 Laptop, release):
   distance from the caster, without grain.
 - Cost: GPU time per frame in the gameplay replay at Higher quality, in
   a 1024x576 window: 123us with ray tracing off, 645us with shadows and
-  occlusion on, and 955us with those but smoothing off, since only
+  occlusion on, and 954us with those but smoothing off, since only
   settled pixels get by with fewer occlusion rays. At 1080p, with
   smoothing: 0.32 ms with ray tracing off, 2.14 ms with shadows and
   occlusion (radius 0.75).
@@ -928,8 +930,9 @@ differs from it:
 
 - Needs: ray tracing as above, `VK_KHR_ray_tracing_pipeline`, descriptor
   indexing (runtime arrays, non-uniform indexing, partially bound and
-  update-after-bind sampled images) and `independentBlend`. It also needs
-  the camera target, so High or Higher quality; below that, everything
+  update-after-bind sampled images, updates to unused slots while frames
+  are in flight, and limits that fit the texture arrays below) and
+  `independentBlend`. It also needs the camera target, so High or Higher quality; below that, everything
   keeps its cube map. It works with the other ray-traced effects off,
   and averages over frames whatever Temporal Smoothing says.
 - Hit data: each scene instance has a 160-byte row (vertex and index
@@ -973,7 +976,9 @@ differs from it:
   differently, and small moving things came out far too weak.
 - MSAA: the trace runs once per pixel, for the first sample that
   reflects, and scales the result by the share of samples that show that
-  surface, which keeps outlines smooth.
+  surface. That share is an average, so outlines aren't quite as smooth
+  as with reflections off (one edge strayed 0.109 pixels from a smooth
+  curve, against 0.086).
 - Each frame either traces or samples cube maps everywhere. The first
   frame after switching it on, a resize or an MSAA change still samples
   cube maps, while the targets get made.
@@ -1000,6 +1005,8 @@ shadows, occlusion and smoothing on), GPU time per frame:
   stage reflects as a whole. The boxes are the worst case we know of.
   The 2 ms we allow for tracing at full resolution goes by the replay,
   which is well under it.
+- Not measured: the boxes with MSAA 4x, and reflections together with
+  ray traced lights.
 - With every ray forced to miss, the picture matches the setting off
   (worst screen region 0.0015 of full brightness, with MSAA 4x).
 - Validation and synchronization validation clean: a still scene,
@@ -1025,8 +1032,9 @@ Known limits:
   (with ray traced lights on, those light hits, without shadows).
 - Small or fast-moving things are grainy in reflections, since they get
   little history.
-- Light changes, and things that vanish, fade out of reflections over
-  the history length (up to 16 frames) instead of at once.
+- Light changes, and things that vanish, fade out of reflections
+  gradually. With the longest history (16 frames), about a third is left
+  after 16 frames and a tenth after 36.
 - Under MSAA, a pixel where two reflecting surfaces meet only gets the
   first one's reflection.
 - Tested on one NVIDIA GPU only.

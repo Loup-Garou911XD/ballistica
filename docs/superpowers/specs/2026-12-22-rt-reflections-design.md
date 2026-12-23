@@ -172,7 +172,9 @@ open:
   change, frames keep cube maps everywhere.
 - The ray scene only has opaque draws of the object program from the
   main world's beauty pass, so the "simple" and "other" programs never
-  come up at a hit, and the background isn't reflected.
+  come up at a hit, and the background isn't reflected. Neither are
+  blast flashes, which the intent above names: they're transparent. With
+  ray traced lights on, a blast's light does show on what rays hit.
 - Targets: the weight is RGBA16F and its alpha also holds the cube map's
   slot. The second target is RGBA32F and holds the normal, the motion
   slot, the cube map's mip level, the camera distance and the color's
@@ -183,7 +185,8 @@ open:
 - MSAA: the targets and depth aren't resolved. The trace runs for the
   first sample that reflects, not sample 0, and scales the result by the
   share of samples that show the same surface. That share is an average,
-  so outlines aren't quite as smooth as with reflections off.
+  so outlines aren't quite as smooth as with reflections off (0.109
+  against 0.086 pixels off a smooth curve, on one edge).
 - Trace and combine run between the camera's opaque and transparent
   passes (`Renderer::CameraOpaqueDone`), so transparent draws land on top
   of reflections.
@@ -212,7 +215,7 @@ open:
   this frame's rays hit: that would count hits and misses differently
   and fade out small moving things. So the cap of 2 frames for moving
   hits starts the frame after the hit. It holds for 16 frames, and also
-  spreads to pixels a few pixels around the hit.
+  spreads to pixels 3 to 15 pixels around the hit.
 - History also gets shorter the faster a reflection turns, on spinning
   boxes or as the camera moves.
 - History keeps what rays hit before strength and weight apply, so only

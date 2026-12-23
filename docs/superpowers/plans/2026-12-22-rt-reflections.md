@@ -41,11 +41,20 @@
 
 ---
 
-All tasks are done. Two checks were run differently than written: Task
-3 compared setting on and off within one paused run, as the camera
-drifts between runs, and Task 4's "shifting toward blue" was checked in
-Task 5, whose colorize masks are what makes the character blue. Where
-the result differs from the steps below, see "As built" in the spec.
+All tasks are done, but not every check as written:
+
+- Task 1's failing check wasn't run: the code before it had no
+  reflection setting, row or log text to find.
+- Task 3 compared setting on and off within one paused run, as the
+  camera drifts between runs.
+- Task 4's "shifting toward blue" was checked in Task 5, whose colorize
+  masks are what makes the character blue.
+- Task 7's cost was measured with shadows, occlusion and smoothing
+  forced on, not with the user's switches.
+
+The settings row's text quoted in Task 1 has changed since: it no longer
+promises blasts, whose flashes aren't reflected. Where the result
+differs from the steps below, see "As built" in the spec.
 
 ### Task 1: Setting, capability and device support
 
