@@ -757,8 +757,8 @@ class GraphicsSettingsController(
                 lambda s: s.ray_reflections,
                 label=lit('Ray-Traced Reflections'),
                 footnote=lit(
-                    'Shiny surfaces show the actual scene: characters,'
-                    ' bombs and blasts.'
+                    'Shiny surfaces show the actual scene, such as'
+                    ' characters and bombs.'
                 ),
                 on_change=apply,
                 disabled=unsupported or not info['ray_reflections'],
