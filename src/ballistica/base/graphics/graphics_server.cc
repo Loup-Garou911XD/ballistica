@@ -230,6 +230,8 @@ void GraphicsServer::SetRenderProfile(bool on) {
   render_profile_render_ms_ = 0.0;
   render_profile_window_start_ = 0.0;
   if (renderer_) {
+    // Renderers count whether or not anyone's looking.
+    renderer_->stats()->ResetCounts();
     renderer_->SetGPUProfile(on);
   }
 }
@@ -282,12 +284,7 @@ void GraphicsServer::UpdateRenderProfile_(double preprocess_ms,
                  / static_cast<double>(stats->gpu_frames));
     g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo, buffer);
   }
-  stats->gpu_ns = 0;
-  stats->gpu_frames = 0;
-  stats->draw_calls = 0;
-  stats->target_begins = 0;
-  stats->clears = 0;
-  stats->blits = 0;
+  stats->ResetCounts();
 
   render_profile_frames_ = 0;
   render_profile_preprocess_ms_ = 0.0;

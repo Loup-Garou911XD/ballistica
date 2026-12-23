@@ -1649,6 +1649,10 @@ void RendererVK::CreateFrameResources_() {
 
 void RendererVK::SetGPUProfile(bool on) {
   gpu_profile_ = on;
+  // Frames still in flight were timed for an earlier window.
+  for (auto& frame : frames_) {
+    frame.timed = false;
+  }
   // The pool is made the first time it's wanted and kept after that.
   if (on && timestamp_pool_ == VK_NULL_HANDLE && timestamp_valid_bits_ > 0
       && device_props_.limits.timestampPeriod > 0.0f) {

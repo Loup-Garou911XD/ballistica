@@ -225,6 +225,13 @@ class Renderer {
     /// covers (they arrive a frame or two late).
     int64_t gpu_ns{};
     int64_t gpu_frames{};
+
+    /// Start over all but the running totals.
+    void ResetCounts() {
+      int64_t pixels = target_pixels;
+      *this = Stats{};
+      target_pixels = pixels;
+    }
   };
   auto stats() -> Stats* { return &stats_; }
 
