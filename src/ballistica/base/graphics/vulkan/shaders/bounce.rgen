@@ -133,10 +133,12 @@ void main() {
   }
 
   bool fresh = info.frames == 0.0;
-  int rays = fresh ? kFreshRays : 1;
   float range = pc.reach.x;
   // As reflection rays start (see reflect.rgen).
   float t_min = 0.01 + 0.001 * surface.w;
+  int rays = fresh ? kFreshRays : 1;
+  // So far away that they'd start past their end.
+  bool too_far = t_min >= range;
   vec3 t, b;
   Basis(n, t, b);
   vec2 start = RandomSequenceStart(uvec2(p));
@@ -145,7 +147,7 @@ void main() {
                (int(pc.reach.z) & kBounceShadowAll) != 0);
   vec4 now = vec4(0.0);
   uint moving = info.moving;
-  for (int i = 0; i < rays; i++) {
+  for (int i = 0; i < rays && !too_far; i++) {
     // Cosine-weighted, so every ray counts the same. (Five places a frame,
     // as in reflect.rgen.)
     vec2 place = SequenceSample(start, 5.0 * pc.cam_pos.w + float(i));

@@ -200,7 +200,7 @@ class GraphicsState(DocUIState, state_id='settings.graphics'):
     ray_lights: Annotated[bool, IOAttrs('rtl')] = False
     ray_reflections: Annotated[bool, IOAttrs('rtr')] = False
     ray_bleeding: Annotated[bool, IOAttrs('rtb')] = False
-    ray_bleeding_strength: Annotated[float, IOAttrs('rtbs')] = 0.5
+    ray_bleeding_strength: Annotated[float, IOAttrs('rtbs')] = 1.0
     ray_bleeding_range: Annotated[float, IOAttrs('rtbr')] = 2.0
 
 

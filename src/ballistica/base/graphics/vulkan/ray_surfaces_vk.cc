@@ -50,7 +50,12 @@ auto RendererVK::BounceAttachments_(RenderTarget* target, const ImageVK* color,
   *surface = SurfaceAttachment_(color, samples);
   *material = &material_image_;
   material_needed_ = true;
-  return *surface != nullptr && material_image_.image != VK_NULL_HANDLE
+  // (With the right images there's a pipeline too, unless the target
+  // changed since the frame began.)
+  return *surface != nullptr
+         && bounce_pipelines_[samples != VK_SAMPLE_COUNT_1_BIT].pipeline
+                != VK_NULL_HANDLE
+         && material_image_.image != VK_NULL_HANDLE
          && material_image_.width == color->width
          && material_image_.height == color->height
          && material_image_.samples == samples;
@@ -118,7 +123,6 @@ void RendererVK::NoteSurfaceView_() {
 
 void RendererVK::DestroySurfaceResources_() {
   DestroyImageNow(&material_image_);
-
   DestroyImageNow(&surface_image_);
 }
 

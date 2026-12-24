@@ -4738,8 +4738,11 @@ void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   if (!surfaces_cleared_ || surfaces_used_) {
     return;
   }
-  bool bounce = materials_cleared_;
-  bool reflect = reflect_cleared_;
+  // Debug views show one thing alone: the later two are the traces' own,
+  // and the others come from the draws.
+  bool bounce = materials_cleared_
+                && (debug_view_ == 0 || debug_view_ == kDebugViewBounce);
+  bool reflect = reflect_cleared_ && debug_view_ != kDebugViewBounce;
   // Later scopes on the target go without the targets.
   surfaces_used_ = true;
   auto* target = static_cast<RenderTargetVK*>(HistoryTarget_());

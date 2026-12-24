@@ -197,3 +197,7 @@ other transparent things, and using the neighbor smoothing on shadows.
 - Both later passes skip pixels with no bounced light near them.
 - Cost: 1.1 to 1.7 ms at 1080p, over the 1 ms target. Accepted for now.
   Timed in staged scenes, not the gameplay replay, which was lost.
+- Dark colors get little of the tint. It dims what a draw adds on top
+  (shine, glow), which on black surfaces is all there is to see.
+- Only the trace's and the smoothing's pipelines fail softly. The
+  combine's is made as every other graphics pipeline is.

@@ -98,7 +98,7 @@ class RendererVK : public Renderer {
     /// support it, see reflections_supported_).
     bool reflections{};
     /// Nearby surfaces color each other (see ray_bounce_vk.cc), this
-    /// strongly (0-1) and from this far away at most (world units).
+    /// strongly (0-3) and from this far away at most (world units).
     bool bounce{};
     float bounce_strength{1.0f};
     float bounce_range{2.0f};

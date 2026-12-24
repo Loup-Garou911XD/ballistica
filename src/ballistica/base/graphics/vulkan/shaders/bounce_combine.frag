@@ -108,7 +108,11 @@ void main() {
   float most = max(bounce.r, max(bounce.g, bounce.b));
   vec3 hue = mix(vec3(1.0), bounce.rgb / max(most, 1e-3), 0.75);
   vec3 turned = hue * (Luminance(lit) / max(Luminance(lit * hue), 1e-4));
-  vec3 m = mix(vec3(1.0), min(turned, vec3(2.0)), min(strength * bounce.a, 1.0));
+  // Little of it on dark colors: a hue hardly shows there, and tinting dims
+  // the shine that may be all there is to see.
+  float tint =
+      min(strength * bounce.a, 1.0) * smoothstep(0.0, 0.1, Luminance(lit));
+  vec3 m = mix(vec3(1.0), min(turned, vec3(2.0)), tint);
   // Blended this way, the lit color gets multiplied by m. (What the draw
   // added on top isn't recorded, and dims by `keep`.)
   float keep = min(1.0, min(m.r, min(m.g, m.b)));

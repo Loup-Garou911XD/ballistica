@@ -1174,7 +1174,8 @@ where the result differs from it:
   in hue.
 - If there's no memory for the images, one warning gets logged and it
   stays off until its setting, the resolution or MSAA changes. If the
-  driver can't create a pipeline, it stays off.
+  driver can't create the trace's or the smoothing's pipeline, it stays
+  off.
   `BA_VULKAN_RT_BOUNCE_FAIL=memory` or `=pipeline` forces either.
 - `BA_VULKAN_RT_COLOR_BLEEDING=0/1` overrides the setting, and the
   `bounce` debug view shows the bounced light alone.
