@@ -132,6 +132,39 @@ jobs:
           if (-not (Select-String -Path out.log, err.log -Pattern 'Vulkan renderer using' -Quiet)) {
             Write-Error 'No Vulkan device was picked'; exit 1
           }
+      # The same with ray tracing, which lavapipe has. Color bleeding and
+      # reflections need High or Higher quality. Small, as it's all on the
+      # CPU. Fails too if either effect never started or gave up.
+      - name: Smoke test (ray tracing on lavapipe)
+        working-directory: build/windows/Debug_x64
+        env:
+          BA_RENDERER: vulkan
+          BA_LOG_LEVELS: ba.gfx=DEBUG
+          BA_WINDOW_SIZE: 320x180
+          BA_RENDER_PROFILE: "1"
+          BA_VULKAN_RT_SHADOWS: "1"
+          BA_VULKAN_RT_REFLECTIONS: "1"
+          BA_VULKAN_RT_COLOR_BLEEDING: "1"
+        run: |
+          $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+          $py = "import babase; c = babase.app.config; c['Graphics Quality'] = 'Higher'; babase.apptimer(3.0, c.apply); babase.apptimer(40.0, babase.quit)"
+          $p = Start-Process -FilePath .\BallisticaKitGeneric.exe `
+            -ArgumentList '-e', "`"$py`"" `
+            -RedirectStandardOutput rt_out.log -RedirectStandardError rt_err.log -PassThru
+          $done = $p.WaitForExit(240000)
+          if (-not $done) { $p.Kill() }
+          Get-Content rt_out.log, rt_err.log -ErrorAction SilentlyContinue |
+            Select-String -NotMatch 'texture slot'
+          if (-not $done) { Write-Error 'Timed out'; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Error "Exit code $($p.ExitCode)"; exit 1 }
+          foreach ($want in 'Ray traced reflections: \d', 'Ray traced color bleeding: \d') {
+            if (-not (Select-String -Path rt_out.log, rt_err.log -Pattern $want -Quiet)) {
+              Write-Error "Never logged: $want"; exit 1
+            }
+          }
+          if (Select-String -Path rt_out.log, rt_err.log -Pattern 'stays off' -Quiet) {
+            Write-Error 'An effect gave up'; exit 1
+          }
       - name: Upload smoke test logs
         if: always()
         uses: actions/upload-artifact@v4
