@@ -2439,12 +2439,14 @@ void RendererVK::CreateSwapchain_() {
 
   VkPresentModeKHR mode = PresentModeFor_(vsync_);
 
-  // Mailbox only runs ahead of the display with an image to spare: a
+  // Mailbox only runs ahead of the display with images to spare: a
   // compositor can hold two (one shown, one queued for the next
-  // refresh), and with just one more left to draw into, frames wait on
-  // the refresh as if vsynced (seen at 120 fps on GNOME Wayland).
+  // refresh) and hand others back late, more so when frames cross to
+  // another GPU. With one extra image frames waited on the refresh as if
+  // vsynced, and with two the GPU still sat idle between frames (both
+  // seen on GNOME Wayland); past three there was little left to gain.
   uint32_t image_count =
-      caps.minImageCount + (mode == VK_PRESENT_MODE_MAILBOX_KHR ? 2 : 1);
+      caps.minImageCount + (mode == VK_PRESENT_MODE_MAILBOX_KHR ? 3 : 1);
   if (caps.maxImageCount > 0) {
     image_count = std::min(image_count, caps.maxImageCount);
   }

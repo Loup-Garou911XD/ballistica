@@ -417,6 +417,12 @@ What put Intel ahead:
   slot fence while the GPU sat idle about 50us between frames; the
   replay went from 3,740 to 3,950 fps. Vsynced latency is still set by
   the swapchain, as with GL drivers that queue up to three frames.
+- With vsync off, frames only run free when there is a swapchain image
+  to draw into. Where that means mailbox mode, the swapchain asks for
+  three images past the minimum (five on NVIDIA under GNOME Wayland).
+  With four, the GPU idled most of each frame waiting for the compositor
+  to hand one back: 665 to 815 fps, against 905 to 980 with five and 930
+  to 1,000 with six.
 - Also, one command pool per frame slot, reset in one call, instead of
   resetting each command buffer. This is the usual pattern, but the CPU
   saving was within noise: Mesa still frees and remaps some command
