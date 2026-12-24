@@ -97,6 +97,12 @@ layout(set = 2, binding = 1) uniform samplerCube cubes[];
 
 layout(location = 0) rayPayloadEXT ReflectPayload payload;
 
+#include "lit_hit.glsl"
+
+bool Reflects(vec4 weight) {
+  return ReflectType(weight) != 0u && any(notEqual(weight.rgb, vec3(0.0)));
+}
+
 // How much the surface's normal turns over one pixel. The smaller step
 // of each pair counts, so edges where something else begins don't;
 // neighbors off the screen or without a reflecting surface don't either.
@@ -111,11 +117,10 @@ float NormalStep(ivec2 p, vec3 n) {
       if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
         continue;
       }
-      vec4 surface = FETCH(surface_tex, q, 0);
-      if (surface.w == 0.0) {
+      if (!Reflects(FETCH(weight_tex, q, 0))) {
         continue;
       }
-      vec3 turn = SurfaceNormal(surface) - n;
+      vec3 turn = SurfaceNormal(FETCH(surface_tex, q, 0)) - n;
       float step2 = dot(turn, turn);
       least = least < 0.0 ? step2 : min(least, step2);
     }
@@ -152,55 +157,6 @@ vec3 HitStrength(vec4 weight, float n_dot_v) {
   vec3 strength = f * scale / max(1.0, max(scale.r, max(scale.g, scale.b)));
   strength *= pc.look.x;
   return strength / max(1.0, max(strength.r, max(strength.g, strength.b)));
-}
-
-// Whether the sun is blocked from a hit's surface. Notes in the payload if
-// what blocks it moved, as that shadow will too.
-bool SunBlocked(vec3 origin) {
-  rayQueryEXT q;
-  rayQueryInitializeEXT(
-      q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0xFF,
-      origin, 0.0, pc.sun.xyz, 100.0);
-  while (rayQueryProceedEXT(q)) {
-  }
-  if (rayQueryGetIntersectionTypeEXT(q, true)
-      != gl_RayQueryCommittedIntersectionTriangleEXT) {
-    return false;
-  }
-  uint row = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-  if ((instances[row].flags & kInstanceMoving) != 0u) {
-    payload.flags |= kReflectHitMoving;
-  }
-  return true;
-}
-
-// The payload's hit at `at` as the scene shows it: the frame's ray traced
-// lights (without their shadows) and the sun's shadow on its material.
-// The frame's ambient light is the light textures' neutral value. Those
-// textures aren't read here, so blob shadows and lights don't show.
-// `far` is how far the light traveled from there to the camera.
-vec3 LitHit(vec3 at, float far) {
-  vec3 color = payload.color;
-  bool light_shadow = (payload.flags & kReflectHitLightShadow) != 0u;
-  if (light_shadow) {
-    vec3 ls = vec3(0.5);
-    int count = int(pc.tint.w);
-    for (int i = 0; i < count; i++) {
-      vec3 term;
-      LightTerm(lights[i], at, payload.normal, true,
-                (payload.flags & kReflectHitObjectLight) != 0u, term);
-      ls += term;
-    }
-    color = ObjectLit(vec4(color, 1.0), vec4(ls, 1.0)).rgb;
-  }
-  if (pc.sun.w < 1.0
-      && (light_shadow || (int(pc.params.z) & kFlagShadowAll) != 0)) {
-    // Off the surface as object.frag's shadow rays start.
-    if (SunBlocked(at + payload.normal * (0.01 + 0.002 * far))) {
-      color *= pc.sun.w;
-    }
-  }
-  return color + payload.add;
 }
 
 // Per reflection type (see reflect_surface.glsl): how far rays stray from
@@ -362,10 +318,6 @@ vec3 TiltedRay(vec3 dir, vec3 t, vec3 b, vec3 n, float spread, vec2 s) {
 
 bool Finite(vec4 v) { return !any(isnan(v)) && !any(isinf(v)); }
 
-bool Reflects(vec4 weight) {
-  return ReflectType(weight) != 0u && any(notEqual(weight.rgb, vec3(0.0)));
-}
-
 // What a pixel adds: nothing if that's not a number, and no more than the
 // image holds.
 void WriteAdd(ivec2 p, vec4 add) {
@@ -502,6 +454,8 @@ void main() {
   vec4 now = vec4(0.0);
   float nearness = kNearnessKept * info.nearness;
   uint moving = info.moving;
+  HitLight light = HitLight(pc.sun.xyz, pc.sun.w, int(pc.tint.w),
+                            (flags & kFlagShadowAll) != 0);
   for (int i = 0; i < rays && (flags & kFlagMiss) == 0; i++) {
     // (Five places a frame, whatever the count: that spreads both one ray
     // a frame and four evenly over the following frames. Offsets of a
@@ -521,7 +475,7 @@ void main() {
     }
     // Clamped, as the color target would have it.
     now += vec4(clamp(LitHit(origin + ray * payload.dist,
-                             surface.w + payload.dist),
+                             surface.w + payload.dist, light),
                       0.0, 1.0),
                 1.0);
     nearness = max(nearness, 1.0 / max(payload.dist, 1e-3));

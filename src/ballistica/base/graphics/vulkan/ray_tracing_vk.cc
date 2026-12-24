@@ -17,7 +17,9 @@
 
 #include "ballistica/base/app_adapter/app_adapter.h"
 #include "ballistica/base/graphics/graphics_server.h"
+#include "ballistica/base/graphics/vulkan/ray_pass_vk.h"
 #include "ballistica/base/graphics/vulkan/renderer_vk.h"
+#include "ballistica/base/graphics/vulkan/shaders_spv.h"
 #include "ballistica/core/core.h"
 #include "ballistica/core/logging/logging.h"
 #include "ballistica/core/platform/platform.h"
@@ -67,10 +69,6 @@ auto EnvToggle(const char* name) -> std::optional<bool> {
     return std::nullopt;
   }
   return *env != "0";
-}
-
-auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
-  return (value + alignment - 1) / alignment * alignment;
 }
 
 void MemoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 dst_stage,
@@ -682,6 +680,129 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
                            ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
                            : VK_PIPELINE_STAGE_2_NONE),
                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+}
+
+auto RendererVK::CreateRayPipeline_(const char* label, const uint32_t* rgen,
+                                    size_t rgen_size, VkPipelineLayout layout,
+                                    RayPipelineVK* out) -> bool {
+  auto fail = [label, out](const std::string& why) {
+    out->failed = true;
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kWarning,
+        std::string(label) + ": " + why + "; leaving them off in this mode.");
+    return false;
+  };
+  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+  VkPhysicalDeviceProperties2 p2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  p2.pNext = &rtp;
+  vkGetPhysicalDeviceProperties2(physical_device_, &p2);
+  if (rtp.maxRayRecursionDepth < 1 || rtp.shaderGroupHandleSize == 0) {
+    return fail("no usable ray tracing pipelines");
+  }
+
+  auto make_module = [this](const uint32_t* code, size_t size) {
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = size;
+    info.pCode = code;
+    VkShaderModule m{};
+    BA_VK_CHECK(vkCreateShaderModule(device_, &info, nullptr, &m));
+    return m;
+  };
+  VkShaderModule modules[3]{
+      make_module(rgen, rgen_size),
+      make_module(kVkShaderReflectRmiss, sizeof(kVkShaderReflectRmiss)),
+      make_module(kVkShaderReflectRchit, sizeof(kVkShaderReflectRchit))};
+  VkShaderStageFlagBits stage_bits[3]{VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                                      VK_SHADER_STAGE_MISS_BIT_KHR,
+                                      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
+  VkPipelineShaderStageCreateInfo stages[3]{};
+  for (int s = 0; s < 3; s++) {
+    stages[s].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[s].stage = stage_bits[s];
+    stages[s].module = modules[s];
+    stages[s].pName = "main";
+  }
+  // Groups: ray generation 0, miss 1, hit group 2 (closest hit).
+  constexpr uint32_t kGroups = 3;
+  VkRayTracingShaderGroupCreateInfoKHR groups[kGroups]{};
+  for (uint32_t g = 0; g < kGroups; g++) {
+    groups[g].sType =
+        VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+    groups[g].generalShader = VK_SHADER_UNUSED_KHR;
+    groups[g].closestHitShader = VK_SHADER_UNUSED_KHR;
+    groups[g].anyHitShader = VK_SHADER_UNUSED_KHR;
+    groups[g].intersectionShader = VK_SHADER_UNUSED_KHR;
+  }
+  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[0].generalShader = 0;
+  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+  groups[1].generalShader = 1;
+  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+  groups[2].closestHitShader = 2;
+  VkRayTracingPipelineCreateInfoKHR info{
+      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+  info.stageCount = 3;
+  info.pStages = stages;
+  info.groupCount = kGroups;
+  info.pGroups = groups;
+  // The sun shadow ray for a hit is a ray query in ray generation, so
+  // shaders never trace from a hit.
+  info.maxPipelineRayRecursionDepth = 1;
+  info.layout = layout;
+  VkResult result =
+      vkCreateRayTracingPipelinesKHR(device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+                                     &info, nullptr, &out->pipeline);
+  for (VkShaderModule m : modules) {
+    vkDestroyShaderModule(device_, m, nullptr);
+  }
+
+  VkDeviceSize handle_size = rtp.shaderGroupHandleSize;
+  std::vector<uint8_t> handles(kGroups * handle_size);
+  if (result == VK_SUCCESS) {
+    result = vkGetRayTracingShaderGroupHandlesKHR(
+        device_, out->pipeline, 0, kGroups, handles.size(), handles.data());
+  }
+  if (result != VK_SUCCESS) {
+    vkDestroyPipeline(device_, out->pipeline, nullptr);
+    out->pipeline = VK_NULL_HANDLE;
+    return fail(std::string("can't create their pipeline (")
+                + VkResultName(result) + ")");
+  }
+
+  // Each group's handle at the start of its own aligned region.
+  VkDeviceSize base_align = std::max<VkDeviceSize>(
+      1,
+      std::max(rtp.shaderGroupBaseAlignment, rtp.shaderGroupHandleAlignment));
+  VkDeviceSize region = AlignUp(handle_size, base_align);
+  BufferVK& sbt = out->sbt;
+  sbt = CreateBuffer(kGroups * region + base_align,
+                     VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+                         | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     nullptr);
+  VkDeviceAddress address = BufferAddress_(sbt);
+  VkDeviceAddress start = AlignUp(address, base_align);
+  for (uint32_t g = 0; g < kGroups; g++) {
+    memcpy(static_cast<uint8_t*>(sbt.mapped) + (start - address) + g * region,
+           handles.data() + g * handle_size, handle_size);
+  }
+  vmaFlushAllocation(allocator_, sbt.allocation, 0, VK_WHOLE_SIZE);
+  VkStridedDeviceAddressRegionKHR* regions = out->regions;
+  // Ray generation's size must equal its stride.
+  regions[0] = {start, region, region};
+  regions[1] = {start + region, region, region};
+  regions[2] = {start + 2 * region, region, region};
+  regions[3] = {};
+  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
+                       std::string(label) + ": pipeline ready.");
+  return true;
+}
+
+void RendererVK::DestroyRayPipeline_(RayPipelineVK* pipeline) {
+  DestroyBufferNow(&pipeline->sbt);
+  vkDestroyPipeline(device_, pipeline->pipeline, nullptr);
+  pipeline->pipeline = VK_NULL_HANDLE;
 }
 
 }  // namespace ballistica::base

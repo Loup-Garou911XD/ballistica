@@ -1057,6 +1057,7 @@ RendererVK::~RendererVK() {
   RunDeferredDeletes_(true);
   if (ray_tracing_) {
     DestroyReflectionResources_();
+    DestroySurfaceResources_();
     DestroyRayResources_();
     DestroyHistoryResources_();
     DestroyLightResources_();
@@ -2607,6 +2608,7 @@ void RendererVK::BeginFrameIfNeeded_() {
   depth_prepass_ = DepthPrepass::kOff;
   if (ray_tracing_) {
     BeginHistoryFrame_();
+    BeginSurfaceFrame_();
     BeginReflectionFrame_();
   }
 }
@@ -2621,6 +2623,7 @@ void RendererVK::EndFrame_() {
   if (ray_tracing_) {
     EndHistoryFrame_();
     EndReflectionFrame_();
+    EndSurfaceFrame_();
   }
   // Each frame's main view says again (see SetViewLights).
   lights_active_ = false;
@@ -3455,7 +3458,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       && (material_.texture_slots[kReflectionSlot] != 0
           || material_.sets[kReflectionSlot] == white_cube_set_);
   if (reflect_trace) {
-    NoteReflectionView_();
+    NoteSurfaceView_();
   }
   uint64_t key = PipelineKey(static_cast<int>(program), layout,
                              static_cast<int>(material_.blend), lines,
@@ -4636,7 +4639,7 @@ void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   auto* target = static_cast<RenderTargetVK*>(HistoryTarget_());
   ImageVK* depth = target ? target->depth_image() : nullptr;
   // Nothing wrote the targets: nothing to add.
-  if (depth == nullptr || !reflect_view_set_ || cmd_ == VK_NULL_HANDLE) {
+  if (depth == nullptr || !surface_view_set_ || cmd_ == VK_NULL_HANDLE) {
     return;
   }
   EndRendering_();

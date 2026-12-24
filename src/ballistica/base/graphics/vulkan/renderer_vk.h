@@ -180,6 +180,15 @@ class RendererVK : public Renderer {
     VkDeviceSize size{};
   };
 
+  /// A ray tracing pipeline and its shader binding table. Groups: ray
+  /// generation 0, miss 1, hit group 2. See CreateRayPipeline_.
+  struct RayPipelineVK {
+    VkPipeline pipeline{};
+    BufferVK sbt;
+    VkStridedDeviceAddressRegionKHR regions[4]{};
+    bool failed{};
+  };
+
   /// A GPU image with its allocation and the layout we last left it in.
   struct ImageVK {
     VkImage image{};
@@ -728,6 +737,25 @@ class RendererVK : public Renderer {
                     VkFormat depth_format, VkSampleCountFlagBits samples,
                     bool history, bool reflect, uint32_t features,
                     bool depth_only) -> VkPipeline;
+  /// A ray tracing pipeline from this ray generation shader and the hit
+  /// and miss shaders all of them share; false if the driver can't, which
+  /// sets `failed` and logs a warning starting with `label`.
+  auto CreateRayPipeline_(const char* label, const uint32_t* rgen,
+                          size_t rgen_size, VkPipelineLayout layout,
+                          RayPipelineVK* out) -> bool;
+  void DestroyRayPipeline_(RayPipelineVK* pipeline);
+  // Recorded surfaces (ray_surfaces_vk.cc).
+  void BeginSurfaceFrame_();
+  /// The surface image for a rendering scope on the camera target with
+  /// this color image, or null if there's none that fits yet.
+  auto SurfaceAttachment_(const ImageVK* color, VkSampleCountFlagBits samples)
+      -> ImageVK*;
+  /// Frame end: (re)create or drop the image for what this frame wanted.
+  void EndSurfaceFrame_();
+  /// For a draw recording its surface: note the main view's camera, once
+  /// a frame, for the passes to rebuild positions with.
+  void NoteSurfaceView_();
+  void DestroySurfaceResources_();
   // Ray traced reflections (ray_reflections_vk.cc).
   void DestroyReflectionResources_();
   /// Frame start: decide whether this frame traces reflections
@@ -742,9 +770,6 @@ class RendererVK : public Renderer {
   auto ReflectionAttachments_(RenderTarget* target, const ImageVK* color,
                               VkSampleCountFlagBits samples, ImageVK** weight,
                               ImageVK** surface) -> bool;
-  /// For a draw writing the reflection targets: note the main view's
-  /// camera, once a frame, for the trace to rebuild positions with.
-  void NoteReflectionView_();
   /// Trace into reflect_add_, reading the targets and `depth` (the
   /// camera target's, drawn through `viewport`), outside rendering.
   void TraceReflections_(ImageVK* depth, VkSampleCountFlagBits samples,
@@ -1035,6 +1060,20 @@ class RendererVK : public Renderer {
     return reflections_supported_ && ray_settings_.reflections && ray_tracing_;
   }
   bool reflections_on_{};
+  // Recorded surfaces; see ray_surfaces_vk.cc.
+  /// Per pixel: normal, deficit, motion slot and cube map mip level, and
+  /// camera distance (see shaders/reflect_surface.glsl). Multisampled like
+  /// the camera target.
+  ImageVK surface_image_;
+  uint32_t surface_need_w_{};
+  uint32_t surface_need_h_{};
+  VkSampleCountFlagBits surface_need_samples_{VK_SAMPLE_COUNT_1_BIT};
+  /// A draw recorded its surface this frame, and the camera it noted.
+  bool surface_view_set_{};
+  Matrix44f surface_view_proj_;
+  Vector3f surface_cam_{};
+  float surface_depth_min_{};
+  float surface_depth_max_{1.0f};
   // Ray traced reflections; see ray_reflections_vk.cc.
   /// This frame writes the reflection targets and traces.
   bool reflections_active_{};
@@ -1044,19 +1083,9 @@ class RendererVK : public Renderer {
   bool reflect_traced_{};
   /// The current rendering scope has the reflection targets.
   bool reflect_scope_{};
-  /// A draw wrote the targets this frame, and the camera it noted.
-  bool reflect_view_set_{};
-  Matrix44f reflect_view_proj_;
-  Vector3f reflect_cam_{};
-  float reflect_depth_min_{};
-  float reflect_depth_max_{1.0f};
   /// Per pixel: weight (rgb) and reflection type and cube map slot (a);
-  /// normal, deficit, motion slot and cube map mip level, and camera
-  /// distance
-  /// (see shaders/reflect_surface.glsl). Multisampled like the camera
-  /// target.
+  /// see shaders/reflect_surface.glsl. Multisampled like the camera target.
   ImageVK reflect_weight_;
-  ImageVK reflect_surface_;
   /// What rays hit, averaged over frames (rgb, scaled by a: the share of
   /// them that hit anything), and what it was seen from (distance, frames
   /// and so on; see HistoryInfo in reflect.rgen): the trace writes
@@ -1084,13 +1113,8 @@ class RendererVK : public Renderer {
   VkDescriptorPool reflect_pool_{};
   VkDescriptorSet reflect_sets_[kFramesInFlight]{};
   VkPipelineLayout reflect_layout_{};
-  /// Groups: ray generation 0, miss 1, hit group 2. The second reads
-  /// multisampled targets. See ReflectionPipeline_.
-  VkPipeline reflect_pipelines_[2]{};
-  /// Shader binding tables, one per pipeline, and their regions.
-  BufferVK reflect_sbt_[2];
-  VkStridedDeviceAddressRegionKHR reflect_regions_[2][4]{};
-  bool reflect_pipeline_failed_[2]{};
+  /// The second reads multisampled targets. See ReflectionPipeline_.
+  RayPipelineVK reflect_pipelines_[2];
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
   RayTracingSettings ray_settings_;

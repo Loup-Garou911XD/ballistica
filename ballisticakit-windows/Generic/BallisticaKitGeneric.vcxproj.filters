@@ -721,7 +721,13 @@
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_lights_vk.cc">
       <Filter>ballistica\base\graphics\vulkan</Filter>
     </ClCompile>
+    <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\ray_pass_vk.h">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClInclude>
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_reflections_vk.cc">
+      <Filter>ballistica\base\graphics\vulkan</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_surfaces_vk.cc">
       <Filter>ballistica\base\graphics\vulkan</Filter>
     </ClCompile>
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_tracing_vk.cc">

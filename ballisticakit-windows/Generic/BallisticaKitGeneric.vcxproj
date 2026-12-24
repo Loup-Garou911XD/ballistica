@@ -431,7 +431,9 @@
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_history_vk.cc" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_hit_data_vk.cc" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_lights_vk.cc" />
+    <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\ray_pass_vk.h" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_reflections_vk.cc" />
+    <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_surfaces_vk.cc" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\ray_tracing_vk.cc" />
     <ClCompile Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.cc" />
     <ClInclude Include="..\..\src\ballistica\base\graphics\vulkan\renderer_vk.h" />

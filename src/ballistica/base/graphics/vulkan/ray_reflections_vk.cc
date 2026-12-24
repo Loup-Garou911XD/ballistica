@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "ballistica/base/graphics/graphics_server.h"
+#include "ballistica/base/graphics/vulkan/ray_pass_vk.h"
 #include "ballistica/base/graphics/vulkan/renderer_vk.h"
 #include "ballistica/base/graphics/vulkan/shaders_spv.h"
 #include "ballistica/core/core.h"
@@ -123,48 +124,6 @@ auto TraceBindingType(uint32_t binding) -> VkDescriptorType {
                                         : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
 
-auto AlignUp(VkDeviceSize value, VkDeviceSize alignment) -> VkDeviceSize {
-  return (value + alignment - 1) / alignment * alignment;
-}
-
-/// An image barrier between explicit stages and accesses.
-auto Barrier(VkImage image, VkImageAspectFlags aspect, VkImageLayout from,
-             VkImageLayout to, VkPipelineStageFlags2 src_stages,
-             VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages,
-             VkAccessFlags2 dst_access) -> VkImageMemoryBarrier2 {
-  VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-  b.srcStageMask = src_stages;
-  b.srcAccessMask = src_access;
-  b.dstStageMask = dst_stages;
-  b.dstAccessMask = dst_access;
-  b.oldLayout = from;
-  b.newLayout = to;
-  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  b.image = image;
-  b.subresourceRange = {aspect, 0, 1, 0, 1};
-  return b;
-}
-
-void Barriers(VkCommandBuffer cmd,
-              const std::vector<VkImageMemoryBarrier2>& barriers) {
-  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
-  dep.pImageMemoryBarriers = barriers.data();
-  vkCmdPipelineBarrier2(cmd, &dep);
-}
-
-constexpr VkPipelineStageFlags2 kRayStage =
-    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
-constexpr VkPipelineStageFlags2 kDepthStages =
-    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
-    | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-constexpr VkAccessFlags2 kDepthAccess =
-    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-    | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-constexpr VkAccessFlags2 kColorAccess =
-    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
-    | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-
 }  // namespace
 
 auto RendererVK::ReflectionTypeForName_(const std::string& name) -> uint8_t {
@@ -184,7 +143,6 @@ auto RendererVK::ReflectionTypeForName_(const std::string& name) -> uint8_t {
 
 void RendererVK::BeginReflectionFrame_() {
   reflect_cleared_ = reflect_traced_ = reflect_scope_ = false;
-  reflect_view_set_ = false;
   // Only last frame's results are history, not older ones.
   reflect_history_valid_ = reflect_wrote_ && view_prev_set_;
   reflect_wrote_ = false;
@@ -220,10 +178,13 @@ auto RendererVK::ReflectionAttachments_(RenderTarget* target,
   reflect_need_w_ = color->width;
   reflect_need_h_ = color->height;
   reflect_need_samples_ = samples;
+  *surface = SurfaceAttachment_(color, samples);
   // Images for a different size get replaced at the end of the frame. (With
   // the right images there's a pipeline too, unless the target changed
   // since the frame began.)
-  if (reflect_pipelines_[samples != VK_SAMPLE_COUNT_1_BIT] == VK_NULL_HANDLE
+  if (*surface == nullptr
+      || reflect_pipelines_[samples != VK_SAMPLE_COUNT_1_BIT].pipeline
+             == VK_NULL_HANDLE
       || reflect_weight_.image == VK_NULL_HANDLE
       || reflect_weight_.width != color->width
       || reflect_weight_.height != color->height
@@ -231,7 +192,6 @@ auto RendererVK::ReflectionAttachments_(RenderTarget* target,
     return false;
   }
   *weight = &reflect_weight_;
-  *surface = &reflect_surface_;
   return true;
 }
 
@@ -250,7 +210,6 @@ void RendererVK::EndReflectionFrame_() {
   }
   // Frames in flight may still use the old ones.
   DestroyImageDeferred(&reflect_weight_);
-  DestroyImageDeferred(&reflect_surface_);
   for (int i = 0; i < 2; i++) {
     DestroyImageDeferred(&reflect_history_[i]);
     DestroyImageDeferred(&reflect_info_[i]);
@@ -268,8 +227,6 @@ void RendererVK::EndReflectionFrame_() {
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
   reflect_weight_ = CreateImage(w, h, 1, kReflectWeightFormat, target_usage,
                                 VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
-  reflect_surface_ = CreateImage(w, h, 1, kReflectSurfaceFormat, target_usage,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
   VkImageUsageFlags storage_usage =
       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
   for (int i = 0; i < 2; i++) {
@@ -294,17 +251,6 @@ void RendererVK::EndReflectionFrame_() {
                            + ".");
 }
 
-void RendererVK::NoteReflectionView_() {
-  if (reflect_view_set_) {
-    return;
-  }
-  reflect_view_proj_ = MainViewProjection_();
-  reflect_cam_ = g_base->graphics_server->cam_pos();
-  reflect_depth_min_ = depth_range_min_;
-  reflect_depth_max_ = depth_range_max_;
-  reflect_view_set_ = true;
-}
-
 void RendererVK::TraceReflections_(ImageVK* depth,
                                    VkSampleCountFlagBits samples,
                                    const Rect& viewport) {
@@ -322,7 +268,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   const ImageVK& info_in = reflect_info_[reflect_history_write_ ^ 1];
   const ImageVK& history_out = reflect_history_[reflect_history_write_];
   const ImageVK& info_out = reflect_info_[reflect_history_write_];
-  VkImageView views[kTraceBindings]{reflect_weight_.view, reflect_surface_.view,
+  VkImageView views[kTraceBindings]{reflect_weight_.view, surface_image_.view,
                                     depth->view,          reflect_add_.view,
                                     VK_NULL_HANDLE,       VK_NULL_HANDLE,
                                     history_in.view,      info_in.view,
@@ -364,7 +310,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   constexpr VkAccessFlags2 kSampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
   std::vector<VkImageMemoryBarrier2> before;
-  for (ImageVK* image : {&reflect_weight_, &reflect_surface_}) {
+  for (ImageVK* image : {&reflect_weight_, &surface_image_}) {
     before.push_back(Barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT,
                              image->layout, kRead,
                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -398,24 +344,24 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   Barriers(cmd_, before);
 
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                    reflect_pipelines_[multisampled ? 1 : 0]);
+                    reflect_pipelines_[multisampled ? 1 : 0].pipeline);
   VkDescriptorSet sets[3]{set, ray_frames_[frame_slot_].set, bindless_set_};
   vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                           reflect_layout_, 0, 3, sets, 0, nullptr);
   ReflectTracePush push{};
-  Matrix44f inv = reflect_view_proj_.Inverse();
+  Matrix44f inv = surface_view_proj_.Inverse();
   memcpy(push.inv_view_proj, inv.m, sizeof(push.inv_view_proj));
-  push.cam_pos[0] = reflect_cam_.x;
-  push.cam_pos[1] = reflect_cam_.y;
-  push.cam_pos[2] = reflect_cam_.z;
+  push.cam_pos[0] = surface_cam_.x;
+  push.cam_pos[1] = surface_cam_.y;
+  push.cam_pos[2] = surface_cam_.z;
   // Where this frame's rays are in their sequence, whose steps are 1024ths.
   push.cam_pos[3] = static_cast<float>(frame_number_ % 1024);
   push.viewport[0] = viewport.l;
   push.viewport[1] = viewport.b;
   push.viewport[2] = viewport.width();
   push.viewport[3] = viewport.height();
-  push.params[0] = reflect_depth_min_;
-  push.params[1] = reflect_depth_max_ - reflect_depth_min_;
+  push.params[0] = surface_depth_min_;
+  push.params[1] = surface_depth_max_ - surface_depth_min_;
   push.params[2] = static_cast<float>(
       TraceDebugFlags(debug_view_)
       | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0)
@@ -423,7 +369,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
                                                                 : 0));
   // One pixel's height at distance 1: the projection's y scale is the
   // length of clip y's row.
-  const float* vp = reflect_view_proj_.m;
+  const float* vp = surface_view_proj_.m;
   float y_scale = std::sqrt(vp[1] * vp[1] + vp[5] * vp[5] + vp[9] * vp[9]);
   push.params[3] = 2.0f / std::max(1.0f, y_scale * viewport.height());
   // Not from the frame uniforms, which only have the sun while object
@@ -450,7 +396,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
                      sizeof(push), &push);
   const VkStridedDeviceAddressRegionKHR* regions =
-      reflect_regions_[multisampled ? 1 : 0];
+      reflect_pipelines_[multisampled ? 1 : 0].regions;
   vkCmdTraceRaysKHR(cmd_, &regions[0], &regions[1], &regions[2], &regions[3],
                     reflect_add_.width, reflect_add_.height, 1);
   reflect_wrote_ = true;
@@ -459,7 +405,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   // Back where drawing expects them, after the trace's reads; the
   // result to the combine.
   std::vector<VkImageMemoryBarrier2> after;
-  for (ImageVK* image : {&reflect_weight_, &reflect_surface_}) {
+  for (ImageVK* image : {&reflect_weight_, &surface_image_}) {
     after.push_back(Barrier(
         image->image, VK_IMAGE_ASPECT_COLOR_BIT, kRead,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, kRayStage, VK_ACCESS_2_NONE,
@@ -655,136 +601,29 @@ void RendererVK::CreateReflectionLayout_() {
 auto RendererVK::ReflectionPipeline_(bool multisampled) -> VkPipeline {
   // Only the one in use, as creating them can take half a second each
   // where the driver hasn't cached them.
-  int variant = multisampled ? 1 : 0;
-  VkPipeline& pipeline = reflect_pipelines_[variant];
-  if (pipeline != VK_NULL_HANDLE || reflect_pipeline_failed_[variant]) {
-    return pipeline;
-  }
-  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtp{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
-  VkPhysicalDeviceProperties2 p2{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-  p2.pNext = &rtp;
-  vkGetPhysicalDeviceProperties2(physical_device_, &p2);
-  if (rtp.maxRayRecursionDepth < 1 || rtp.shaderGroupHandleSize == 0) {
-    reflect_pipeline_failed_[variant] = true;
-    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
-                         "Ray traced reflections: no usable ray tracing"
-                         " pipelines.");
-    return VK_NULL_HANDLE;
+  RayPipelineVK& pipeline = reflect_pipelines_[multisampled ? 1 : 0];
+  if (pipeline.pipeline != VK_NULL_HANDLE || pipeline.failed) {
+    return pipeline.pipeline;
   }
   if (reflect_layout_ == VK_NULL_HANDLE) {
     CreateReflectionLayout_();
   }
-
-  auto make_module = [this](const uint32_t* code, size_t size) {
-    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    info.codeSize = size;
-    info.pCode = code;
-    VkShaderModule m{};
-    BA_VK_CHECK(vkCreateShaderModule(device_, &info, nullptr, &m));
-    return m;
-  };
-  VkShaderModule modules[3]{
-      multisampled
-          ? make_module(kVkShaderReflectMsRgen, sizeof(kVkShaderReflectMsRgen))
-          : make_module(kVkShaderReflectRgen, sizeof(kVkShaderReflectRgen)),
-      make_module(kVkShaderReflectRmiss, sizeof(kVkShaderReflectRmiss)),
-      make_module(kVkShaderReflectRchit, sizeof(kVkShaderReflectRchit))};
-  VkShaderStageFlagBits stage_bits[3]{VK_SHADER_STAGE_RAYGEN_BIT_KHR,
-                                      VK_SHADER_STAGE_MISS_BIT_KHR,
-                                      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
-  VkPipelineShaderStageCreateInfo stages[3]{};
-  for (int s = 0; s < 3; s++) {
-    stages[s].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[s].stage = stage_bits[s];
-    stages[s].module = modules[s];
-    stages[s].pName = "main";
+  // Where it fails, this mode keeps its cube maps (see
+  // BeginReflectionFrame_).
+  if (multisampled) {
+    CreateRayPipeline_("Ray traced reflections (MSAA)", kVkShaderReflectMsRgen,
+                       sizeof(kVkShaderReflectMsRgen), reflect_layout_,
+                       &pipeline);
+  } else {
+    CreateRayPipeline_("Ray traced reflections", kVkShaderReflectRgen,
+                       sizeof(kVkShaderReflectRgen), reflect_layout_,
+                       &pipeline);
   }
-  // Groups: ray generation 0, miss 1, hit group 2 (closest hit).
-  constexpr uint32_t kGroups = 3;
-  VkRayTracingShaderGroupCreateInfoKHR groups[kGroups]{};
-  for (uint32_t g = 0; g < kGroups; g++) {
-    groups[g].sType =
-        VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
-    groups[g].generalShader = VK_SHADER_UNUSED_KHR;
-    groups[g].closestHitShader = VK_SHADER_UNUSED_KHR;
-    groups[g].anyHitShader = VK_SHADER_UNUSED_KHR;
-    groups[g].intersectionShader = VK_SHADER_UNUSED_KHR;
-  }
-  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-  groups[0].generalShader = 0;
-  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-  groups[1].generalShader = 1;
-  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-  groups[2].closestHitShader = 2;
-  VkRayTracingPipelineCreateInfoKHR info{
-      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
-  info.stageCount = 3;
-  info.pStages = stages;
-  info.groupCount = kGroups;
-  info.pGroups = groups;
-  // The sun shadow ray for a hit is a ray query in ray generation, so
-  // shaders never trace from a hit.
-  info.maxPipelineRayRecursionDepth = 1;
-  info.layout = reflect_layout_;
-  VkResult result = vkCreateRayTracingPipelinesKHR(
-      device_, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
-  for (VkShaderModule m : modules) {
-    vkDestroyShaderModule(device_, m, nullptr);
-  }
-
-  VkDeviceSize handle_size = rtp.shaderGroupHandleSize;
-  std::vector<uint8_t> handles(kGroups * handle_size);
-  if (result == VK_SUCCESS) {
-    result = vkGetRayTracingShaderGroupHandlesKHR(
-        device_, pipeline, 0, kGroups, handles.size(), handles.data());
-  }
-  if (result != VK_SUCCESS) {
-    // This mode keeps its cube maps then (see BeginReflectionFrame_).
-    vkDestroyPipeline(device_, pipeline, nullptr);
-    pipeline = VK_NULL_HANDLE;
-    reflect_pipeline_failed_[variant] = true;
-    g_core->logging->Log(
-        LogName::kBaGraphics, LogLevel::kWarning,
-        std::string("Ray traced reflections: can't create their pipeline for ")
-            + (multisampled ? "MSAA" : "no MSAA") + " (" + VkResultName(result)
-            + "); leaving them off in that mode.");
-    return VK_NULL_HANDLE;
-  }
-
-  // Each group's handle at the start of its own aligned region.
-  VkDeviceSize base_align = std::max<VkDeviceSize>(
-      1,
-      std::max(rtp.shaderGroupBaseAlignment, rtp.shaderGroupHandleAlignment));
-  VkDeviceSize region = AlignUp(handle_size, base_align);
-  BufferVK& sbt = reflect_sbt_[variant];
-  sbt = CreateBuffer(kGroups * region + base_align,
-                     VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
-                         | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                     nullptr);
-  VkDeviceAddress address = BufferAddress_(sbt);
-  VkDeviceAddress start = AlignUp(address, base_align);
-  for (uint32_t g = 0; g < kGroups; g++) {
-    memcpy(static_cast<uint8_t*>(sbt.mapped) + (start - address) + g * region,
-           handles.data() + g * handle_size, handle_size);
-  }
-  vmaFlushAllocation(allocator_, sbt.allocation, 0, VK_WHOLE_SIZE);
-  VkStridedDeviceAddressRegionKHR* regions = reflect_regions_[variant];
-  // Ray generation's size must equal its stride.
-  regions[0] = {start, region, region};
-  regions[1] = {start + region, region, region};
-  regions[2] = {start + 2 * region, region, region};
-  regions[3] = {};
-  g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
-                       std::string("Ray traced reflections: pipeline ready")
-                           + (multisampled ? " (MSAA)." : "."));
-  return pipeline;
+  return pipeline.pipeline;
 }
 
 void RendererVK::DestroyReflectionResources_() {
   DestroyImageNow(&reflect_weight_);
-  DestroyImageNow(&reflect_surface_);
   for (int i = 0; i < 2; i++) {
     DestroyImageNow(&reflect_history_[i]);
     DestroyImageNow(&reflect_info_[i]);
@@ -794,14 +633,10 @@ void RendererVK::DestroyReflectionResources_() {
 }
 
 void RendererVK::DestroyReflectionPipelines_() {
-  for (auto& sbt : reflect_sbt_) {
-    DestroyBufferNow(&sbt);
+  for (auto& pipeline : reflect_pipelines_) {
+    DestroyRayPipeline_(&pipeline);
   }
   // (Destroying null handles does nothing.)
-  for (auto& pipeline : reflect_pipelines_) {
-    vkDestroyPipeline(device_, pipeline, nullptr);
-    pipeline = VK_NULL_HANDLE;
-  }
   vkDestroyPipelineLayout(device_, reflect_layout_, nullptr);
   vkDestroyDescriptorPool(device_, reflect_pool_, nullptr);
   vkDestroyDescriptorSetLayout(device_, reflect_set_layout_, nullptr);
