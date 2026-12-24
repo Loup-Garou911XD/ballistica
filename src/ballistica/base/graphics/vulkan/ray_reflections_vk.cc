@@ -367,11 +367,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
       | ((ray_features_ & kObjectRayShadows) != 0 ? kTraceShadowAll : 0)
       | (frame_number_ > ray_moving_frame_ + kMovingHeardFrames ? kTraceAllStill
                                                                 : 0));
-  // One pixel's height at distance 1: the projection's y scale is the
-  // length of clip y's row.
-  const float* vp = surface_view_proj_.m;
-  float y_scale = std::sqrt(vp[1] * vp[1] + vp[5] * vp[5] + vp[9] * vp[9]);
-  push.params[3] = 2.0f / std::max(1.0f, y_scale * viewport.height());
+  push.params[3] = PixelWidening_(viewport);
   // Not from the frame uniforms, which only have the sun while object
   // draws trace rays too.
   ComputeSunDirection_(push.sun);
@@ -465,6 +461,19 @@ auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
   if (i != pipelines_.end()) {
     return i->second;
   }
+  VkPipeline pipeline = CreateCombinePipeline_(
+      color_format, depth_format, samples, history, overwrite,
+      reflect_combine_frag_, pipeline_layout_);
+  pipelines_[key] = pipeline;
+  return pipeline;
+}
+
+auto RendererVK::CreateCombinePipeline_(VkFormat color_format,
+                                        VkFormat depth_format,
+                                        VkSampleCountFlagBits samples,
+                                        bool history, bool overwrite,
+                                        VkShaderModule frag,
+                                        VkPipelineLayout layout) -> VkPipeline {
   VkPipelineVertexInputStateCreateInfo vinput{
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   VkPipelineInputAssemblyStateCreateInfo assembly{
@@ -514,7 +523,7 @@ auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
   stages[0].module = reflect_combine_vert_;
   stages[0].pName = "main";
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = reflect_combine_frag_;
+  stages[1].module = frag;
   stages[1].pName = "main";
   VkFormat color_formats[2] = {color_format, kHistoryFormat};
   VkPipelineRenderingCreateInfo rendering{
@@ -535,11 +544,10 @@ auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
   info.pDepthStencilState = &ds;
   info.pColorBlendState = &cb;
   info.pDynamicState = &dyn;
-  info.layout = pipeline_layout_;
+  info.layout = layout;
   VkPipeline pipeline{};
   BA_VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info,
                                         nullptr, &pipeline));
-  pipelines_[key] = pipeline;
   return pipeline;
 }
 

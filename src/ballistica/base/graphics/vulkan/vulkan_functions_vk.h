@@ -53,6 +53,7 @@ namespace ballistica::base {
   X(vkAllocateCommandBuffers)     \
   X(vkAllocateDescriptorSets)     \
   X(vkBeginCommandBuffer)         \
+  X(vkCmdBeginRendering)          \
   X(vkCmdBindDescriptorSets)      \
   X(vkCmdBindIndexBuffer)         \
   X(vkCmdBindPipeline)            \
@@ -63,8 +64,10 @@ namespace ballistica::base {
   X(vkCmdCopyBufferToImage)       \
   X(vkCmdCopyImage)               \
   X(vkCmdCopyImageToBuffer)       \
+  X(vkCmdDispatch)                \
   X(vkCmdDraw)                    \
   X(vkCmdDrawIndexed)             \
+  X(vkCmdEndRendering)            \
   X(vkCmdPipelineBarrier2)        \
   X(vkCmdPushConstants)           \
   X(vkCmdResetQueryPool)          \
@@ -72,6 +75,7 @@ namespace ballistica::base {
   X(vkCmdSetViewport)             \
   X(vkCreateBuffer)               \
   X(vkCreateCommandPool)          \
+  X(vkCreateComputePipelines)     \
   X(vkCreateDescriptorPool)       \
   X(vkCreateDescriptorSetLayout)  \
   X(vkCreateFence)                \

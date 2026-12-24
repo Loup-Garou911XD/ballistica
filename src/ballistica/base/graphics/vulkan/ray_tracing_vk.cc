@@ -226,6 +226,10 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
       || ray_settings_.shadow_strength != old.shadow_strength
       || ray_settings_.lights != old.lights) {
     reflect_wrote_ = reflect_history_valid_ = false;
+    bounce_wrote_ = bounce_history_valid_ = false;
+  }
+  if (ray_settings_.bounce_range != old.bounce_range) {
+    bounce_wrote_ = bounce_history_valid_ = false;
   }
   bool reflections = ReflectionsWanted_();
   bool bounce = BounceWanted_();

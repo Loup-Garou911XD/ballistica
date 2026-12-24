@@ -37,6 +37,8 @@ trap 'rm -rf "$TMP"' EXIT
     echo "};"
   }
   for src in *.vert *.frag; do
+    # Built below, for ray tracing.
+    [ "$src" = bounce_combine.frag ] && continue
     # simple.vert -> kVkShaderSimpleVert
     cname=kVkShader$(echo "$src" | sed -E 's/(^|[._])([a-z])/\U\2/g')
     emit "$src" "$cname" --target-env=vulkan1.1
@@ -85,6 +87,18 @@ trap 'rm -rf "$TMP"' EXIT
     -fshader-stage=rgen
   emit reflect.rgen kVkShaderReflectMsRgen --target-env=vulkan1.2 \
     -fshader-stage=rgen -DMULTISAMPLE
+  # Color bleeding's trace, smoothing and combine, also with a build each
+  # for multisampled targets.
+  emit bounce.rgen kVkShaderBounceRgen --target-env=vulkan1.2 \
+    -fshader-stage=rgen
+  emit bounce.rgen kVkShaderBounceMsRgen --target-env=vulkan1.2 \
+    -fshader-stage=rgen -DMULTISAMPLE
+  emit bounce_blur.comp kVkShaderBounceBlurComp --target-env=vulkan1.2
+  emit bounce_blur.comp kVkShaderBounceMsBlurComp --target-env=vulkan1.2 \
+    -DMULTISAMPLE
+  emit bounce_combine.frag kVkShaderBounceCombineFrag --target-env=vulkan1.2
+  emit bounce_combine.frag kVkShaderBounceMsCombineFrag \
+    --target-env=vulkan1.2 -DMULTISAMPLE
   emit reflect.rmiss kVkShaderReflectRmiss --target-env=vulkan1.2 \
     -fshader-stage=rmiss
   emit reflect.rchit kVkShaderReflectRchit --target-env=vulkan1.2 \

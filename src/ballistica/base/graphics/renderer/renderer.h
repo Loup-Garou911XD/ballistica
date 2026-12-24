@@ -98,6 +98,7 @@ class Renderer {
   /// lights alone, 4 traced reflections alone. Graphics context only.
   virtual void SetDebugView(int view) {}
   static constexpr int kDebugViewReflections = 4;
+  static constexpr int kDebugViewBounce = 5;
 
   /// Override how ray tracing looks, for renderers that do any. Values are
   /// in range already. Graphics context only.

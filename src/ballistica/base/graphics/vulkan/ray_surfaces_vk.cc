@@ -9,6 +9,8 @@
 
 #if BA_ENABLE_VULKAN
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "ballistica/base/graphics/graphics_server.h"
@@ -19,7 +21,8 @@
 namespace ballistica::base {
 
 void RendererVK::BeginSurfaceFrame_() {
-  surface_view_set_ = surfaces_cleared_ = surfaces_used_ = false;
+  surface_view_set_ = surfaces_used_ = false;
+  surfaces_cleared_ = materials_cleared_ = false;
 }
 
 auto RendererVK::SurfaceAttachment_(const ImageVK* color,
@@ -86,6 +89,14 @@ void RendererVK::EndSurfaceFrame_() {
   fit(&material_image_, w != 0 && material_needed_, kMaterialFormat);
   surface_need_w_ = surface_need_h_ = 0;
   material_needed_ = false;
+}
+
+auto RendererVK::PixelWidening_(const Rect& viewport) const -> float {
+  // One pixel's height at distance 1: the projection's y scale is the
+  // length of clip y's row.
+  const float* vp = surface_view_proj_.m;
+  float y_scale = std::sqrt(vp[1] * vp[1] + vp[5] * vp[5] + vp[9] * vp[9]);
+  return 2.0f / std::max(1.0f, y_scale * viewport.height());
 }
 
 void RendererVK::NoteSurfaceView_() {

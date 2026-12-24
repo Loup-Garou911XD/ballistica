@@ -1058,6 +1058,7 @@ RendererVK::~RendererVK() {
   if (ray_tracing_) {
     DestroyReflectionResources_();
     DestroySurfaceResources_();
+    DestroyBounceResources_();
     DestroyRayResources_();
     DestroyHistoryResources_();
     DestroyLightResources_();
@@ -1092,6 +1093,8 @@ RendererVK::~RendererVK() {
     vkDestroyShaderModule(device_, colorize_bounce_frags_[i], nullptr);
   }
   vkDestroyShaderModule(device_, reflect_combine_vert_, nullptr);
+  vkDestroyShaderModule(device_, bounce_combine_frag_, nullptr);
+  vkDestroyShaderModule(device_, bounce_combine_ms_frag_, nullptr);
   vkDestroyShaderModule(device_, reflect_combine_frag_, nullptr);
   vkDestroyShaderModule(device_, colorize_frag_, nullptr);
   vkDestroyShaderModule(device_, fx_vert_, nullptr);
@@ -1682,6 +1685,7 @@ auto RendererVK::DebugViewFromEnv_() -> int {
          : *env == "light"       ? 2
          : *env == "lights"      ? 3
          : *env == "reflections" ? kDebugViewReflections
+         : *env == "bounce"      ? kDebugViewBounce
                                  : 0;
 }
 
@@ -1700,6 +1704,9 @@ void RendererVK::SetLook(const RenderLook& look) {
   // and occlusion, whose one frame count per pixel means they go together.
   if (sun || blur) {
     reflect_wrote_ = reflect_history_valid_ = false;
+  }
+  if (sun) {
+    bounce_wrote_ = bounce_history_valid_ = false;
   }
   if (sun && (ray_features_ & kObjectRayShadows) != 0) {
     history_wrote_ = history_valid_ = false;
@@ -1850,6 +1857,10 @@ void RendererVK::CreatePipelineObjects_() {
       colorize_reflect_frag_ = make_module(
           kVkShaderColorizeReflectFrag, sizeof(kVkShaderColorizeReflectFrag));
       if (bounce_supported_) {
+        bounce_combine_frag_ = make_module(kVkShaderBounceCombineFrag,
+                                           sizeof(kVkShaderBounceCombineFrag));
+        bounce_combine_ms_frag_ = make_module(
+            kVkShaderBounceMsCombineFrag, sizeof(kVkShaderBounceMsCombineFrag));
         object_bounce_frags_[0][0] = make_module(
             kVkShaderObjectRtBounceFrag, sizeof(kVkShaderObjectRtBounceFrag));
         object_bounce_frags_[0][1] =
@@ -2653,10 +2664,12 @@ void RendererVK::EndFrame_() {
   if (ray_tracing_) {
     EndHistoryFrame_();
     EndReflectionFrame_();
+    EndBounceFrame_();
     EndSurfaceFrame_();
   }
   // Each frame's main view says again (see SetViewLights).
   lights_active_ = false;
+  lights_uploaded_ = 0;
 
   if (have_swapchain_image_) {
     Transition(cmd_, &swapchain_images_[swapchain_image_index_],
@@ -2961,6 +2974,7 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   }
   reflect_cleared_ |= reflect_scope_;
   surfaces_cleared_ |= reflect_scope_ || bounce_scope_;
+  materials_cleared_ |= bounce_scope_;
 
   VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
   info.renderArea = {{0, 0}, {color->width, color->height}};
@@ -4079,10 +4093,10 @@ void RendererVK::BindFrameUniforms_() {
     u.history[3] = cap(0.16);
     u.history_size[0] = static_cast<float>(history_[0].width);
     u.history_size[1] = static_cast<float>(history_[0].height);
-    // See SetDebugView. The reflections view is the trace's (see
+    // See SetDebugView. The later views are the traces' (see
     // ray_reflections_vk.cc); draws shade as usual under it.
     u.history_size[2] = static_cast<float>(
-        debug_view_ == kDebugViewReflections ? 0 : debug_view_);
+        debug_view_ >= kDebugViewReflections ? 0 : debug_view_);
     // The settled occlusion rays' place in their sequence, whose steps are
     // 1024ths.
     u.history_size[3] = static_cast<float>(frame_number_ % 1024);
@@ -4702,28 +4716,37 @@ auto RendererVK::WantsDepthPrepass() -> bool {
 void RendererVK::SetDepthPrepass(DepthPrepass stage) { depth_prepass_ = stage; }
 
 void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
-  // Ray traced reflections (see ray_reflections_vk.cc): the main view's
-  // opaque world is in the camera target, along with the reflection
-  // targets if this frame has them.
+  // The main view's opaque world is in the camera target, and what its
+  // draws recorded for the ray traced passes, if this frame has those (see
+  // ray_surfaces_vk.cc).
   if (!surfaces_cleared_ || surfaces_used_) {
     return;
   }
+  bool bounce = materials_cleared_;
+  bool reflect = reflect_cleared_;
   // Later scopes on the target go without the targets.
   surfaces_used_ = true;
   auto* target = static_cast<RenderTargetVK*>(HistoryTarget_());
   ImageVK* depth = target ? target->depth_image() : nullptr;
-  // Nothing wrote the targets: nothing to add.
+  // Nothing recorded, nothing to add.
   if (depth == nullptr || !surface_view_set_ || cmd_ == VK_NULL_HANDLE
-      || !reflect_cleared_) {
+      || !(bounce || reflect)) {
     return;
   }
   EndRendering_();
-  TraceReflections_(depth, target->samples(), target->content_rect());
+  if (bounce) {
+    RunBounce_(target->color_image(), depth, target->content_rect());
+  }
+  if (reflect) {
+    TraceReflections_(depth, target->samples(), target->content_rect());
+  }
   // Back to drawing into the camera target, where the transparent
   // passes carry on, starting with the traced reflections.
   BeginRendering_(target, false, false, nullptr, false);
-  CombineReflections_(target->color_image()->format, depth->format,
-                      target->samples());
+  if (reflect) {
+    CombineReflections_(target->color_image()->format, depth->format,
+                        target->samples());
+  }
 }
 
 void RendererVK::FlipCullFace() {

@@ -769,11 +769,35 @@ class RendererVK : public Renderer {
   /// For a draw recording its surface: note the main view's camera, once
   /// a frame, for the passes to rebuild positions with.
   void NoteSurfaceView_();
+  /// How much a pixel widens per unit of distance from that camera.
+  auto PixelWidening_(const Rect& viewport) const -> float;
   void DestroySurfaceResources_();
   // Ray traced color bleeding (ray_bounce_vk.cc).
   /// Frame start: decide whether this frame records and traces for it
   /// (bounce_active_).
   void BeginBounceFrame_();
+  /// Frame end: (re)create or drop the images for what this frame wanted.
+  /// Goes before EndSurfaceFrame_, which forgets that.
+  void EndBounceFrame_();
+  /// Trace, smooth and blend into `color`, reading what draws recorded and
+  /// `depth` (the camera target's, drawn through `viewport`), outside
+  /// rendering.
+  void RunBounce_(ImageVK* color, ImageVK* depth, const Rect& viewport);
+  void CreateBounceLayout_();
+  /// Make sure of the trace and smoothing pipelines for multisampled
+  /// targets or for others; false if the driver can't (which gets logged
+  /// once).
+  auto BouncePipelines_(bool multisampled) -> bool;
+  auto BounceCombinePipeline_(VkFormat color_format,
+                              VkSampleCountFlagBits samples, bool overwrite)
+      -> VkPipeline;
+  void DestroyBounceResources_();
+  /// A pipeline drawing one triangle over the target's color, dimming it by
+  /// the output's alpha, or replacing it with `overwrite`.
+  auto CreateCombinePipeline_(VkFormat color_format, VkFormat depth_format,
+                              VkSampleCountFlagBits samples, bool history,
+                              bool overwrite, VkShaderModule frag,
+                              VkPipelineLayout layout) -> VkPipeline;
   // Ray traced reflections (ray_reflections_vk.cc).
   void DestroyReflectionResources_();
   /// Frame start: decide whether this frame traces reflections
@@ -1103,6 +1127,7 @@ class RendererVK : public Renderer {
   bool material_needed_{};
   /// These images have been cleared this frame.
   bool surfaces_cleared_{};
+  bool materials_cleared_{};
   /// This frame's passes that read them have run (later scopes don't
   /// attach them).
   bool surfaces_used_{};
@@ -1117,6 +1142,31 @@ class RendererVK : public Renderer {
   bool bounce_active_{};
   /// The current rendering scope has the material target.
   bool bounce_scope_{};
+  /// All at half the camera target's size, rounded up. Bounced light
+  /// averaged over frames (rgb) and the share of rays that hit anything
+  /// (a), and what it was seen from (see BounceInfo in
+  /// shaders/bounce_common.glsl): the trace writes
+  /// [bounce_history_write_] and reads the other, last frame's.
+  ImageVK bounce_history_[2];
+  ImageVK bounce_info_[2];
+  int bounce_history_write_{};
+  /// Smoothed between neighbors; [0] has the end result.
+  ImageVK bounce_blur_[2];
+  /// This frame's trace wrote history, and last frame's did.
+  bool bounce_wrote_{};
+  bool bounce_history_valid_{};
+  /// The viewport the last trace ran with.
+  Rect bounce_viewport_;
+  /// One set per frame slot, for all the passes.
+  VkDescriptorSetLayout bounce_set_layout_{};
+  VkDescriptorPool bounce_pool_{};
+  VkDescriptorSet bounce_sets_[kFramesInFlight]{};
+  VkPipelineLayout bounce_layout_{};
+  /// The second of each reads multisampled targets.
+  RayPipelineVK bounce_pipelines_[2];
+  VkPipeline bounce_blur_pipelines_[2]{};
+  VkShaderModule bounce_combine_frag_{};
+  VkShaderModule bounce_combine_ms_frag_{};
   // Ray traced reflections; see ray_reflections_vk.cc.
   /// This frame writes the reflection targets and traces.
   bool reflections_active_{};
@@ -1171,6 +1221,8 @@ class RendererVK : public Renderer {
   /// lights with them in place of their blobs.
   bool lights_active_{};
   int light_count_{};
+  /// How many lights are in this frame's buffer, for draws or not.
+  int lights_uploaded_{};
   /// In a run of light blobs being left out (see kLightBlobs).
   bool skip_light_blobs_{};
   float ray_model_world_[16]{};

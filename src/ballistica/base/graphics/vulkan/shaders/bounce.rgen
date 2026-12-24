@@ -1,0 +1,189 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Bounced light at half resolution (see ray_bounce_vk.cc): from each
+// half-size pixel's surface, rays go out around the normal, no farther
+// than the range. What they hit is lit as for reflections, fades out
+// toward the range, and gets averaged with earlier frames.
+
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#define RAY_HIT_SET 1
+#include "ray_hit.glsl"
+#include "ray_sampling.glsl"
+#include "object_material.glsl"
+#include "reflect_payload.glsl"
+#include "reflect_surface.glsl"
+#include "bounce_common.glsl"
+
+// The frame's lights (see LightTerm).
+layout(std430, set = 0, binding = 3) readonly buffer Lights {
+  Light lights[];
+};
+// World space to last frame's world space, by motion slot (see
+// RendererVK::MotionSlot_).
+layout(std430, set = 0, binding = 4) readonly buffer Motion {
+  mat4 motion[];
+};
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT scene;
+
+layout(location = 0) rayPayloadEXT ReflectPayload payload;
+
+#include "lit_hit.glsl"
+
+// The most frames a pixel averages, and near hits that moved lately,
+// where what it shows changes.
+const float kMostFrames = 16.0;
+const float kMostFramesMoving = 8.0;
+// How many rays a pixel without history gets.
+const int kFreshRays = 4;
+// What a pixel counts down from after a ray hit something moving. How
+// many rays it takes and how long its history is must never go by what
+// this frame's rays hit (see kMovingHold in reflect.rgen).
+const uint kMovingHold = 16u;
+// How much of the scene around a hit stands in for it, as the angle its
+// texture is blurred by: rays are few, and spread over a half sphere.
+const float kHitSpread = 0.3;
+
+// Last frame's average for the point that was at `prev`, facing `n`, then.
+// `p` is this half-size pixel and `q` the target pixel it stands for.
+// False for none. The tests are written so NaNs fail them.
+bool ReadHistory(ivec2 p, ivec2 q, vec3 prev, vec3 n, out vec4 result,
+                 out BounceInfo info) {
+  vec4 clip = pc.prev_view_proj * vec4(prev, 1.0);
+  if (pc.prev_cam_pos.w < 0.5 || !(clip.w > 0.0)) {
+    return false;
+  }
+  vec2 at = 0.5 * clip.xy / clip.w + 0.5;
+  if (!(all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, vec2(1.0))))) {
+    return false;
+  }
+  vec3 to_prev = prev - pc.prev_cam_pos.xyz;
+  float expected = length(to_prev);
+  // From this pixel, as far as the point moved: with a still camera that's
+  // this pixel, whichever of its four it stands for now.
+  vec2 moved = pc.viewport.xy + at * pc.viewport.zw - (vec2(q) + 0.5);
+  vec2 pixel = vec2(p) + 0.5 * moved;
+  ivec2 corner = ivec2(floor(pixel));
+  vec2 f = pixel - vec2(corner);
+  // Which one it stood for then may have been two pixels away.
+  float slant = max(abs(dot(to_prev, n)) / expected, 0.05);
+  float tolerance = expected * (0.01 + 2.0 * pc.params.z / slant);
+  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  result = vec4(0.0);
+  info = BounceInfo(expected, 0.0, 0u, n);
+  float total = 0.0;
+  for (int i = 0; i < 4; i++) {
+    ivec2 d = ivec2(i & 1, i >> 1);
+    vec2 w2 = mix(1.0 - f, f, vec2(d));
+    float w = w2.x * w2.y;
+    ivec2 t = corner + d;
+    // (A still camera lands on one pixel, give or take rounding.)
+    if (w < 0.01 || any(lessThan(t, ivec2(0))) || any(greaterThan(t, last))) {
+      continue;
+    }
+    BounceInfo tap = UnpackBounceInfo(imageLoad(info_in, t));
+    if (tap.frames == 0.0 || !(abs(tap.dist - expected) <= tolerance)
+        || !(dot(tap.normal, n) >= 0.9)) {
+      continue;
+    }
+    result += w * imageLoad(history_in, t);
+    info.frames += w * tap.frames;
+    info.moving = max(info.moving, tap.moving);
+    total += w;
+  }
+  if (total == 0.0) {
+    return false;
+  }
+  result /= total;
+  info.frames /= total;
+  info.moving = max(info.moving, 1u) - 1u;
+  return true;
+}
+
+void main() {
+  ivec2 p = ivec2(gl_LaunchIDEXT.xy);
+  ivec2 q = BouncePixel(p, TARGET_SIZE);
+  vec3 view_dir = PixelDirection(q);
+  int s;
+  vec4 surface;
+  if (!FindSurface(q, s, surface)) {
+    imageStore(history_out, p, vec4(0.0));
+    imageStore(info_out, p, uvec4(0u));
+    return;
+  }
+  vec3 n = UnitOr(SurfaceNormal(surface), -view_dir);
+  vec3 origin = pc.cam_pos.xyz + view_dir * surface.w;
+
+  // Where this point was last frame.
+  vec4 past = vec4(0.0);
+  BounceInfo info = BounceInfo(surface.w, 0.0, 0u, n);
+  float motion_slot = SurfaceMotionSlot(surface);
+  if (motion_slot >= 0.0) {
+    mat4 to_prev = motion[int(motion_slot)];
+    vec3 prev_n = UnitOr(mat3(to_prev) * n, vec3(0.0));
+    if (!ReadHistory(p, q, (to_prev * vec4(origin, 1.0)).xyz, prev_n, past,
+                     info)) {
+      past = vec4(0.0);
+      info.frames = 0.0;
+      info.moving = 0u;
+    }
+  }
+
+  bool fresh = info.frames == 0.0;
+  int rays = fresh ? kFreshRays : 1;
+  float range = pc.reach.x;
+  // As reflection rays start (see reflect.rgen).
+  float t_min = 0.01 + 0.001 * surface.w;
+  vec3 t, b;
+  Basis(n, t, b);
+  vec2 start = RandomSequenceStart(uvec2(p));
+  HitLight light =
+      HitLight(pc.sun.xyz, pc.sun.w, int(pc.reach.y),
+               (int(pc.reach.z) & kBounceShadowAll) != 0);
+  vec4 now = vec4(0.0);
+  uint moving = info.moving;
+  for (int i = 0; i < rays; i++) {
+    // Cosine-weighted, so every ray counts the same. (Five places a frame,
+    // as in reflect.rgen.)
+    vec2 place = SequenceSample(start, 5.0 * pc.cam_pos.w + float(i));
+    float r = sqrt(place.x);
+    float phi = 6.2831853 * place.y;
+    vec3 ray = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
+                         + n * sqrt(1.0 - place.x));
+    payload.color = vec3(pc.params.z * surface.w, 0.0, 0.0);
+    payload.dist = kHitSpread;
+    payload.add = vec3(0.0);
+    payload.normal = vec3(0.0);
+    payload.flags = 0u;
+    traceRayEXT(scene,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                0xFF, 0, 0, 0, origin, t_min, ray, range, 0);
+    if (payload.dist < 0.0) {
+      continue;
+    }
+    float near = payload.dist / range;
+    float fade = max(1.0 - near * near, 0.0);
+    fade *= fade;
+    vec3 color = LitHit(origin + ray * payload.dist, surface.w + payload.dist,
+                        light);
+    now += fade * vec4(clamp(color, 0.0, 1.0), 1.0);
+    if ((payload.flags & kReflectHitMoving) != 0u) {
+      moving = kMovingHold;
+    }
+  }
+  now /= float(rays);
+  // One bad value would stay in history, and spread from there.
+  if (any(isnan(now)) || any(isinf(now))) {
+    now = vec4(0.0);
+  }
+
+  float cap = info.moving > 0u ? kMostFramesMoving : kMostFrames;
+  // A first frame's extra rays count as frames.
+  float frames = min(fresh ? float(rays) : info.frames + 1.0, cap);
+  imageStore(history_out, p, fresh ? now : mix(past, now, 1.0 / frames));
+  imageStore(info_out, p,
+             PackBounceInfo(BounceInfo(surface.w, frames, moving, n)));
+}

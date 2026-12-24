@@ -54,8 +54,12 @@ void RendererVK::DestroyLightResources_() {
 
 void RendererVK::SetViewLights(const std::vector<LightDef>* lights) {
   lights_active_ = false;
-  if (!ray_tracing_ || !(ray_features_ & kObjectRayLights) || !lights
-      || lights->size() > kMaxLights) {
+  lights_uploaded_ = 0;
+  // Color bleeding lights what its rays hit with them whether draws take
+  // them or not.
+  bool draws = (ray_features_ & kObjectRayLights) != 0 && lights
+               && lights->size() <= kMaxLights;
+  if (!ray_tracing_ || !lights || !(draws || BounceWanted_())) {
     return;
   }
   // The buffer belongs to this frame's slot, which is only ours once
@@ -66,19 +70,26 @@ void RendererVK::SetViewLights(const std::vector<LightDef>* lights) {
   }
   FrameResources& frame = frames_[frame_slot_];
   auto* out = static_cast<LightGPU*>(frame.lights.mapped);
-  for (const LightDef& l : *lights) {
+  // (With too many, draws keep their blobs, and the first ones will do for
+  // color bleeding.)
+  size_t count = std::min(lights->size(), static_cast<size_t>(kMaxLights));
+  for (size_t i = 0; i < count; i++) {
+    const LightDef& l = (*lights)[i];
     *out++ = LightGPU{
         {l.position.x, l.position.y, l.position.z, l.size},
         {l.color[0], l.color[1], l.color[2], l.core},
         {l.object_scale, 0.0f, 0.0f, 0.0f},
     };
   }
-  if (!lights->empty()) {
+  if (count > 0) {
     vmaFlushAllocation(allocator_, frame.lights.allocation, 0,
-                       lights->size() * sizeof(LightGPU));
+                       count * sizeof(LightGPU));
   }
-  light_count_ = static_cast<int>(lights->size());
-  lights_active_ = true;
+  lights_uploaded_ = static_cast<int>(count);
+  if (draws) {
+    light_count_ = lights_uploaded_;
+    lights_active_ = true;
+  }
 }
 
 }  // namespace ballistica::base

@@ -1651,8 +1651,8 @@ void Graphics::set_render_profile(bool val) {
 
 namespace {
 // Internal views by name; the index is what renderers get.
-const char* const kRenderDebugViews[] = {"off", "history", "light", "lights",
-                                         "reflections"};
+const char* const kRenderDebugViews[] = {"off",    "history",     "light",
+                                         "lights", "reflections", "bounce"};
 }  // namespace
 
 auto Graphics::render_debug_view() -> const std::string& {

@@ -1,0 +1,76 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Smooths bounced light between neighbors on the same surface (see
+// ray_bounce_vk.cc), in two steps: the first into blur_b, and
+// from there, reaching farther, into blur_a.
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "reflect_surface.glsl"
+#include "bounce_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+bool first = pc.reach.w == 0.0;
+
+vec4 Load(ivec2 p) {
+  return first ? imageLoad(history_out, p) : imageLoad(blur_b, p);
+}
+
+void Store(ivec2 p, vec4 value) {
+  if (first) {
+    imageStore(blur_b, p, value);
+  } else {
+    imageStore(blur_a, p, value);
+  }
+}
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 last = imageSize(info_out) - 1;
+  if (any(greaterThan(p, last))) {
+    return;
+  }
+  // Open ground has no bounced light anywhere near: done early.
+  int stride = first ? 1 : 3;
+  vec4 taps[9];
+  float any_light = 0.0;
+  for (int i = 0; i < 9; i++) {
+    ivec2 q = p + stride * ivec2(i % 3 - 1, i / 3 - 1);
+    // (Reads outside the image give 0.)
+    taps[i] = Load(q);
+    any_light += taps[i].a;
+  }
+  if (any_light == 0.0) {
+    Store(p, vec4(0.0));
+    return;
+  }
+  vec4 here = taps[4];
+  BounceInfo info = UnpackBounceInfo(imageLoad(info_out, p));
+  if (info.dist == 0.0) {
+    Store(p, here);
+    return;
+  }
+  ivec2 size = TARGET_SIZE;
+  vec3 at = info.dist * PixelDirection(BouncePixel(p, size));
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      ivec2 q = p + stride * ivec2(x, y);
+      if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) {
+        continue;
+      }
+      BounceInfo tap = UnpackBounceInfo(imageLoad(info_out, q));
+      if (tap.dist == 0.0) {
+        continue;
+      }
+      vec3 to = tap.dist * PixelDirection(BouncePixel(q, size));
+      float w = (x == 0 ? 1.0 : 0.5) * (y == 0 ? 1.0 : 0.5)
+                * SameSurface(at, info.normal, to, tap.normal);
+      sum += w * taps[3 * y + x + 4];
+      total += w;
+    }
+  }
+  Store(p, total > 0.0 ? sum / total : here);
+}
