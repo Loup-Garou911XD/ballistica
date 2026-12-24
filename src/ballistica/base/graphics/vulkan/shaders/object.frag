@@ -10,7 +10,7 @@
 #include "ray_hit.glsl"
 #include "ray_sampling.glsl"
 #endif
-#ifdef RAY_REFLECT
+#if defined(RAY_REFLECT) || defined(RAY_BOUNCE)
 // With the reflection targets (see ray_reflections_vk.cc).
 #include "reflect_surface.glsl"
 #endif
@@ -98,7 +98,13 @@ layout(location = 1) out vec4 out_history;
 // The reflection weight and surface targets (reflect_surface.glsl);
 // zeros for no reflection.
 layout(location = 2) out vec4 out_reflect_weight;
+#endif
+#if defined(RAY_REFLECT) || defined(RAY_BOUNCE)
 layout(location = 3) out vec4 out_reflect_surface;
+#endif
+#ifdef RAY_BOUNCE
+// The material target (see ray_surfaces_vk.cc).
+layout(location = 4) out vec4 out_material;
 #endif
 
 // Whether a ray this fragment traced hit something that moved since
@@ -450,7 +456,21 @@ layout(location = 0) out vec4 out_color;
 void main() {
 #ifdef RAY_REFLECT
   out_reflect_weight = vec4(0.0);
+#endif
+#if defined(RAY_REFLECT) || defined(RAY_BOUNCE)
   out_reflect_surface = vec4(0.0);
+#endif
+#ifdef RAY_BOUNCE
+  // With params.y flag 16, this draw records its surface and material
+  // for color bleeding. Reflecting draws write the surface below.
+  out_material = vec4(0.0);
+  bool record = (int(pc.params.y) & 16) != 0;
+  if (record) {
+    out_reflect_surface =
+        vec4(PackSurfaceNormal(FaceNormal()), 0.0,
+             PackSurfaceSlot(pc.params.w, 0.0), distance(v_world,
+                                                         frame.cam_pos.xyz));
+  }
 #endif
   vec4 texel = texture(color_tex, v_uv);
   float add_k = ObjectAddScale(pc.color.a * texel.a, pc.params.x);
@@ -487,9 +507,17 @@ void main() {
     }
   }
 
+#ifdef RAY_BOUNCE
+  if (record) {
+    out_material = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);
+  }
+#endif
 #ifdef RAY_QUERY
   if (kRayShadows || kRayAO) {
     float k = RayLight();
+#ifdef RAY_BOUNCE
+    out_material.a *= k;
+#endif
     if (frame.history_size.z > 0.5) {
       // Debug views: history length (white at the cap), or the light.
       if (frame.history_size.z > 2.5) {

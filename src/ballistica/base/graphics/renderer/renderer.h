@@ -142,6 +142,9 @@ class Renderer {
   /// Whether ray-traced reflections can be turned on.
   virtual auto SupportsRayTracedReflections() -> bool { return false; }
 
+  /// Whether ray-traced color bleeding can be turned on.
+  virtual auto SupportsRayTracedColorBleeding() -> bool { return false; }
+
   /// The world's opaque draws can go in twice: for their depth alone
   /// (kDrawing), then again to be shaded where that depth is theirs
   /// (kDrawn).

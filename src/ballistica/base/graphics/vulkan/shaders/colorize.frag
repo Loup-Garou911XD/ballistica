@@ -34,13 +34,23 @@ layout(location = 0) out vec4 out_color;
 // Opaque draws that don't reflect clear the reflection targets where
 // they cover something that does (see ray_reflections_vk.cc).
 layout(location = 2) out vec4 out_reflect_weight;
+#endif
+#if defined(REFLECT_TARGETS) || defined(BOUNCE_TARGETS)
 layout(location = 3) out vec4 out_reflect_surface;
+#endif
+#ifdef BOUNCE_TARGETS
+layout(location = 4) out vec4 out_material;
 #endif
 
 void main() {
 #ifdef REFLECT_TARGETS
   out_reflect_weight = vec4(0.0);
+#endif
+#if defined(REFLECT_TARGETS) || defined(BOUNCE_TARGETS)
   out_reflect_surface = vec4(0.0);
+#endif
+#ifdef BOUNCE_TARGETS
+  out_material = vec4(0.0);
 #endif
   vec3 cz = texture(colorize_tex, v_uv).rgb;
   // No mask is the neutral one: all red, opaque.

@@ -97,6 +97,11 @@ class RendererVK : public Renderer {
     /// Shiny surfaces reflect the actual scene (needs the device to
     /// support it, see reflections_supported_).
     bool reflections{};
+    /// Nearby surfaces color each other (see ray_bounce_vk.cc), this
+    /// strongly (0-1) and from this far away at most (world units).
+    bool bounce{};
+    float bounce_strength{0.5f};
+    float bounce_range{2.0f};
   };
 
   explicit RendererVK(SurfaceProvider surface_provider);
@@ -139,6 +144,9 @@ class RendererVK : public Renderer {
     return device_props_.deviceName;
   }
   auto SupportsRayTracing() -> bool override { return ray_tracing_; }
+  auto SupportsRayTracedColorBleeding() -> bool override {
+    return ray_tracing_ && bounce_supported_;
+  }
   auto SupportsRayTracedReflections() -> bool override {
     return reflections_supported_;
   }
@@ -411,6 +419,7 @@ class RendererVK : public Renderer {
       VK_FORMAT_R16G16B16A16_SFLOAT;
   static constexpr VkFormat kReflectSurfaceFormat =
       VK_FORMAT_R32G32B32A32_SFLOAT;
+  static constexpr VkFormat kMaterialFormat = VK_FORMAT_R8G8B8A8_UNORM;
   static constexpr VkFormat kReflectResultFormat =
       VK_FORMAT_R16G16B16A16_SFLOAT;
   static constexpr VkFormat kReflectInfoFormat = VK_FORMAT_R16G16B16A16_UINT;
@@ -735,7 +744,7 @@ class RendererVK : public Renderer {
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,
                     BlendMode blend, bool lines, VkFormat color_format,
                     VkFormat depth_format, VkSampleCountFlagBits samples,
-                    bool history, bool reflect, uint32_t features,
+                    bool history, bool reflect, bool bounce, uint32_t features,
                     bool depth_only) -> VkPipeline;
   /// A ray tracing pipeline from this ray generation shader and the hit
   /// and miss shaders all of them share; false if the driver can't, which
@@ -750,12 +759,21 @@ class RendererVK : public Renderer {
   /// this color image, or null if there's none that fits yet.
   auto SurfaceAttachment_(const ImageVK* color, VkSampleCountFlagBits samples)
       -> ImageVK*;
-  /// Frame end: (re)create or drop the image for what this frame wanted.
+  /// The surface and material images for a rendering scope on `target`
+  /// in a frame with color bleeding, or false for none.
+  auto BounceAttachments_(RenderTarget* target, const ImageVK* color,
+                          VkSampleCountFlagBits samples, ImageVK** surface,
+                          ImageVK** material) -> bool;
+  /// Frame end: (re)create or drop the images for what this frame wanted.
   void EndSurfaceFrame_();
   /// For a draw recording its surface: note the main view's camera, once
   /// a frame, for the passes to rebuild positions with.
   void NoteSurfaceView_();
   void DestroySurfaceResources_();
+  // Ray traced color bleeding (ray_bounce_vk.cc).
+  /// Frame start: decide whether this frame records and traces for it
+  /// (bounce_active_).
+  void BeginBounceFrame_();
   // Ray traced reflections (ray_reflections_vk.cc).
   void DestroyReflectionResources_();
   /// Frame start: decide whether this frame traces reflections
@@ -1031,6 +1049,11 @@ class RendererVK : public Renderer {
   /// The other opaque world programs, writing zeros there.
   VkShaderModule simple_reflect_frag_{};
   VkShaderModule colorize_reflect_frag_{};
+  /// The same with the material target, by whether there's a reflection
+  /// weight target (and for objects, history first).
+  VkShaderModule object_bounce_frags_[2][2]{};
+  VkShaderModule simple_bounce_frags_[2]{};
+  VkShaderModule colorize_bounce_frags_[2]{};
   VkShaderModule reflect_combine_vert_{};
   VkShaderModule reflect_combine_frag_{};
   VkShaderModule colorize_frag_{};
@@ -1060,6 +1083,12 @@ class RendererVK : public Renderer {
     return reflections_supported_ && ray_settings_.reflections && ray_tracing_;
   }
   bool reflections_on_{};
+  /// The same for color bleeding.
+  bool bounce_supported_{};
+  auto BounceWanted_() const -> bool {
+    return bounce_supported_ && ray_settings_.bounce && ray_tracing_;
+  }
+  bool bounce_on_{};
   // Recorded surfaces; see ray_surfaces_vk.cc.
   /// Per pixel: normal, deficit, motion slot and cube map mip level, and
   /// camera distance (see shaders/reflect_surface.glsl). Multisampled like
@@ -1068,19 +1097,31 @@ class RendererVK : public Renderer {
   uint32_t surface_need_w_{};
   uint32_t surface_need_h_{};
   VkSampleCountFlagBits surface_need_samples_{VK_SAMPLE_COUNT_1_BIT};
+  /// Per pixel: color before ray traced shadow and occlusion (rgb), and
+  /// what those multiply it by (a). Only color bleeding uses it.
+  ImageVK material_image_;
+  bool material_needed_{};
+  /// These images have been cleared this frame.
+  bool surfaces_cleared_{};
+  /// This frame's passes that read them have run (later scopes don't
+  /// attach them).
+  bool surfaces_used_{};
   /// A draw recorded its surface this frame, and the camera it noted.
   bool surface_view_set_{};
   Matrix44f surface_view_proj_;
   Vector3f surface_cam_{};
   float surface_depth_min_{};
   float surface_depth_max_{1.0f};
+  // Ray traced color bleeding; see ray_bounce_vk.cc.
+  /// This frame records materials and traces.
+  bool bounce_active_{};
+  /// The current rendering scope has the material target.
+  bool bounce_scope_{};
   // Ray traced reflections; see ray_reflections_vk.cc.
   /// This frame writes the reflection targets and traces.
   bool reflections_active_{};
-  /// The reflection targets have been cleared this frame.
+  /// The weight target has been cleared this frame.
   bool reflect_cleared_{};
-  /// This frame's trace is done (later scopes don't attach the targets).
-  bool reflect_traced_{};
   /// The current rendering scope has the reflection targets.
   bool reflect_scope_{};
   /// Per pixel: weight (rgb) and reflection type and cube map slot (a);

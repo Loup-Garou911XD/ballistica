@@ -199,6 +199,9 @@ class GraphicsState(DocUIState, state_id='settings.graphics'):
     ray_smoothing: Annotated[bool, IOAttrs('rtsm')] = True
     ray_lights: Annotated[bool, IOAttrs('rtl')] = False
     ray_reflections: Annotated[bool, IOAttrs('rtr')] = False
+    ray_bleeding: Annotated[bool, IOAttrs('rtb')] = False
+    ray_bleeding_strength: Annotated[float, IOAttrs('rtbs')] = 0.5
+    ray_bleeding_range: Annotated[float, IOAttrs('rtbr')] = 2.0
 
 
 #: Config key for each state field that is a plain config mirror (its
@@ -225,9 +228,14 @@ _CONFIG_KEYS: dict[str, str] = {
     GraphicsState.key(lambda s: s.ray_ao_quality): 'Ray Traced AO Quality',
     GraphicsState.key(lambda s: s.ray_smoothing): 'Ray Traced Smoothing',
     GraphicsState.key(lambda s: s.ray_lights): 'Ray Traced Lights',
+    GraphicsState.key(lambda s: s.ray_reflections): 'Ray Traced Reflections',
+    GraphicsState.key(lambda s: s.ray_bleeding): 'Ray Traced Color Bleeding',
     GraphicsState.key(
-        lambda s: s.ray_reflections
-    ): 'Ray Traced Reflections',
+        lambda s: s.ray_bleeding_strength
+    ): 'Ray Traced Color Bleeding Strength',
+    GraphicsState.key(
+        lambda s: s.ray_bleeding_range
+    ): 'Ray Traced Color Bleeding Range',
 }
 
 
@@ -481,6 +489,19 @@ class GraphicsSettingsController(
             ray_smoothing=bool(config.resolve('Ray Traced Smoothing')),
             ray_lights=bool(config.resolve('Ray Traced Lights')),
             ray_reflections=bool(config.resolve('Ray Traced Reflections')),
+            ray_bleeding=bool(config.resolve('Ray Traced Color Bleeding')),
+            ray_bleeding_strength=snap_ray_value(
+                config.resolve('Ray Traced Color Bleeding Strength'),
+                0.0,
+                1.0,
+                RAY_STRENGTH_INCREMENT,
+            ),
+            ray_bleeding_range=snap_ray_value(
+                config.resolve('Ray Traced Color Bleeding Range'),
+                0.5,
+                6.0,
+                RAY_RADIUS_INCREMENT,
+            ),
         )
 
         rows: list[dui2.Row] = []
@@ -673,6 +694,7 @@ class GraphicsSettingsController(
         # Shown but greyed out where the GPU can't do it, so players
         # know it exists.
         unsupported = not info['ray_tracing']
+        no_bleeding = unsupported or not info['ray_color_bleeding']
         unsupported_note = (
             lit(f'{device} has no ray tracing support.')
             if unsupported
@@ -763,6 +785,35 @@ class GraphicsSettingsController(
                 ),
                 on_change=apply,
                 disabled=unsupported or not info['ray_reflections'],
+            ),
+            gstate.checkbox_row(
+                lambda s: s.ray_bleeding,
+                label=lit('Ray-Traced Color Bleeding'),
+                footnote=lit(
+                    'Nearby surfaces tint each other, mostly in shadows'
+                    ' and corners. Needs High or Higher graphics quality.'
+                ),
+                on_change=apply,
+                disabled=no_bleeding,
+            ),
+            gstate.slider_row(
+                lambda s: s.ray_bleeding_strength,
+                min_value=0.0,
+                max_value=1.0,
+                increment=RAY_STRENGTH_INCREMENT,
+                as_percent=True,
+                label=lit('Color Bleeding Strength'),
+                on_change=apply,
+                disabled=no_bleeding,
+            ),
+            gstate.slider_row(
+                lambda s: s.ray_bleeding_range,
+                min_value=0.5,
+                max_value=6.0,
+                increment=RAY_RADIUS_INCREMENT,
+                label=lit('Color Bleeding Range'),
+                on_change=apply,
+                disabled=no_bleeding,
             ),
             gstate.checkbox_row(
                 lambda s: s.ray_smoothing,

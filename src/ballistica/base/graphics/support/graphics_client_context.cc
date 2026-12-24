@@ -24,6 +24,7 @@ GraphicsClientContext::GraphicsClientContext()
   device_name = renderer->GetDeviceName();
   ray_tracing_supported = renderer->SupportsRayTracing();
   ray_reflections_supported = renderer->SupportsRayTracedReflections();
+  ray_color_bleeding_supported = renderer->SupportsRayTracedColorBleeding();
 }
 
 GraphicsClientContext::GraphicsClientContext(int dummy)

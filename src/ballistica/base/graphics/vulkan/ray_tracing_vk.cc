@@ -171,6 +171,11 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
       && f12.descriptorBindingUpdateUnusedWhilePending
       && rtp_props.maxRayRecursionDepth >= 1 && supports_independent_blend_
       && TextureArraysFit_();
+  // Color bleeding draws to one target more than the four every device
+  // has (see BeginRendering_).
+  bounce_supported_ = reflections_supported_
+                      && p2.properties.limits.maxColorAttachments >= 5
+                      && p2.properties.limits.maxFragmentOutputAttachments >= 5;
   if (reflections_supported_) {
     extensions->push_back(kReflectionExtension);
   }
@@ -193,6 +198,11 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   ray_settings_.lights = lights_env.value_or(settings.lights);
   static const auto reflections_env = EnvToggle("BA_VULKAN_RT_REFLECTIONS");
   ray_settings_.reflections = reflections_env.value_or(settings.reflections);
+  static const auto bounce_env = EnvToggle("BA_VULKAN_RT_COLOR_BLEEDING");
+  ray_settings_.bounce = bounce_env.value_or(settings.bounce);
+  ray_settings_.bounce_strength =
+      std::clamp(settings.bounce_strength, 0.0f, 1.0f);
+  ray_settings_.bounce_range = std::clamp(settings.bounce_range, 0.5f, 6.0f);
   ray_settings_.shadow_strength =
       std::clamp(settings.shadow_strength, 0.0f, 1.0f);
   ray_settings_.ao_strength = std::clamp(settings.ao_strength, 0.0f, 1.0f);
@@ -218,9 +228,12 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
     reflect_wrote_ = reflect_history_valid_ = false;
   }
   bool reflections = ReflectionsWanted_();
-  if (features != ray_features_ || reflections != reflections_on_) {
+  bool bounce = BounceWanted_();
+  if (features != ray_features_ || reflections != reflections_on_
+      || bounce != bounce_on_) {
     ray_features_ = features;
     reflections_on_ = reflections;
+    bounce_on_ = bounce;
     g_core->logging->Log(
         LogName::kBaGraphics, LogLevel::kInfo,
         std::string("Vulkan ray-traced effects:")
@@ -228,7 +241,8 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
             + (features & kObjectRayAO ? " ambient-occlusion" : "")
             + (features & kObjectRayLights ? " lights" : "")
             + (reflections ? " reflections" : "")
-            + (features == 0 && !reflections ? " none" : "") + ".");
+            + (bounce ? " color-bleeding" : "")
+            + (features == 0 && !reflections && !bounce ? " none" : "") + ".");
   }
 }
 

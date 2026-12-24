@@ -142,7 +142,7 @@ auto RendererVK::ReflectionTypeForName_(const std::string& name) -> uint8_t {
 }
 
 void RendererVK::BeginReflectionFrame_() {
-  reflect_cleared_ = reflect_traced_ = reflect_scope_ = false;
+  reflect_cleared_ = reflect_scope_ = false;
   // Only last frame's results are history, not older ones.
   reflect_history_valid_ = reflect_wrote_ && view_prev_set_;
   reflect_wrote_ = false;

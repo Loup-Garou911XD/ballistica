@@ -209,6 +209,12 @@ void AppConfig::SetupEntries_() {
       FloatEntry("Ray Traced AO Radius", 1.0f);
   float_entries_[FloatID::kRayTracedShadowSoftness] =
       FloatEntry("Ray Traced Shadow Softness", 0.3f);
+  // How strong ray-traced color bleeding is (0-1) and how far away
+  // surfaces color each other (world units).
+  float_entries_[FloatID::kRayTracedColorBleedingStrength] =
+      FloatEntry("Ray Traced Color Bleeding Strength", 0.5f);
+  float_entries_[FloatID::kRayTracedColorBleedingRange] =
+      FloatEntry("Ray Traced Color Bleeding Range", 2.0f);
 
   optional_float_entries_[OptionalFloatID::kIdleExitMinutes] =
       OptionalFloatEntry("Idle Exit Minutes", std::optional<float>());
@@ -345,6 +351,8 @@ void AppConfig::SetupEntries_() {
       BoolEntry("Ray Traced Lights", false);
   bool_entries_[BoolID::kRayTracedReflections] =
       BoolEntry("Ray Traced Reflections", false);
+  bool_entries_[BoolID::kRayTracedColorBleeding] =
+      BoolEntry("Ray Traced Color Bleeding", false);
 
   // Now add everything to our name map and make sure all is kosher.
   CompleteMap_(float_entries_);

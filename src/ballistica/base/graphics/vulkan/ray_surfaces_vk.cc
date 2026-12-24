@@ -2,18 +2,25 @@
 //
 // What the main view's opaque object draws record about their surfaces
 // for the ray traced passes that follow them: the surface target
-// (shaders/reflect_surface.glsl), on the camera target's rendering
-// scopes, and the camera it was drawn with. The passes share it, so it
-// lives as long as any of them asks for it.
+// (shaders/reflect_surface.glsl), the material target, on the camera
+// target's rendering scopes, and the camera they were drawn with. The
+// passes share the surface, so it lives as long as any of them asks for
+// it; only color bleeding (ray_bounce_vk.cc) uses the material.
 
 #if BA_ENABLE_VULKAN
 
+#include <string>
+
 #include "ballistica/base/graphics/graphics_server.h"
 #include "ballistica/base/graphics/vulkan/renderer_vk.h"
+#include "ballistica/core/core.h"
+#include "ballistica/core/logging/logging.h"
 
 namespace ballistica::base {
 
-void RendererVK::BeginSurfaceFrame_() { surface_view_set_ = false; }
+void RendererVK::BeginSurfaceFrame_() {
+  surface_view_set_ = surfaces_cleared_ = surfaces_used_ = false;
+}
 
 auto RendererVK::SurfaceAttachment_(const ImageVK* color,
                                     VkSampleCountFlagBits samples) -> ImageVK* {
@@ -30,28 +37,55 @@ auto RendererVK::SurfaceAttachment_(const ImageVK* color,
   return &surface_image_;
 }
 
+auto RendererVK::BounceAttachments_(RenderTarget* target, const ImageVK* color,
+                                    VkSampleCountFlagBits samples,
+                                    ImageVK** surface, ImageVK** material)
+    -> bool {
+  if (target != HistoryTarget_() || !ReflectionSamplesSupported_(samples)) {
+    return false;
+  }
+  *surface = SurfaceAttachment_(color, samples);
+  *material = &material_image_;
+  material_needed_ = true;
+  return *surface != nullptr && material_image_.image != VK_NULL_HANDLE
+         && material_image_.width == color->width
+         && material_image_.height == color->height
+         && material_image_.samples == samples;
+}
+
 void RendererVK::EndSurfaceFrame_() {
   uint32_t w = surface_need_w_;
   uint32_t h = surface_need_h_;
   VkSampleCountFlagBits samples = surface_need_samples_;
+  auto fit = [&](ImageVK* image, bool want, VkFormat format) {
+    bool have = image->image != VK_NULL_HANDLE;
+    if (have == want
+        && (!want
+            || (image->width == w && image->height == h
+                && image->samples == samples))) {
+      return;
+    }
+    // Frames in flight may still use the old one.
+    DestroyImageDeferred(image);
+    if (want) {
+      // It starts out undefined; the first rendering scope sets its layout.
+      *image = CreateImage(
+          w, h, 1, format,
+          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+    }
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kDebug,
+        std::string("Recorded ")
+            + (image == &surface_image_ ? "surfaces" : "materials")
+            + (want ? ": " + std::to_string(w) + "x" + std::to_string(h) + ", "
+                          + std::to_string(samples) + " sample(s)."
+                    : " freed."));
+  };
+  fit(&surface_image_, w != 0, kReflectSurfaceFormat);
+  fit(&material_image_, w != 0 && material_needed_, kMaterialFormat);
   surface_need_w_ = surface_need_h_ = 0;
-  bool have = surface_image_.image != VK_NULL_HANDLE;
-  bool match = have && w != 0 && surface_image_.width == w
-               && surface_image_.height == h
-               && surface_image_.samples == samples;
-  if (match || (!have && w == 0)) {
-    return;
-  }
-  // Frames in flight may still use the old one.
-  DestroyImageDeferred(&surface_image_);
-  if (w == 0) {
-    return;
-  }
-  // It starts out undefined; the first rendering scope sets its layout.
-  surface_image_ = CreateImage(
-      w, h, 1, kReflectSurfaceFormat,
-      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-      VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+  material_needed_ = false;
 }
 
 void RendererVK::NoteSurfaceView_() {
@@ -66,6 +100,8 @@ void RendererVK::NoteSurfaceView_() {
 }
 
 void RendererVK::DestroySurfaceResources_() {
+  DestroyImageNow(&material_image_);
+
   DestroyImageNow(&surface_image_);
 }
 

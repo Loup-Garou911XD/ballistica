@@ -1264,6 +1264,7 @@ static auto PyGetRendererInfo(PyObject* self) -> PyObject* {
   std::string device;
   bool ray_tracing{};
   bool ray_reflections{};
+  bool ray_color_bleeding{};
   if (g_base->graphics->has_client_context()) {
     auto* context = g_base->graphics->client_context();
     backend = context->backend_name;
@@ -1271,6 +1272,7 @@ static auto PyGetRendererInfo(PyObject* self) -> PyObject* {
     device = context->device_name;
     ray_tracing = context->ray_tracing_supported;
     ray_reflections = context->ray_reflections_supported;
+    ray_color_bleeding = context->ray_color_bleeding_supported;
   }
   PythonRef device_list(PyList_New(0), PythonRef::kSteal);
   for (auto& name : devices) {
@@ -1282,10 +1284,12 @@ static auto PyGetRendererInfo(PyObject* self) -> PyObject* {
 #if BA_ENABLE_VULKAN
   choice = !backend.empty();
 #endif
-  return Py_BuildValue("{sssOsssOsOsO}", "backend", backend.c_str(), "devices",
-                       device_list.get(), "device", device.c_str(),
+  return Py_BuildValue("{sssOsssOsOsOsO}", "backend", backend.c_str(),
+                       "devices", device_list.get(), "device", device.c_str(),
                        "ray_tracing", ray_tracing ? Py_True : Py_False,
                        "ray_reflections", ray_reflections ? Py_True : Py_False,
+                       "ray_color_bleeding",
+                       ray_color_bleeding ? Py_True : Py_False,
                        "renderer_choice", choice ? Py_True : Py_False);
   BA_PYTHON_CATCH;
 }
@@ -1303,7 +1307,8 @@ static PyMethodDef PyGetRendererInfoDef = {
     "up), 'devices' (GPU names to choose between at next launch),\n"
     "'device' (the one in use), 'ray_tracing' (whether ray-traced\n"
     "effects can be turned on), 'ray_reflections' (whether ray-traced\n"
-    "reflections can be) and 'renderer_choice' (whether the\n"
+    "reflections can be), 'ray_color_bleeding' (whether ray-traced\n"
+    "color bleeding can be) and 'renderer_choice' (whether the\n"
     "'Renderer' setting does anything in this build). Must be called\n"
     "from the logic thread.\n"
     "\n"

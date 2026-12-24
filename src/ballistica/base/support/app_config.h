@@ -36,6 +36,8 @@ class AppConfig {
     kRayTracedAOStrength,
     kRayTracedAORadius,
     kRayTracedShadowSoftness,
+    kRayTracedColorBleedingStrength,
+    kRayTracedColorBleedingRange,
     kLast  // Sentinel.
   };
 
@@ -100,6 +102,7 @@ class AppConfig {
     kRayTracedSmoothing,
     kRayTracedLights,
     kRayTracedReflections,
+    kRayTracedColorBleeding,
     kLast  // Sentinel.
   };
 

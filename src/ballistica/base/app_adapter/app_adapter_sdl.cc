@@ -333,6 +333,11 @@ auto RayTracingFromAppConfig() -> RendererVK::RayTracingSettings {
   out.smoothing = config->Resolve(AppConfig::BoolID::kRayTracedSmoothing);
   out.lights = config->Resolve(AppConfig::BoolID::kRayTracedLights);
   out.reflections = config->Resolve(AppConfig::BoolID::kRayTracedReflections);
+  out.bounce = config->Resolve(AppConfig::BoolID::kRayTracedColorBleeding);
+  out.bounce_strength =
+      config->Resolve(AppConfig::FloatID::kRayTracedColorBleedingStrength);
+  out.bounce_range =
+      config->Resolve(AppConfig::FloatID::kRayTracedColorBleedingRange);
   return out;
 }
 

@@ -60,6 +60,25 @@ trap 'rm -rf "$TMP"' EXIT
     -DREFLECT_TARGETS
   emit colorize.frag kVkShaderColorizeReflectFrag --target-env=vulkan1.2 \
     -DREFLECT_TARGETS
+  # For color bleeding: with the surface and material targets (outputs 3
+  # and 4; see ray_surfaces_vk.cc), without and with the reflection
+  # weight.
+  emit object.frag kVkShaderObjectRtBounceFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_BOUNCE
+  emit object.frag kVkShaderObjectRtHistoryBounceFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_HISTORY -DRAY_BOUNCE
+  emit object.frag kVkShaderObjectRtReflectBounceFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_REFLECT -DRAY_BOUNCE
+  emit object.frag kVkShaderObjectRtHistoryReflectBounceFrag --target-env=vulkan1.2 \
+    -DRAY_QUERY -DRAY_HISTORY -DRAY_REFLECT -DRAY_BOUNCE
+  emit simple.frag kVkShaderSimpleBounceFrag --target-env=vulkan1.2 \
+    -DBOUNCE_TARGETS
+  emit simple.frag kVkShaderSimpleReflectBounceFrag --target-env=vulkan1.2 \
+    -DBOUNCE_TARGETS -DREFLECT_TARGETS
+  emit colorize.frag kVkShaderColorizeBounceFrag --target-env=vulkan1.2 \
+    -DBOUNCE_TARGETS
+  emit colorize.frag kVkShaderColorizeReflectBounceFrag --target-env=vulkan1.2 \
+    -DBOUNCE_TARGETS -DREFLECT_TARGETS
   # The reflection trace's ray tracing pipeline; ray generation reads
   # multisampled targets in its MULTISAMPLE build.
   emit reflect.rgen kVkShaderReflectRgen --target-env=vulkan1.2 \

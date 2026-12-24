@@ -640,6 +640,7 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_bounce_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_history_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_hit_data_vk.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_lights_vk.cc
