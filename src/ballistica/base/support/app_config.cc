@@ -209,10 +209,10 @@ void AppConfig::SetupEntries_() {
       FloatEntry("Ray Traced AO Radius", 1.0f);
   float_entries_[FloatID::kRayTracedShadowSoftness] =
       FloatEntry("Ray Traced Shadow Softness", 0.3f);
-  // How strong ray-traced color bleeding is (0-1) and how far away
+  // How strong ray-traced color bleeding is (0-3) and how far away
   // surfaces color each other (world units).
   float_entries_[FloatID::kRayTracedColorBleedingStrength] =
-      FloatEntry("Ray Traced Color Bleeding Strength", 0.5f);
+      FloatEntry("Ray Traced Color Bleeding Strength", 1.0f);
   float_entries_[FloatID::kRayTracedColorBleedingRange] =
       FloatEntry("Ray Traced Color Bleeding Range", 2.0f);
 

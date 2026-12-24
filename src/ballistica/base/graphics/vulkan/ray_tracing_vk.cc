@@ -201,7 +201,7 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
   static const auto bounce_env = EnvToggle("BA_VULKAN_RT_COLOR_BLEEDING");
   ray_settings_.bounce = bounce_env.value_or(settings.bounce);
   ray_settings_.bounce_strength =
-      std::clamp(settings.bounce_strength, 0.0f, 1.0f);
+      std::clamp(settings.bounce_strength, 0.0f, 3.0f);
   ray_settings_.bounce_range = std::clamp(settings.bounce_range, 0.5f, 6.0f);
   ray_settings_.shadow_strength =
       std::clamp(settings.shadow_strength, 0.0f, 1.0f);
@@ -227,6 +227,10 @@ void RendererVK::SetRayTracingSettings(const RayTracingSettings& settings) {
       || ray_settings_.lights != old.lights) {
     reflect_wrote_ = reflect_history_valid_ = false;
     bounce_wrote_ = bounce_history_valid_ = false;
+  }
+  if (ray_settings_.bounce != old.bounce) {
+    // Try again if there was no memory for it.
+    bounce_no_memory_ = false;
   }
   if (ray_settings_.bounce_range != old.bounce_range) {
     bounce_wrote_ = bounce_history_valid_ = false;

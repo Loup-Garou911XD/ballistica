@@ -100,7 +100,7 @@ class RendererVK : public Renderer {
     /// Nearby surfaces color each other (see ray_bounce_vk.cc), this
     /// strongly (0-1) and from this far away at most (world units).
     bool bounce{};
-    float bounce_strength{0.5f};
+    float bounce_strength{1.0f};
     float bounce_range{2.0f};
   };
 
@@ -779,6 +779,12 @@ class RendererVK : public Renderer {
   /// Frame end: (re)create or drop the images for what this frame wanted.
   /// Goes before EndSurfaceFrame_, which forgets that.
   void EndBounceFrame_();
+  /// Create one of color bleeding's images. If there's no memory for it,
+  /// they all go, and the effect stays off until its setting or the
+  /// target's size or samples change.
+  auto CreateBounceImage_(ImageVK* image, uint32_t width, uint32_t height,
+                          VkFormat format, VkImageUsageFlags usage,
+                          VkSampleCountFlagBits samples) -> bool;
   /// Trace, smooth and blend into `color`, reading what draws recorded and
   /// `depth` (the camera target's, drawn through `viewport`), outside
   /// rendering.
@@ -884,6 +890,13 @@ class RendererVK : public Renderer {
                     const void* data, bool readback = false) -> BufferVK;
   void DestroyBufferDeferred(BufferVK* buffer);
   void DestroyBufferNow(BufferVK* buffer);
+  /// CreateImage(), for images we can do without: returns what went wrong
+  /// instead of failing hard, and leaves `out` empty then.
+  auto TryCreateImage(ImageVK* out, uint32_t width, uint32_t height,
+                      uint32_t mips, VkFormat format, VkImageUsageFlags usage,
+                      VkImageAspectFlags aspect, uint32_t layers = 1,
+                      VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
+      -> VkResult;
   /// Six layers make a cube map.
   auto CreateImage(uint32_t width, uint32_t height, uint32_t mips,
                    VkFormat format, VkImageUsageFlags usage,
@@ -1155,6 +1168,11 @@ class RendererVK : public Renderer {
   /// This frame's trace wrote history, and last frame's did.
   bool bounce_wrote_{};
   bool bounce_history_valid_{};
+  /// There was no memory for the images at this size and sample count.
+  bool bounce_no_memory_{};
+  uint32_t bounce_no_memory_w_{};
+  uint32_t bounce_no_memory_h_{};
+  VkSampleCountFlagBits bounce_no_memory_samples_{};
   /// The viewport the last trace ran with.
   Rect bounce_viewport_;
   /// One set per frame slot, for all the passes.

@@ -2127,10 +2127,11 @@ void RendererVK::DestroyBufferNow(BufferVK* buffer) {
   *buffer = BufferVK{};
 }
 
-auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
-                             VkFormat format, VkImageUsageFlags usage,
-                             VkImageAspectFlags aspect, uint32_t layers,
-                             VkSampleCountFlagBits samples) -> ImageVK {
+auto RendererVK::TryCreateImage(ImageVK* result, uint32_t width,
+                                uint32_t height, uint32_t mips, VkFormat format,
+                                VkImageUsageFlags usage,
+                                VkImageAspectFlags aspect, uint32_t layers,
+                                VkSampleCountFlagBits samples) -> VkResult {
   ImageVK out;
   out.samples = samples;
   out.width = width;
@@ -2154,9 +2155,24 @@ auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
   info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VmaAllocationCreateInfo ainfo{};
   ainfo.usage = VMA_MEMORY_USAGE_AUTO;
-  BA_VK_CHECK(vmaCreateImage(allocator_, &info, &ainfo, &out.image,
-                             &out.allocation, nullptr));
+  VkResult r = vmaCreateImage(allocator_, &info, &ainfo, &out.image,
+                              &out.allocation, nullptr);
+  if (r != VK_SUCCESS) {
+    *result = ImageVK{};
+    return r;
+  }
   out.view = CreateView(out.image, format, aspect, mips, layers);
+  *result = out;
+  return VK_SUCCESS;
+}
+
+auto RendererVK::CreateImage(uint32_t width, uint32_t height, uint32_t mips,
+                             VkFormat format, VkImageUsageFlags usage,
+                             VkImageAspectFlags aspect, uint32_t layers,
+                             VkSampleCountFlagBits samples) -> ImageVK {
+  ImageVK out;
+  BA_VK_CHECK(TryCreateImage(&out, width, height, mips, format, usage, aspect,
+                             layers, samples));
   return out;
 }
 

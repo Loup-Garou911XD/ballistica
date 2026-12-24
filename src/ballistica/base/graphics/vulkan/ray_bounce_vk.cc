@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ballistica/base/graphics/graphics_server.h"
@@ -26,6 +27,7 @@
 #include "ballistica/base/graphics/vulkan/shaders_spv.h"
 #include "ballistica/core/core.h"
 #include "ballistica/core/logging/logging.h"
+#include "ballistica/core/platform/platform.h"
 
 namespace ballistica::base {
 
@@ -68,6 +70,14 @@ constexpr VkPipelineStageFlags2 kBounceStages =
     kRayStage | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
     | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 
+/// What BA_VULKAN_RT_BOUNCE_FAIL makes fail, to test that: "memory" or
+/// "pipeline".
+auto ForcedFailure() -> const std::string& {
+  static const std::string fail =
+      g_core->platform->GetEnv("BA_VULKAN_RT_BOUNCE_FAIL").value_or("");
+  return fail;
+}
+
 }  // namespace
 
 void RendererVK::BeginBounceFrame_() {
@@ -78,6 +88,19 @@ void RendererVK::BeginBounceFrame_() {
   // As for reflections (see BeginReflectionFrame_).
   bool want = BounceWanted_() && HistoryTarget_() != nullptr;
   bool msaa = want && main_view_data()->camera_msaa_render_target.exists();
+  if (want && bounce_no_memory_) {
+    auto* target = HistoryTarget_();
+    VkSampleCountFlagBits samples =
+        msaa ? msaa_samples_ : VK_SAMPLE_COUNT_1_BIT;
+    if (static_cast<uint32_t>(target->physical_width()) == bounce_no_memory_w_
+        && static_cast<uint32_t>(target->physical_height())
+               == bounce_no_memory_h_
+        && samples == bounce_no_memory_samples_) {
+      want = false;
+    } else {
+      bounce_no_memory_ = false;
+    }
+  }
   bounce_active_ = want
                    && ReflectionSamplesSupported_(msaa ? msaa_samples_
                                                        : VK_SAMPLE_COUNT_1_BIT)
@@ -106,19 +129,57 @@ void RendererVK::EndBounceFrame_() {
   }
   // They start out undefined; the first trace sets their layouts.
   for (int i = 0; i < 2; i++) {
-    bounce_history_[i] =
-        CreateImage(w, h, 1, kReflectResultFormat, VK_IMAGE_USAGE_STORAGE_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT);
-    bounce_info_[i] =
-        CreateImage(w, h, 1, kReflectInfoFormat, VK_IMAGE_USAGE_STORAGE_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT);
-    bounce_blur_[i] =
-        CreateImage(w, h, 1, kReflectResultFormat, VK_IMAGE_USAGE_STORAGE_BIT,
-                    VK_IMAGE_ASPECT_COLOR_BIT);
+    for (auto [image, format] :
+         {std::pair{&bounce_history_[i], kReflectResultFormat},
+          std::pair{&bounce_info_[i], kReflectInfoFormat},
+          std::pair{&bounce_blur_[i], kReflectResultFormat}}) {
+      if (!CreateBounceImage_(image, w, h, format, VK_IMAGE_USAGE_STORAGE_BIT,
+                              VK_SAMPLE_COUNT_1_BIT)) {
+        return;
+      }
+    }
   }
   g_core->logging->Log(LogName::kBaGraphics, LogLevel::kDebug,
                        "Ray traced color bleeding: " + std::to_string(w) + "x"
                            + std::to_string(h) + ".");
+}
+
+auto RendererVK::CreateBounceImage_(ImageVK* image, uint32_t width,
+                                    uint32_t height, VkFormat format,
+                                    VkImageUsageFlags usage,
+                                    VkSampleCountFlagBits samples) -> bool {
+  // One failing is enough.
+  if (bounce_no_memory_) {
+    return false;
+  }
+  VkResult result = ForcedFailure() == "memory"
+                        ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                        : TryCreateImage(image, width, height, 1, format, usage,
+                                         VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+  if (result == VK_SUCCESS) {
+    return true;
+  }
+  // Frames in flight may still use the ones there are.
+  for (int i = 0; i < 2; i++) {
+    DestroyImageDeferred(&bounce_history_[i]);
+    DestroyImageDeferred(&bounce_info_[i]);
+    DestroyImageDeferred(&bounce_blur_[i]);
+  }
+  DestroyImageDeferred(&material_image_);
+  bounce_wrote_ = false;
+  bounce_no_memory_ = true;
+  bounce_no_memory_w_ = surface_need_w_;
+  bounce_no_memory_h_ = surface_need_h_;
+  bounce_no_memory_samples_ = surface_need_samples_;
+  g_core->logging->Log(
+      LogName::kBaGraphics, LogLevel::kWarning,
+      "Not enough memory for ray traced color bleeding at "
+          + std::to_string(surface_need_w_) + "x"
+          + std::to_string(surface_need_h_) + " (VkResult "
+          + std::to_string(result)
+          + "); it stays off until its setting, the resolution or MSAA"
+            " changes.");
+  return false;
 }
 
 void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
@@ -419,6 +480,16 @@ auto RendererVK::BouncePipelines_(bool multisampled) -> bool {
   if (bounce_layout_ == VK_NULL_HANDLE) {
     CreateBounceLayout_();
   }
+  auto fail = [&trace] {
+    trace.failed = true;
+    g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
+                         "Can't create a pipeline for ray traced color"
+                         " bleeding; it stays off.");
+    return false;
+  };
+  if (ForcedFailure() == "pipeline") {
+    return fail();
+  }
   bool ok = multisampled
                 ? CreateRayPipeline_(
                       "Ray traced color bleeding (MSAA)", kVkShaderBounceMsRgen,
@@ -443,10 +514,14 @@ auto RendererVK::BouncePipelines_(bool multisampled) -> bool {
   cinfo.stage.module = module;
   cinfo.stage.pName = "main";
   cinfo.layout = bounce_layout_;
-  BA_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cinfo,
-                                       nullptr,
-                                       &bounce_blur_pipelines_[variant]));
+  VkResult result =
+      vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cinfo, nullptr,
+                               &bounce_blur_pipelines_[variant]);
   vkDestroyShaderModule(device_, module, nullptr);
+  if (result != VK_SUCCESS) {
+    DestroyRayPipeline_(&trace);
+    return fail();
+  }
   return true;
 }
 

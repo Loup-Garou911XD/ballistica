@@ -37,7 +37,8 @@ Tested here: the extension path on both GPUs and on lavapipe
 Milestone 5 (ray tracing) is done: optional ray-traced shadows and
 ambient occlusion with `VK_KHR_ray_query`, each behind its own
 environment variable. See "Ray tracing" below. Smoothing over frames,
-ray-traced lights and ray-traced reflections came after it.
+ray-traced lights, ray-traced reflections and ray-traced color bleeding
+came after it.
 
 Verified on Linux (NVIDIA RTX 3050 Laptop, Mesa Intel Iris Xe also
 present), Vulkan 1.4 drivers, validation layers on, no validation
@@ -639,21 +640,24 @@ in the app config like the other graphics settings:
 | Occlusion Quality | `Ray Traced AO Quality` | Low, Medium, High | at once |
 | Ray-Traced Lights | `Ray Traced Lights` | on/off (off) | at once |
 | Ray-Traced Reflections | `Ray Traced Reflections` | on/off (off) | at once |
+| Ray-Traced Color Bleeding | `Ray Traced Color Bleeding` | on/off (off) | at once |
+| Color Bleeding Strength | `Ray Traced Color Bleeding Strength` | 0 to 3 (1) | at once |
+| Color Bleeding Range | `Ray Traced Color Bleeding Range` | 0.5 to 6 (2) | at once |
 | Temporal Smoothing | `Ray Traced Smoothing` | on/off (on) | at once |
 
 - The Renderer row shows in builds with Vulkan support; the rest only
   while running on Vulkan, the GPU row only with more than one usable
   device, and the ray tracing rows greyed out (with a note) on devices
-  without ray queries. The reflections row is also greyed out on
-  devices that have ray queries but not what reflections need. MSAA,
+  without ray queries. The reflections and color bleeding rows are also
+  greyed out on devices that have ray queries but not what those need. MSAA,
   vsync and max fps are the existing rows, shared with GL (see "MSAA"
   for Vulkan's).
 - The page learns what to show from `get_renderer_info()` (backend,
-  usable device names, the device in use, ray tracing and reflection
-  support), which reads the `GraphicsClientContext` the renderer fills
+  usable device names, the device in use, ray tracing, reflection and
+  color bleeding support), which reads the `GraphicsClientContext` the renderer fills
   in through new `Renderer` virtuals (`GetBackendName`,
   `GetDeviceNames`, `GetDeviceName`, `SupportsRayTracing`,
-  `SupportsRayTracedReflections`).
+  `SupportsRayTracedReflections`, `SupportsRayTracedColorBleeding`).
 - GPUs are stored by name rather than index, so a reordered device
   list doesn't switch them; a name that's no longer usable falls back
   to the automatic choice.
@@ -1141,6 +1145,59 @@ Known limits:
   first one's reflection.
 - Tested on one NVIDIA GPU only.
 
+### Ray traced color bleeding
+
+With "Ray Traced Color Bleeding" on, light bounces once off nearby
+surfaces and carries their color: shadows and corners fill with it, and
+lit surfaces turn slightly toward its hue. Off by default. Design, and
+where the result differs from it:
+`docs/superpowers/specs/2026-12-24-rt-color-bleeding-design.md`; code in
+`ray_bounce_vk.cc`, with the recorded images in `ray_surfaces_vk.cc`.
+
+- Needs what reflections need, plus five color attachments, and High or
+  Higher quality. Works with every other ray-traced effect off.
+- Record: opaque object draws write their surface (the target reflections
+  use) and a material (RGBA8: the color before ray traced shadow and
+  occlusion, and what those multiply it by).
+- Trace, at half the width and height: one ray per pixel (four without
+  history), cosine-weighted, no farther than the range. Hits are lit as
+  in reflections (`lit_hit.glsl`) and fade out toward the range. The
+  frame's lights (shields, blasts, flags, fuses) shine on hits whether
+  Ray Traced Lights is on or off, the first 64 of them.
+- Averaged over up to 16 frames (8 near hits that moved lately), then
+  smoothed between neighbors on the same surface by two compute passes.
+  The smoothed result never goes into the history.
+- Combine: a full-screen draw scales that up along edges and blends it
+  into the scene ahead of reflections. Shadows get back part of what was
+  taken away, never more: at any strength they stay no brighter than the
+  surface without a shadow. The rest keeps its brightness and only shifts
+  in hue.
+- If there's no memory for the images, one warning gets logged and it
+  stays off until its setting, the resolution or MSAA changes. If the
+  driver can't create a pipeline, it stays off.
+  `BA_VULKAN_RT_BOUNCE_FAIL=memory` or `=pipeline` forces either.
+- `BA_VULKAN_RT_COLOR_BLEEDING=0/1` overrides the setting, and the
+  `bounce` debug view shows the bounced light alone.
+- Memory at 1080p (computed, not measured): 63 MiB, or 32 on top of
+  reflections; with MSAA 4x 182 and 55. Freed when the setting goes off.
+
+GPU time per frame (RTX 3050 Laptop, release, 1080p window, Higher
+quality, shadows, occlusion at High and lights on):
+
+| | Off | On | Added |
+| --- | --- | --- | --- |
+| Quiet scene | 3.76 ms | 4.85 ms | 1.1 ms |
+| Quiet scene, reflections on | 4.59 ms | 5.79 ms | 1.2 ms |
+| Six characters fighting, reflections on | 8.26 ms | 9.95 ms | 1.7 ms |
+| The same with MSAA 4x | 9.47 ms | 10.83 ms | 1.4 ms |
+
+That's over the 1 ms the design aimed for, and accepted for now.
+
+Known limits: one bounce; no bounced light in reflections; smoke,
+sprites, shields' bubbles and the background neither give nor take it
+(shields' light does count); a blast's color comes and goes over a few
+frames; tested on one NVIDIA GPU only.
+
 ### Ideas for more ray-traced effects
 
 Shadow and occlusion rays only answer "is something in the way", which
@@ -1177,15 +1234,16 @@ texture slots that a shader looks up at a hit.
 5. Ray-traced reflections (done; see "Ray traced reflections"): shiny
    surfaces show the actual scene (characters, bombs, props) instead of
    a fixed cube map.
-6. One-bounce global illumination: light picks up color from nearby
+6. One-bounce global illumination (done; see "Ray traced color
+   bleeding"): light picks up color from nearby
    surfaces (a red character tints the floor under it, wood glows warm
    near a blast). The most expensive and needs real denoising, but
    changes the look the most.
 
 Next steps:
 
-- Idea 6 on the hit data and ray tracing pipeline that reflections use.
-  It needs its own design first.
+- Color bleeding under 1 ms: fewer traced pixels, or skipping areas with
+  nothing near.
 - Half-resolution reflection tracing with an edge-aware upscale in the
   combine. The replay doesn't need it, but views full of reflecting
   boxes would gain (see the costs above).
@@ -1220,5 +1278,5 @@ Seen on GL too while testing, so not treated as renderer bugs:
 4. Platforms: done here (see "Platforms"). Left: building and running
    on Windows and macOS, an Android app adapter and pre-rotation.
 5. Optional ray tracing: done (see "Ray tracing"), reflections
-   included. Next: one-bounce color bleeding, and half-resolution
-   reflections if their cost matters.
+   and color bleeding included. Next: half-resolution reflections if
+   their cost matters.

@@ -72,10 +72,15 @@ void RendererVK::EndSurfaceFrame_() {
     DestroyImageDeferred(image);
     if (want) {
       // It starts out undefined; the first rendering scope sets its layout.
-      *image = CreateImage(
-          w, h, 1, format,
-          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-          VK_IMAGE_ASPECT_COLOR_BIT, 1, samples);
+      constexpr VkImageUsageFlags kUsage =
+          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      if (!material_needed_) {
+        *image = CreateImage(w, h, 1, format, kUsage, VK_IMAGE_ASPECT_COLOR_BIT,
+                             1, samples);
+      } else if (!CreateBounceImage_(image, w, h, format, kUsage, samples)) {
+        // (If reflections need this too, they ask again next frame.)
+        return;
+      }
     }
     g_core->logging->Log(
         LogName::kBaGraphics, LogLevel::kDebug,
@@ -86,7 +91,8 @@ void RendererVK::EndSurfaceFrame_() {
                     : " freed."));
   };
   fit(&surface_image_, w != 0, kReflectSurfaceFormat);
-  fit(&material_image_, w != 0 && material_needed_, kMaterialFormat);
+  fit(&material_image_, w != 0 && material_needed_ && !bounce_no_memory_,
+      kMaterialFormat);
   surface_need_w_ = surface_need_h_ = 0;
   material_needed_ = false;
 }

@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 #: The tab's sections, in button order.
-_SECTIONS = ('Ray Tracing', 'Look', 'Display', 'Debug')
+_SECTIONS = ('Ray Tracing', 'Color Bleeding', 'Look', 'Display', 'Debug')
 
 #: Presets for the float settings (the Settings > Graphics sliders'
 #: ranges, which step by 0.05 for strengths and 0.25 for the radius),
@@ -22,6 +22,8 @@ _STRENGTHS = (0.0, 0.2, 0.4, 0.7, 1.0)
 _AO_STRENGTHS = (0.0, 0.35, 0.7, 0.85, 1.0)
 _SOFTNESSES = (0.0, 0.15, 0.3, 0.6, 1.0)
 _RADII = (0.5, 1.0, 1.5, 2.0, 3.0)
+_BLEEDING_STRENGTHS = (0.5, 1.0, 1.5, 2.0, 3.0)
+_BLEEDING_RANGES = (1.0, 2.0, 4.0, 6.0)
 
 #: Presets for the look controls (see _babase.set_renderer_look()), each
 #: including the default. Sun angles are in degrees.
@@ -51,6 +53,7 @@ _DEBUG_VIEWS = (
     ('light', 'Light'),
     ('lights', 'Lights'),
     ('reflections', 'Reflections'),
+    ('bounce', 'Bounce'),
 )
 
 # Layout, in virtual units.
@@ -119,15 +122,21 @@ class DevConsoleTabVulkan(DevConsoleTab):
         # Rows fill what's left below the strip, shrinking if the
         # console is short.
         self._y = sec_y - 10.0
-        nrows = {'Ray Tracing': 10, 'Look': 7, 'Display': 3, 'Debug': 2}[
-            self._section
-        ]
+        nrows = {
+            'Ray Tracing': 10,
+            'Color Bleeding': 3,
+            'Look': 7,
+            'Display': 3,
+            'Debug': 2,
+        }[self._section]
         self._row_height = max(
             24.0, min(_MAX_ROW_HEIGHT, (self._y - 6.0) / nrows)
         )
 
         if self._section == 'Ray Tracing':
             self._ray_tracing_rows(vulkan)
+        elif self._section == 'Color Bleeding':
+            self._color_bleeding_rows(vulkan)
         elif self._section == 'Look':
             self._look_rows(vulkan)
         elif self._section == 'Display':
@@ -221,6 +230,44 @@ class DevConsoleTabVulkan(DevConsoleTab):
             str(_babase.app.config.resolve(key)),
             partial(self.set_config, key),
             disabled=unsupported,
+        )
+
+    def _color_bleeding_rows(self, vulkan: bool) -> None:
+        cfg = _babase.app.config
+        unsupported = not (vulkan and self._info['ray_color_bleeding'])
+        key = 'Ray Traced Color Bleeding'
+        self._row(
+            'Color Bleeding',
+            ((False, 'Off'), (True, 'On')),
+            bool(cfg.resolve(key)),
+            partial(self.set_config, key),
+            disabled=unsupported,
+        )
+        for label, key, presets in (
+            (
+                'Strength',
+                'Ray Traced Color Bleeding Strength',
+                _BLEEDING_STRENGTHS,
+            ),
+            ('Range', 'Ray Traced Color Bleeding Range', _BLEEDING_RANGES),
+        ):
+            value = float(cfg.resolve(key))
+            self._row(
+                label,
+                tuple((p, f'{p:g}') for p in presets),
+                value,
+                partial(self.set_config, key),
+                disabled=unsupported,
+                match=lambda a, b: abs(a - b) < 0.02,
+                fallback=f'{value:.2f}',
+            )
+        self.text(
+            'Needs High or Higher graphics quality. The Bounce view under'
+            ' Debug shows the bounced light alone.',
+            pos=(_LABEL_X, self._y - 0.5 * self._row_height),
+            h_align='left',
+            scale=0.5,
+            style='faded',
         )
 
     def _look_rows(self, vulkan: bool) -> None:

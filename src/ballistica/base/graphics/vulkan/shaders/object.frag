@@ -565,7 +565,19 @@ void main() {
 #endif
   }
   c += vec4(pc.add.rgb * add_k, 0.0);
-  c -= vec4(textureProj(vignette_tex, v_screen).rgb * add_k, 0.0);
+  vec3 vignette = textureProj(vignette_tex, v_screen).rgb * add_k;
+  c -= vec4(vignette, 0.0);
+#ifdef RAY_BOUNCE
+  if (record) {
+    // As the picture has them: what the vignette leaves of the color, and
+    // the share of that which shadow and occlusion leave.
+    vec3 lit = max(out_material.rgb * out_material.a - vignette, vec3(0.0));
+    out_material.rgb = max(out_material.rgb - vignette, vec3(0.0));
+    out_material.a =
+        min(dot(lit, vec3(1.0)) / max(dot(out_material.rgb, vec3(1.0)), 1e-3),
+            1.0);
+  }
+#endif
 #ifdef RAY_REFLECT
   // The color target clamps what's below black before the trace's result
   // gets added, so the trace makes up for it. (What's above white needs

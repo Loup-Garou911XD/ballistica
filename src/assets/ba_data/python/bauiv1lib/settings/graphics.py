@@ -493,7 +493,7 @@ class GraphicsSettingsController(
             ray_bleeding_strength=snap_ray_value(
                 config.resolve('Ray Traced Color Bleeding Strength'),
                 0.0,
-                1.0,
+                3.0,
                 RAY_STRENGTH_INCREMENT,
             ),
             ray_bleeding_range=snap_ray_value(
@@ -799,7 +799,7 @@ class GraphicsSettingsController(
             gstate.slider_row(
                 lambda s: s.ray_bleeding_strength,
                 min_value=0.0,
-                max_value=1.0,
+                max_value=3.0,
                 increment=RAY_STRENGTH_INCREMENT,
                 as_percent=True,
                 label=lit('Color Bleeding Strength'),

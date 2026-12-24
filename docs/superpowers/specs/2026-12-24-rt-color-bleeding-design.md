@@ -1,6 +1,6 @@
 # Ray traced color bleeding (part B2)
 
-Status: design approved in sections, not implemented.
+Status: implemented. "As built" at the end lists what changed.
 
 Idea 6 in VULKAN.md: light bounces once off nearby surfaces and carries
 their color. Builds on the hit data and ray tracing pipeline from
@@ -41,7 +41,7 @@ their color. Builds on the hit data and ray tracing pipeline from
 | Row | Config key | Values | Default |
 | --- | --- | --- | --- |
 | Ray-Traced Color Bleeding | `Ray Traced Color Bleeding` | on/off | off |
-| Color Bleeding Strength | `Ray Traced Color Bleeding Strength` | 0 to 1 | 0.5 |
+| Color Bleeding Strength | `Ray Traced Color Bleeding Strength` | 0 to 3 | 1.0 |
 | Color Bleeding Range | `Ray Traced Color Bleeding Range` | 0.5 to 6 world units | 2.0 |
 
 - In Settings > Graphics and the dev console's Vulkan tab, applied at
@@ -64,12 +64,12 @@ with both off), strength `s` and bounced light `E`:
 - `E` is the average over a cosine-weighted hemisphere of what rays hit
   within the range: the hit's lit color, fading to 0 at the range. Misses
   are 0, so open places keep today's look.
-- Fill: adds `s * (1 - k) * c * E`, with `E` clamped to 1. The result
+- Fill: adds `(1 - k) * c * min(s * E, 1)`. The result
   can't be brighter than `c`, the surface with neither shadow nor
   occlusion.
 - Tint: moves the lit part, `k * c`, toward `E`'s hue at the same
   luminance, by `s` times the share of rays that hit something (weighted
-  by the same fade).
+  by the same fade), at most 1.
 - Both go out in one blend, `ONE, ONE_MINUS_SRC_ALPHA`, as reflections
   combine: alpha takes away what the tint replaces.
 
@@ -183,3 +183,17 @@ after each run.
 
 More than one bounce, bounced light in reflections, light from smoke or
 other transparent things, and using the neighbor smoothing on shadows.
+
+## As built
+
+- Strength goes to 3 and starts at 1. At the first defaults (0 to 1, 0.5)
+  the effect was hard to see. Capping the boosted light keeps filled
+  shadows no brighter than the unshadowed surface.
+- Smoothing is two 3x3 steps, 1 and 3 pixels apart, for every pixel,
+  instead of up to three wider ones by length of history. That took 1.5 ms
+  off a fight. The bounce view alone changes a little more between frames
+  (1.7% of pixels, against a goal of 1%); at half strength the picture
+  changed no more than with the effect off.
+- Both later passes skip pixels with no bounced light near them.
+- Cost: 1.1 to 1.7 ms at 1080p, over the 1 ms target. Accepted for now.
+  Timed in staged scenes, not the gameplay replay, which was lost.

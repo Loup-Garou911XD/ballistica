@@ -99,16 +99,18 @@ void main() {
   vec3 c = material.rgb;
   float k = material.a;
   float strength = pc.params.w;
-  vec3 fill = strength * (1.0 - k) * c * min(bounce.rgb, vec3(1.0));
+  // (However strong, a filled shadow stays no brighter than the surface
+  // without one.)
+  vec3 fill = (1.0 - k) * c * min(strength * bounce.rgb, vec3(1.0));
   vec3 lit = k * c;
   // The bounced light's hue, held off pure colors so dark channels don't
   // blow up, at the luminance the color has.
   float most = max(bounce.r, max(bounce.g, bounce.b));
   vec3 hue = mix(vec3(1.0), bounce.rgb / max(most, 1e-3), 0.75);
   vec3 turned = hue * (Luminance(lit) / max(Luminance(lit * hue), 1e-4));
-  vec3 m = mix(vec3(1.0), min(turned, vec3(2.0)), strength * bounce.a);
+  vec3 m = mix(vec3(1.0), min(turned, vec3(2.0)), min(strength * bounce.a, 1.0));
   // Blended this way, the lit color gets multiplied by m. (What the draw
-  // added on top and its vignette aren't recorded, and dim by `keep`.)
+  // added on top isn't recorded, and dims by `keep`.)
   float keep = min(1.0, min(m.r, min(m.g, m.b)));
   float share = 1.0;
 #ifdef MULTISAMPLE
