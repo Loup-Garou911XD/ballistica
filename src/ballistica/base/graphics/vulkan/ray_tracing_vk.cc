@@ -588,7 +588,7 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
   rf.count++;
 }
 
-void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
+void RendererVK::BuildRayStructures_() {
   RayFrameVK& rf = ray_frames_[frame_slot_];
   ray_instances_wanted_ = std::max(ray_instances_wanted_, rf.count);
   uint32_t count = std::min(rf.count, rf.capacity);
@@ -598,6 +598,8 @@ void RendererVK::BuildRayStructures_(VkCommandBuffer cmd) {
     assert(ray_builds_.empty());
     return;
   }
+  // (Asked for only now, so idle frames submit no upload commands.)
+  VkCommandBuffer cmd = UploadCommands();
   // An update may change everything about the instances (which meshes
   // they use included) except how many there are.
   bool refit =

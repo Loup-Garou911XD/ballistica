@@ -2799,7 +2799,7 @@ void RendererVK::EndFrame_() {
   if (ray_tracing_) {
     // Acceleration structures for what this frame drew, built ahead of
     // the frame's commands in the same submit.
-    BuildRayStructures_(UploadCommands());
+    BuildRayStructures_();
   }
 
   // Uploads go first, in the same submit.

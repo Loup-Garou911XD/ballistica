@@ -731,7 +731,7 @@ class RendererVK : public Renderer {
   void DestroyLightResources_();
   void DestroyRayMesh_(RayMeshVK* mesh);
   /// Frame end: build what's queued, into the upload commands.
-  void BuildRayStructures_(VkCommandBuffer cmd);
+  void BuildRayStructures_();
   /// Buffer usage for mesh data: with ray tracing on, it can also feed
   /// acceleration structure builds.
   auto MeshUsage_(VkBufferUsageFlags usage) const -> VkBufferUsageFlags {
