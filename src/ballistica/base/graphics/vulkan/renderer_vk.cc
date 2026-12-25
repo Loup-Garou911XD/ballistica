@@ -5194,6 +5194,8 @@ void RendererVK::GenerateCameraBufferBlurPasses() {
     material_ = m;
     dynamic_state_dirty_ = true;
     draw_target_ = dst;
+    // The draw covers all of it, so last frame's isn't loaded.
+    BeginRendering_(dst, true, false, nullptr, false);
     screen_mesh_->Draw(false);
     src = dst;
   }

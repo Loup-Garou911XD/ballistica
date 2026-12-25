@@ -386,6 +386,9 @@ figures are averages of alternating runs):
   its depth restarts from a clear. This measured as a wash on both
   desktop GPUs here but saves real bandwidth on tiled mobile GPUs.
 
+- Blur steps no longer load what their targets held; each draw covers
+  its whole target.
+
 Looked at and left alone:
 
 - Device-local mesh buffers with staging: VMA already places the
