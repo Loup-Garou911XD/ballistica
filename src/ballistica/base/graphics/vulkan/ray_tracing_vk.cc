@@ -265,13 +265,17 @@ auto RendererVK::CreateDeviceBuffer_(VkDeviceSize size,
   BA_VK_CHECK(vmaCreateBuffer(allocator_, &binfo, &ainfo, &out.buffer,
                               &out.allocation, nullptr));
   out.size = binfo.size;
+  out.address = BufferAddress_(out.buffer, usage);
   return out;
 }
 
-auto RendererVK::BufferAddress_(const BufferVK& buffer) const
+auto RendererVK::BufferAddress_(VkBuffer buffer, VkBufferUsageFlags usage) const
     -> VkDeviceAddress {
+  if (!(usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
+    return 0;
+  }
   VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-  info.buffer = buffer.buffer;
+  info.buffer = buffer;
   return vkGetBufferDeviceAddress(device_, &info);
 }
 
@@ -508,11 +512,11 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
     tri.sType =
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
     tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-    tri.vertexData.deviceAddress = BufferAddress_(*geometry.positions);
+    tri.vertexData.deviceAddress = geometry.positions->address;
     tri.vertexStride = geometry.stride;
     tri.maxVertex = geometry.vertex_count - 1;
     tri.indexType = geometry.index_type;
-    tri.indexData.deviceAddress = BufferAddress_(*geometry.indices);
+    tri.indexData.deviceAddress = geometry.indices->address;
     build.primitive_count = geometry.index_count / 3;
 
     VkAccelerationStructureBuildGeometryInfoKHR info{
@@ -620,8 +624,7 @@ void RendererVK::BuildRayStructures_() {
   tlas_geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
   tlas_geometry.geometry.instances.sType =
       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-  tlas_geometry.geometry.instances.data.deviceAddress =
-      BufferAddress_(rf.instances);
+  tlas_geometry.geometry.instances.data.deviceAddress = rf.instances.address;
   VkAccelerationStructureBuildGeometryInfoKHR tlas_info{
       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
   tlas_info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
@@ -652,8 +655,7 @@ void RendererVK::BuildRayStructures_() {
         total + total / 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
                                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
   }
-  VkDeviceAddress scratch =
-      AlignUp(BufferAddress_(rf.scratch), ray_scratch_alignment_);
+  VkDeviceAddress scratch = AlignUp(rf.scratch.address, ray_scratch_alignment_);
 
   if (!ray_builds_.empty()) {
     std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos(
@@ -805,7 +807,7 @@ auto RendererVK::CreateRayPipeline_(const char* label, const uint32_t* rgen,
                      VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
                          | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                      nullptr);
-  VkDeviceAddress address = BufferAddress_(sbt);
+  VkDeviceAddress address = sbt.address;
   VkDeviceAddress start = AlignUp(address, base_align);
   for (uint32_t g = 0; g < kGroups; g++) {
     memcpy(static_cast<uint8_t*>(sbt.mapped) + (start - address) + g * region,

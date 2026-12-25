@@ -187,6 +187,8 @@ class RendererVK : public Renderer {
     VmaAllocation allocation{};
     void* mapped{};
     VkDeviceSize size{};
+    /// For buffers made with SHADER_DEVICE_ADDRESS usage; 0 otherwise.
+    VkDeviceAddress address{};
   };
 
   /// A ray tracing pipeline and its shader binding table. Groups: ray
@@ -743,7 +745,9 @@ class RendererVK : public Renderer {
       | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
   auto CreateDeviceBuffer_(VkDeviceSize size, VkBufferUsageFlags usage)
       -> BufferVK;
-  auto BufferAddress_(const BufferVK& buffer) const -> VkDeviceAddress;
+  /// The device address for a new buffer with this usage, or 0.
+  auto BufferAddress_(VkBuffer buffer, VkBufferUsageFlags usage) const
+      -> VkDeviceAddress;
   void ComputeSunDirection_(float* out) const;
   void DestroyAccelerationStructure_(VkAccelerationStructureKHR handle);
   auto GetPipeline_(uint64_t key, Program program, VertexLayout layout,

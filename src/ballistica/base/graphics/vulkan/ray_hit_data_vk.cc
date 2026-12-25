@@ -291,11 +291,10 @@ void RendererVK::FillRayInstanceRow_(const RayGeometryVK& geometry, bool moving,
   static_assert(offsetof(RayInstanceGPU, reflect) == 144);
   static_assert(sizeof(RayInstanceGPU) == 160);
   *row = RayInstanceGPU{};
-  row->positions = BufferAddress_(*geometry.positions);
-  row->uvs = geometry.has_uvs && geometry.uvs != nullptr
-                 ? BufferAddress_(*geometry.uvs)
-                 : row->positions;
-  row->indices = BufferAddress_(*geometry.indices);
+  row->positions = geometry.positions->address;
+  row->uvs = geometry.has_uvs && geometry.uvs != nullptr ? geometry.uvs->address
+                                                         : row->positions;
+  row->indices = geometry.indices->address;
   row->position_stride = static_cast<uint32_t>(geometry.stride);
   row->normal_offset = static_cast<uint32_t>(geometry.normal_offset);
   row->uv_stride = static_cast<uint32_t>(geometry.uv_stride);

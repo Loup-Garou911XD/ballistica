@@ -2134,6 +2134,7 @@ auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
   BA_VK_CHECK(vmaCreateBuffer(allocator_, &binfo, &ainfo, &out.buffer,
                               &out.allocation, &info));
   out.mapped = info.pMappedData;
+  out.address = BufferAddress_(out.buffer, usage);
   if (data != nullptr && size > 0) {
     memcpy(out.mapped, data, size);
     vmaFlushAllocation(allocator_, out.allocation, 0, size);
