@@ -21,6 +21,8 @@
 #include "object_material.glsl"
 #include "reflect_payload.glsl"
 #include "reflect_surface.glsl"
+#define TILES_ACCESS readonly
+#include "reflect_tiles.glsl"
 
 // Keep in step with ReflectTracePush in ray_reflections_vk.cc.
 layout(push_constant) uniform Push {
@@ -45,6 +47,7 @@ layout(push_constant) uniform Push {
   vec4 prev_cam_pos;
   // How it should look (see RenderLook): x scales the strength of
   // reflections, y is kFaceOnStrength for powerups, z scales kRoughness.
+  // (w is for reflect_tiles.comp.)
   vec4 look;
 } pc;
 
@@ -107,7 +110,7 @@ bool Reflects(vec4 weight) {
 // of each pair counts, so edges where something else begins don't;
 // neighbors off the screen or without a reflecting surface don't either.
 float NormalStep(ivec2 p, vec3 n) {
-  ivec2 size = ivec2(gl_LaunchSizeEXT.xy);
+  ivec2 size = imageSize(add_img);
   float widest = 0.0;
   for (int axis = 0; axis < 2; axis++) {
     ivec2 d = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
@@ -237,7 +240,7 @@ bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
     return false;
   }
   float expected = distance(prev, pc.prev_cam_pos.xyz);
-  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  ivec2 last = imageSize(add_img) - 1;
   // Blended from the pixels around the point, as in object.frag: the
   // nearest one alone would leave reflections stuck to the screen while
   // the camera moves slowly.
@@ -324,15 +327,22 @@ void WriteAdd(ivec2 p, vec4 add) {
   imageStore(add_img, p, Finite(add) ? min(add, vec4(65504.0)) : vec4(0.0));
 }
 
-// A pixel that adds `add` and leaves no history.
+// A pixel that adds `add` and leaves no history (ReadHistory goes by the
+// info alone).
 void WritePlain(ivec2 p, vec4 add) {
   WriteAdd(p, add);
-  imageStore(history_out, p, vec4(0.0));
   imageStore(info_out, p, uvec4(0u));
 }
 
 void main() {
-  ivec2 p = ivec2(gl_LaunchIDEXT.xy);
+  // Only listed tiles get traced, one below the other. They may stick out of
+  // the target.
+  uint tile = tiles[gl_LaunchIDEXT.y / uint(kTileSize)];
+  ivec2 p = kTileSize * ivec2(tile & 0xFFFFu, tile >> 16)
+            + ivec2(gl_LaunchIDEXT.x, gl_LaunchIDEXT.y % uint(kTileSize));
+  if (any(greaterThanEqual(p, imageSize(add_img)))) {
+    return;
+  }
   int flags = int(pc.params.z);
   int s = 0;
   vec4 weight = FETCH(weight_tex, p, 0);

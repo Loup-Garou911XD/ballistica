@@ -588,6 +588,7 @@ auto RendererVK::BounceCombinePipeline_(VkFormat color_format,
   // Drawn as the reflection combine is, but for the layout and depth.
   VkPipeline pipeline = CreateCombinePipeline_(
       color_format, VK_FORMAT_UNDEFINED, samples, false, overwrite,
+      bounce_combine_vert_,
       samples != VK_SAMPLE_COUNT_1_BIT ? bounce_combine_ms_frag_
                                        : bounce_combine_frag_,
       bounce_layout_);

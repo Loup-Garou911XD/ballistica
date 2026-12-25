@@ -67,12 +67,14 @@ namespace ballistica::base {
   X(vkCmdDispatch)                \
   X(vkCmdDraw)                    \
   X(vkCmdDrawIndexed)             \
+  X(vkCmdDrawIndirect)            \
   X(vkCmdEndRendering)            \
   X(vkCmdPipelineBarrier2)        \
   X(vkCmdPushConstants)           \
   X(vkCmdResetQueryPool)          \
   X(vkCmdSetScissor)              \
   X(vkCmdSetViewport)             \
+  X(vkCmdUpdateBuffer)            \
   X(vkCreateBuffer)               \
   X(vkCreateCommandPool)          \
   X(vkCreateComputePipelines)     \
@@ -121,6 +123,7 @@ namespace ballistica::base {
 // Loaded for our device only when VK_KHR_ray_tracing_pipeline is enabled
 // on it (see LoadVulkanRayTracingPipelineFunctions); null otherwise.
 #define BA_VK_RAY_PIPELINE_FUNCTIONS(X) \
+  X(vkCmdTraceRaysIndirectKHR)          \
   X(vkCmdTraceRaysKHR)                  \
   X(vkCreateRayTracingPipelinesKHR)     \
   X(vkGetRayTracingShaderGroupHandlesKHR)

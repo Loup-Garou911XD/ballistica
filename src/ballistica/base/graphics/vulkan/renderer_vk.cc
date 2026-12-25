@@ -1117,6 +1117,7 @@ RendererVK::~RendererVK() {
     vkDestroyShaderModule(device_, colorize_bounce_frags_[i], nullptr);
   }
   vkDestroyShaderModule(device_, reflect_combine_vert_, nullptr);
+  vkDestroyShaderModule(device_, bounce_combine_vert_, nullptr);
   vkDestroyShaderModule(device_, bounce_combine_frag_, nullptr);
   vkDestroyShaderModule(device_, bounce_combine_ms_frag_, nullptr);
   vkDestroyShaderModule(device_, reflect_combine_frag_, nullptr);
@@ -1533,6 +1534,7 @@ void RendererVK::CreateDevice_() {
       f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
       f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
       rtp.rayTracingPipeline = VK_TRUE;
+      rtp.rayTracingPipelineTraceRaysIndirect = VK_TRUE;
       rq.pNext = &rtp;
     }
   }
@@ -1988,6 +1990,8 @@ void RendererVK::CreatePipelineObjects_() {
       colorize_reflect_frag_ = make_module(
           kVkShaderColorizeReflectFrag, sizeof(kVkShaderColorizeReflectFrag));
       if (bounce_supported_) {
+        bounce_combine_vert_ = make_module(kVkShaderBounceCombineVert,
+                                           sizeof(kVkShaderBounceCombineVert));
         bounce_combine_frag_ = make_module(kVkShaderBounceCombineFrag,
                                            sizeof(kVkShaderBounceCombineFrag));
         bounce_combine_ms_frag_ = make_module(
@@ -3821,6 +3825,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       && (material_.texture_slots[kReflectionSlot] != 0
           || material_.sets[kReflectionSlot] == white_cube_set_);
   if (reflect_trace) {
+    reflect_drawn_ = true;
     NoteSurfaceView_();
   }
   uint64_t key = PipelineKey(
@@ -5080,7 +5085,9 @@ void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   // and the others come from the draws.
   bool bounce = materials_cleared_
                 && (debug_view_ == 0 || debug_view_ == kDebugViewBounce);
-  bool reflect = reflect_cleared_ && debug_view_ != kDebugViewBounce;
+  bool reflect = reflect_cleared_
+                 && (reflect_drawn_ || debug_view_ == kDebugViewReflections)
+                 && debug_view_ != kDebugViewBounce;
   // Later scopes on the target go without the targets.
   surfaces_used_ = true;
   auto* target = static_cast<RenderTargetVK*>(HistoryTarget_());
@@ -5102,11 +5109,12 @@ void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   // Back to drawing into the camera target, where the transparent
   // passes carry on, starting with the traced reflections.
   BeginRendering_(target, false, false, nullptr, false);
-  GPUMark_("world late");
   if (reflect) {
+    GPUMark_("reflect combine");
     CombineReflections_(target->color_image()->format, depth->format,
                         target->samples());
   }
+  GPUMark_("world late");
 }
 
 void RendererVK::FlipCullFace() {

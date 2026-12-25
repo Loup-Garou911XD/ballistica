@@ -850,11 +850,13 @@ class RendererVK : public Renderer {
                               VkSampleCountFlagBits samples, bool overwrite)
       -> VkPipeline;
   void DestroyBounceResources_();
-  /// A pipeline drawing one triangle over the target's color, dimming it by
-  /// the output's alpha, or replacing it with `overwrite`.
+  /// A pipeline drawing over the target's color without vertex input (or
+  /// with the listed tiles, for the reflections' vertex shader), dimming it
+  /// by the output's alpha, or replacing it with `overwrite`.
   auto CreateCombinePipeline_(VkFormat color_format, VkFormat depth_format,
                               VkSampleCountFlagBits samples, bool history,
-                              bool overwrite, VkShaderModule frag,
+                              bool overwrite, VkShaderModule vert,
+                              VkShaderModule frag,
                               VkPipelineLayout layout) -> VkPipeline;
   // Ray traced reflections (ray_reflections_vk.cc).
   void DestroyReflectionResources_();
@@ -885,6 +887,11 @@ class RendererVK : public Renderer {
   /// when first asked for; null if the driver can't (which gets logged
   /// once).
   auto ReflectionPipeline_(bool multisampled) -> VkPipeline;
+  auto CreateTilePipeline_(bool multisampled) -> bool;
+  void BufferBarrier_(const BufferVK& buffer, VkPipelineStageFlags2 src_stages,
+                      VkAccessFlags2 src_access,
+                      VkPipelineStageFlags2 dst_stages,
+                      VkAccessFlags2 dst_access);
   /// The descriptor sets and layout both share.
   void CreateReflectionLayout_();
   void DestroyReflectionPipelines_();
@@ -1265,6 +1272,7 @@ class RendererVK : public Renderer {
     bool failed{};
   };
   BouncePipelinesVK bounce_pipelines_[2];
+  VkShaderModule bounce_combine_vert_{};
   VkShaderModule bounce_combine_frag_{};
   VkShaderModule bounce_combine_ms_frag_{};
   // Ray traced reflections; see ray_reflections_vk.cc.
@@ -1274,6 +1282,8 @@ class RendererVK : public Renderer {
   bool reflect_cleared_{};
   /// The current rendering scope has the reflection targets.
   bool reflect_scope_{};
+  /// Something drew into the weight target this frame.
+  bool reflect_drawn_{};
   /// Per pixel: weight (rgb) and reflection type and cube map slot (a);
   /// see shaders/reflect_surface.glsl. Multisampled like the camera target.
   ImageVK reflect_weight_;
@@ -1306,6 +1316,13 @@ class RendererVK : public Renderer {
   VkPipelineLayout reflect_layout_{};
   /// The second reads multisampled targets. See ReflectionPipeline_.
   RayPipelineVK reflect_pipelines_[2];
+  /// Finds the tiles to trace; same.
+  VkPipeline reflect_tile_pipelines_[2]{};
+  /// The tiles to trace and combine, with the indirect commands for both,
+  /// and where each info image holds something (see
+  /// shaders/reflect_tiles.glsl). New ones hold nothing yet.
+  BufferVK reflect_tiles_;
+  bool reflect_tiles_new_{};
   /// kObjectRayShadows and/or kObjectRayAO.
   uint32_t ray_features_{};
   RayTracingSettings ray_settings_;

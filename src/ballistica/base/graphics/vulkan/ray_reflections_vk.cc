@@ -115,14 +115,39 @@ auto TraceDebugFlags(int debug_view) -> int {
 /// The trace's own set (reflect.rgen's set 0): 0 to 2 the weight, surface
 /// and depth to read, 3 the result to write, 4 the frame's lights, 5 its
 /// motion matrices, 6 and 7 last frame's history and its info, 8 and 9
-/// this frame's.
-constexpr uint32_t kTraceBindings = 10;
+/// this frame's, 10 the tiles to cover.
+/// 10 the tiles to trace.
+constexpr uint32_t kTraceBindings = 11;
 
 auto TraceBindingType(uint32_t binding) -> VkDescriptorType {
   return binding < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-         : binding == 4 || binding == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                                        : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+         : binding == 4 || binding == 5 || binding == 10
+             ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+             : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
+
+/// Ray generation's, and what lists the tiles for it.
+constexpr VkShaderStageFlags kTraceShaders =
+    VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT;
+constexpr VkPipelineStageFlags2 kTraceStages =
+    kRayStage | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+/// Pixels a tile spans each way (see shaders/reflect_tiles.glsl).
+constexpr uint32_t kTileSize = 8;
+
+/// The start of the tile buffer: what the trace and the combine's draw
+/// take from it. The listed tiles come right after.
+struct ReflectTilesHeader {
+  VkTraceRaysIndirectCommandKHR trace{kTileSize, 0, 1};
+  uint32_t unused{};
+  VkDrawIndirectCommand draw{6, 0, 0, 0};
+};
+static_assert(offsetof(ReflectTilesHeader, draw) == 16);
+static_assert(sizeof(ReflectTilesHeader) == 32);
+
+/// reflect_tiles.comp's flags, besides which info image gets written.
+constexpr int kTilesReset = 2;
+constexpr int kTilesAll = 4;
 
 }  // namespace
 
@@ -142,7 +167,7 @@ auto RendererVK::ReflectionTypeForName_(const std::string& name) -> uint8_t {
 }
 
 void RendererVK::BeginReflectionFrame_() {
-  reflect_cleared_ = reflect_scope_ = false;
+  reflect_cleared_ = reflect_scope_ = reflect_drawn_ = false;
   // Only last frame's results are history, not older ones.
   reflect_history_valid_ = reflect_wrote_ && view_prev_set_;
   reflect_wrote_ = false;
@@ -216,6 +241,7 @@ void RendererVK::EndReflectionFrame_() {
   }
   reflect_wrote_ = false;
   DestroyImageDeferred(&reflect_add_);
+  DestroyBufferDeferred(&reflect_tiles_);
   FreeTextureSetDeferred(reflect_add_set_);
   reflect_add_set_ = VK_NULL_HANDLE;
   if (w == 0) {
@@ -239,6 +265,14 @@ void RendererVK::EndReflectionFrame_() {
   }
   reflect_add_ = CreateImage(w, h, 1, kReflectResultFormat, storage_usage,
                              VK_IMAGE_ASPECT_COLOR_BIT);
+  reflect_tiles_ = CreateDeviceBuffer_(
+      sizeof(ReflectTilesHeader)
+          + 2 * sizeof(uint32_t) * ((w + kTileSize - 1) / kTileSize)
+                * ((h + kTileSize - 1) / kTileSize),
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+          | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+          | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+  reflect_tiles_new_ = true;
   reflect_add_set_ = AllocateTextureSet(
       reflect_add_.view, GetSampler(TextureWrapping::kClamp,
                                     TextureWrapping::kClamp, false, false));
@@ -268,11 +302,11 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   const ImageVK& info_in = reflect_info_[reflect_history_write_ ^ 1];
   const ImageVK& history_out = reflect_history_[reflect_history_write_];
   const ImageVK& info_out = reflect_info_[reflect_history_write_];
-  VkImageView views[kTraceBindings]{reflect_weight_.view, surface_image_.view,
-                                    depth->view,          reflect_add_.view,
-                                    VK_NULL_HANDLE,       VK_NULL_HANDLE,
-                                    history_in.view,      info_in.view,
-                                    history_out.view,     info_out.view};
+  VkImageView views[kTraceBindings]{
+      reflect_weight_.view, surface_image_.view, depth->view,
+      reflect_add_.view,    VK_NULL_HANDLE,      VK_NULL_HANDLE,
+      history_in.view,      info_in.view,        history_out.view,
+      info_out.view,        VK_NULL_HANDLE};
   VkSampler sampler = GetSampler(TextureWrapping::kClamp,
                                  TextureWrapping::kClamp, false, false);
   const FrameResources& frame = frames_[frame_slot_];
@@ -287,8 +321,10 @@ void RendererVK::TraceReflections_(ImageVK* depth,
     writes[i].descriptorType = TraceBindingType(i);
     switch (writes[i].descriptorType) {
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-        buffers[i] = {i == 4 ? frame.lights.buffer : frame.motion.buffer, 0,
-                      VK_WHOLE_SIZE};
+        buffers[i] = {i == 4   ? frame.lights.buffer
+                      : i == 5 ? frame.motion.buffer
+                               : reflect_tiles_.buffer,
+                      0, VK_WHOLE_SIZE};
         writes[i].pBufferInfo = &buffers[i];
         break;
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
@@ -314,7 +350,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
     before.push_back(Barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT,
                              image->layout, kRead,
                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             kColorAccess, kRayStage, kSampled));
+                             kColorAccess, kTraceStages, kSampled));
     image->layout = kRead;
   }
   before.push_back(
@@ -341,7 +377,22 @@ void RendererVK::TraceReflections_(ImageVK* depth,
       image->layout = VK_IMAGE_LAYOUT_GENERAL;
     }
   }
-  GPUMark_("reflect trace");
+  GPUMark_("reflect tiles");
+  // The tile list starts over, once last frame is done with it.
+  constexpr VkPipelineStageFlags2 kTileUsers =
+      kTraceStages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+      | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+  BufferBarrier_(reflect_tiles_, kTileUsers, VK_ACCESS_2_NONE,
+                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
+  ReflectTilesHeader header;
+  vkCmdUpdateBuffer(cmd_, reflect_tiles_.buffer, 0, sizeof(header), &header);
+  BufferBarrier_(
+      reflect_tiles_, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | kTraceStages,
+      VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+          | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
   Barriers(cmd_, before);
 
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
@@ -390,12 +441,35 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   push.look[0] = look_.shininess;
   push.look[1] = look_.powerup_shine;
   push.look[2] = look_.blur;
-  vkCmdPushConstants(cmd_, reflect_layout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
-                     sizeof(push), &push);
+  bool all_tiles =
+      (TraceDebugFlags(debug_view_) & (kTraceDebugWeight | kTraceDebugResult))
+      != 0;
+  push.look[3] = static_cast<float>(reflect_history_write_
+                                    | (reflect_tiles_new_ ? kTilesReset : 0)
+                                    | (all_tiles ? kTilesAll : 0));
+  reflect_tiles_new_ = false;
+  vkCmdPushConstants(cmd_, reflect_layout_, kTraceShaders, 0, sizeof(push),
+                     &push);
+
+  // Find the tiles with something to do.
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    reflect_tile_pipelines_[multisampled ? 1 : 0]);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, reflect_layout_,
+                          0, 1, sets, 0, nullptr);
+  constexpr uint32_t kGroup = 8 * kTileSize;
+  vkCmdDispatch(cmd_, (reflect_add_.width + kGroup - 1) / kGroup,
+                (reflect_add_.height + kGroup - 1) / kGroup, 1);
+  BufferBarrier_(reflect_tiles_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, kTileUsers,
+                 VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+                     | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT
+                     | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+  GPUMark_("reflect trace");
+
   const VkStridedDeviceAddressRegionKHR* regions =
       reflect_pipelines_[multisampled ? 1 : 0].regions;
-  vkCmdTraceRaysKHR(cmd_, &regions[0], &regions[1], &regions[2], &regions[3],
-                    reflect_add_.width, reflect_add_.height, 1);
+  vkCmdTraceRaysIndirectKHR(cmd_, &regions[0], &regions[1], &regions[2],
+                            &regions[3], BufferAddress_(reflect_tiles_));
   reflect_wrote_ = true;
   reflect_history_write_ ^= 1;
 
@@ -444,7 +518,20 @@ void RendererVK::CombineReflections_(VkFormat color_format,
                             0, nullptr);
     bound_sets_[kColorSlot] = reflect_add_set_;
   }
-  vkCmdDraw(cmd_, 3, 1, 0, 0);
+  // From tiles to clip space, across the viewport.
+  float w = viewport_rect_.width();
+  float h = viewport_rect_.height();
+  float to_clip[4]{2.0f * kTileSize / w, 2.0f * kTileSize / h,
+                   -2.0f * viewport_rect_.l / w - 1.0f,
+                   -2.0f * viewport_rect_.b / h - 1.0f};
+  vkCmdPushConstants(cmd_, pipeline_layout_,
+                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                     0, sizeof(to_clip), to_clip);
+  VkDeviceSize list = sizeof(ReflectTilesHeader);
+  vkCmdBindVertexBuffers(cmd_, 0, 1, &reflect_tiles_.buffer, &list);
+  bound_vertex_buffers_[0] = VK_NULL_HANDLE;
+  vkCmdDrawIndirect(cmd_, reflect_tiles_.buffer,
+                    offsetof(ReflectTilesHeader, draw), 1, 0);
   stats()->draw_calls++;
 }
 
@@ -465,19 +552,28 @@ auto RendererVK::ReflectCombinePipeline_(VkFormat color_format,
   }
   VkPipeline pipeline = CreateCombinePipeline_(
       color_format, depth_format, samples, history, overwrite,
-      reflect_combine_frag_, pipeline_layout_);
+      reflect_combine_vert_, reflect_combine_frag_, pipeline_layout_);
   pipelines_[key] = pipeline;
   return pipeline;
 }
 
-auto RendererVK::CreateCombinePipeline_(VkFormat color_format,
-                                        VkFormat depth_format,
-                                        VkSampleCountFlagBits samples,
-                                        bool history, bool overwrite,
-                                        VkShaderModule frag,
-                                        VkPipelineLayout layout) -> VkPipeline {
+auto RendererVK::CreateCombinePipeline_(
+    VkFormat color_format, VkFormat depth_format, VkSampleCountFlagBits samples,
+    bool history, bool overwrite, VkShaderModule vert, VkShaderModule frag,
+    VkPipelineLayout layout) -> VkPipeline {
   VkPipelineVertexInputStateCreateInfo vinput{
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  // Reflections' only draws the tiles in a list, one per instance.
+  VkVertexInputBindingDescription tile_binding{0, sizeof(uint32_t),
+                                               VK_VERTEX_INPUT_RATE_INSTANCE};
+  VkVertexInputAttributeDescription tile_attribute{0, 0, VK_FORMAT_R16G16_UINT,
+                                                   0};
+  if (vert == reflect_combine_vert_) {
+    vinput.vertexBindingDescriptionCount = 1;
+    vinput.pVertexBindingDescriptions = &tile_binding;
+    vinput.vertexAttributeDescriptionCount = 1;
+    vinput.pVertexAttributeDescriptions = &tile_attribute;
+  }
   VkPipelineInputAssemblyStateCreateInfo assembly{
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
   assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -522,7 +618,7 @@ auto RendererVK::CreateCombinePipeline_(VkFormat color_format,
   stages[0].sType = stages[1].sType =
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  stages[0].module = reflect_combine_vert_;
+  stages[0].module = vert;
   stages[0].pName = "main";
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
   stages[1].module = frag;
@@ -564,7 +660,7 @@ void RendererVK::CreateReflectionLayout_() {
     bindings[b].binding = b;
     bindings[b].descriptorType = TraceBindingType(b);
     bindings[b].descriptorCount = 1;
-    bindings[b].stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    bindings[b].stageFlags = kTraceShaders;
     for (auto& size : psizes) {
       if (size.type == bindings[b].descriptorType) {
         size.descriptorCount += kFramesInFlight;
@@ -596,8 +692,8 @@ void RendererVK::CreateReflectionLayout_() {
                                    bindless_layout_};
   // What the device was checked for (see PickPhysicalDevice_).
   static_assert(sizeof(ReflectTracePush) <= sizeof(PushConstants));
-  VkPushConstantRange range{VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
-                            sizeof(ReflectTracePush)};
+  static_assert(offsetof(ReflectTracePush, look) + 3 * sizeof(float) == 236);
+  VkPushConstantRange range{kTraceShaders, 0, sizeof(ReflectTracePush)};
   VkPipelineLayoutCreateInfo plinfo{
       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   plinfo.setLayoutCount = 3;
@@ -629,7 +725,62 @@ auto RendererVK::ReflectionPipeline_(bool multisampled) -> VkPipeline {
                        sizeof(kVkShaderReflectRgen), reflect_layout_,
                        &pipeline);
   }
+  if (pipeline.pipeline != VK_NULL_HANDLE
+      && !CreateTilePipeline_(multisampled)) {
+    DestroyRayPipeline_(&pipeline);
+    pipeline.failed = true;
+  }
   return pipeline.pipeline;
+}
+
+auto RendererVK::CreateTilePipeline_(bool multisampled) -> bool {
+  VkShaderModuleCreateInfo minfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  minfo.codeSize = multisampled ? sizeof(kVkShaderReflectMsTilesComp)
+                                : sizeof(kVkShaderReflectTilesComp);
+  minfo.pCode =
+      multisampled ? kVkShaderReflectMsTilesComp : kVkShaderReflectTilesComp;
+  VkShaderModule module{};
+  BA_VK_CHECK(vkCreateShaderModule(device_, &minfo, nullptr, &module));
+  VkComputePipelineCreateInfo cinfo{
+      VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  cinfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+  cinfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  cinfo.stage.module = module;
+  cinfo.stage.pName = "main";
+  cinfo.layout = reflect_layout_;
+  VkPipeline* out = &reflect_tile_pipelines_[multisampled ? 1 : 0];
+  VkResult result = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cinfo,
+                                             nullptr, out);
+  vkDestroyShaderModule(device_, module, nullptr);
+  if (result != VK_SUCCESS) {
+    *out = VK_NULL_HANDLE;
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kWarning,
+        std::string(
+            "Ray traced reflections: can't create their tile pipeline (")
+            + VkResultName(result) + "); leaving them off in this mode.");
+    return false;
+  }
+  return true;
+}
+
+void RendererVK::BufferBarrier_(const BufferVK& buffer,
+                                VkPipelineStageFlags2 src_stages,
+                                VkAccessFlags2 src_access,
+                                VkPipelineStageFlags2 dst_stages,
+                                VkAccessFlags2 dst_access) {
+  VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+  b.srcStageMask = src_stages;
+  b.srcAccessMask = src_access;
+  b.dstStageMask = dst_stages;
+  b.dstAccessMask = dst_access;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.buffer = buffer.buffer;
+  b.size = VK_WHOLE_SIZE;
+  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  dep.bufferMemoryBarrierCount = 1;
+  dep.pBufferMemoryBarriers = &b;
+  vkCmdPipelineBarrier2(cmd_, &dep);
 }
 
 void RendererVK::DestroyReflectionResources_() {
@@ -639,6 +790,7 @@ void RendererVK::DestroyReflectionResources_() {
     DestroyImageNow(&reflect_info_[i]);
   }
   DestroyImageNow(&reflect_add_);
+  DestroyBufferNow(&reflect_tiles_);
   DestroyReflectionPipelines_();
 }
 
@@ -647,6 +799,10 @@ void RendererVK::DestroyReflectionPipelines_() {
     DestroyRayPipeline_(&pipeline);
   }
   // (Destroying null handles does nothing.)
+  for (auto& pipeline : reflect_tile_pipelines_) {
+    vkDestroyPipeline(device_, pipeline, nullptr);
+    pipeline = VK_NULL_HANDLE;
+  }
   vkDestroyPipelineLayout(device_, reflect_layout_, nullptr);
   vkDestroyDescriptorPool(device_, reflect_pool_, nullptr);
   vkDestroyDescriptorSetLayout(device_, reflect_set_layout_, nullptr);

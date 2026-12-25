@@ -164,7 +164,8 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
     return strcmp(e.extensionName, kReflectionExtension) == 0;
   });
   reflections_supported_ =
-      has_pipeline_ext && rtp.rayTracingPipeline && f12.runtimeDescriptorArray
+      has_pipeline_ext && rtp.rayTracingPipeline
+      && rtp.rayTracingPipelineTraceRaysIndirect && f12.runtimeDescriptorArray
       && f12.shaderSampledImageArrayNonUniformIndexing
       && f12.descriptorBindingPartiallyBound
       && f12.descriptorBindingSampledImageUpdateAfterBind
