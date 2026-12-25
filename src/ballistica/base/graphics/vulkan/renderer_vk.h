@@ -885,6 +885,11 @@ class RendererVK : public Renderer {
   /// Order a new rendering scope's use of an attachment that stays in
   /// its layout (multisampled ones) after the previous scope's.
   void AttachmentBarrier_(ImageVK* image);
+  /// While gather_barriers_ is on, the frame's Transition and
+  /// AttachmentBarrier_ calls collect here, to be recorded in one go. An
+  /// image can be in there only once.
+  void GatherBarrier_(const VkImageMemoryBarrier2& barrier);
+  void RecordGatheredBarriers_();
   /// Fill in msaa_sample_counts_.
   void FindMSAASampleCounts_();
   auto TextureSet_(const TextureAsset* t) -> VkDescriptorSet;
@@ -1395,6 +1400,10 @@ class RendererVK : public Renderer {
   /// The pass whose commands are being processed.
   const RenderPass* pass_{};
   bool rendering_active_{};
+  /// See GatherBarrier_.
+  bool gather_barriers_{};
+  VkImageMemoryBarrier2 gathered_barriers_[8]{};
+  uint32_t gathered_barrier_count_{};
   // What's bound in this frame's command buffer, to skip rebinding.
   static constexpr uint64_t kNoPipeline = UINT64_MAX;
   uint64_t bound_pipeline_key_{kNoPipeline};

@@ -223,13 +223,13 @@ static void LayoutUse(VkImageLayout layout, VkPipelineStageFlags2* stages,
   }
 }
 
-/// Record a layout change for part of an image, waiting only on the
-/// work that used it in the old layout. The new layout's use can take in
-/// more stages (with the same accesses).
-static void ImageBarrier(VkCommandBuffer cmd, VkImage image,
-                         const VkImageSubresourceRange& range,
-                         VkImageLayout from, VkImageLayout to,
-                         VkPipelineStageFlags2 more_stages = 0) {
+/// A layout change for part of an image, waiting only on the work that
+/// used it in the old layout. The new layout's use can take in more
+/// stages (with the same accesses).
+static auto LayoutBarrier(VkImage image, const VkImageSubresourceRange& range,
+                          VkImageLayout from, VkImageLayout to,
+                          VkPipelineStageFlags2 more_stages = 0)
+    -> VkImageMemoryBarrier2 {
   VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
   LayoutUse(to, &b.dstStageMask, &b.dstAccessMask);
   b.dstStageMask |= more_stages;
@@ -247,10 +247,23 @@ static void ImageBarrier(VkCommandBuffer cmd, VkImage image,
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.image = image;
   b.subresourceRange = range;
+  return b;
+}
+
+static void RecordBarriers(VkCommandBuffer cmd, const VkImageMemoryBarrier2* b,
+                           uint32_t count) {
   VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep.imageMemoryBarrierCount = 1;
-  dep.pImageMemoryBarriers = &b;
+  dep.imageMemoryBarrierCount = count;
+  dep.pImageMemoryBarriers = b;
   g_vk.cmd_pipeline_barrier2(cmd, &dep);
+}
+
+static void ImageBarrier(VkCommandBuffer cmd, VkImage image,
+                         const VkImageSubresourceRange& range,
+                         VkImageLayout from, VkImageLayout to,
+                         VkPipelineStageFlags2 more_stages = 0) {
+  VkImageMemoryBarrier2 b = LayoutBarrier(image, range, from, to, more_stages);
+  RecordBarriers(cmd, &b, 1);
 }
 
 /// The Vulkan format for a compressed texture format, or UNDEFINED.
@@ -2307,10 +2320,29 @@ void RendererVK::Transition(VkCommandBuffer cmd, ImageVK* image,
   if (image->layout == layout) {
     return;
   }
-  ImageBarrier(cmd, image->image,
-               {image->aspect, 0, image->mip_levels, 0, image->layers},
-               image->layout, layout, more_stages);
+  VkImageMemoryBarrier2 b = LayoutBarrier(
+      image->image, {image->aspect, 0, image->mip_levels, 0, image->layers},
+      image->layout, layout, more_stages);
   image->layout = layout;
+  if (gather_barriers_ && cmd == cmd_) {
+    GatherBarrier_(b);
+  } else {
+    RecordBarriers(cmd, &b, 1);
+  }
+}
+
+void RendererVK::GatherBarrier_(const VkImageMemoryBarrier2& barrier) {
+  if (gathered_barrier_count_ == std::size(gathered_barriers_)) {
+    RecordGatheredBarriers_();
+  }
+  gathered_barriers_[gathered_barrier_count_++] = barrier;
+}
+
+void RendererVK::RecordGatheredBarriers_() {
+  if (gathered_barrier_count_ > 0) {
+    RecordBarriers(cmd_, gathered_barriers_, gathered_barrier_count_);
+    gathered_barrier_count_ = 0;
+  }
 }
 
 void RendererVK::RunOneShot(const std::function<void(VkCommandBuffer)>& fn) {
@@ -2964,10 +2996,19 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
                                  bool clear_color, const float* clear_rgba,
                                  bool clear_depth) {
   BeginFrameIfNeeded_();
+  // The last scope's barriers and this one's go in one call, unless both
+  // are for the same images.
+  gather_barriers_ = true;
+  bool resuming = target == current_target_;
   EndRendering_();
+  if (resuming) {
+    RecordGatheredBarriers_();
+  }
   current_target_ = target;
   ImageVK* color = target->color_image();
   if (color == nullptr) {
+    RecordGatheredBarriers_();
+    gather_barriers_ = false;
     return;
   }
   ImageVK* depth = target->depth_image();
@@ -3109,6 +3150,8 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   if (depth != nullptr) {
     info.pDepthAttachment = &depth_att;
   }
+  RecordGatheredBarriers_();
+  gather_barriers_ = false;
   g_vk.cmd_begin_rendering(cmd_, &info);
   rendering_active_ = true;
   dynamic_state_dirty_ = true;
@@ -3137,11 +3180,17 @@ void RendererVK::MakeReadable_(RenderTargetVK* target) {
   // them, since they can get sampled from within other targets'
   // rendering where we can't change layouts.
   assert(!target->is_screen());
+  bool gathering = gather_barriers_;
+  gather_barriers_ = true;
   Transition(cmd_, target->color_image(),
              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   if (target->depth_set() != VK_NULL_HANDLE) {
     Transition(cmd_, target->depth_image(),
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  }
+  gather_barriers_ = gathering;
+  if (!gathering) {
+    RecordGatheredBarriers_();
   }
 }
 
@@ -5081,10 +5130,11 @@ void RendererVK::AttachmentBarrier_(ImageVK* image) {
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.image = image->image;
   b.subresourceRange = {image->aspect, 0, 1, 0, 1};
-  VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  dep.imageMemoryBarrierCount = 1;
-  dep.pImageMemoryBarriers = &b;
-  g_vk.cmd_pipeline_barrier2(cmd_, &dep);
+  if (gather_barriers_) {
+    GatherBarrier_(b);
+  } else {
+    RecordBarriers(cmd_, &b, 1);
+  }
 }
 
 void RendererVK::ResolveMultisampled_(RenderTargetVK* src, RenderTargetVK* dst,
