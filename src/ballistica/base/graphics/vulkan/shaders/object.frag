@@ -240,8 +240,10 @@ vec4 ReadHistory() {
   if (frame.prev_cam_pos.w < 0.5 || pc.params.w < 0.0) {
     return vec4(0.0);
   }
-  vec3 prev_world =
-      (motion[int(pc.params.w)] * vec4(v_world, 1.0)).xyz;
+  vec3 prev_world = v_world;
+  if (pc.params.w > 0.0) {
+    prev_world = (motion[int(pc.params.w)] * vec4(v_world, 1.0)).xyz;
+  }
   vec4 clip = frame.prev_view_proj * vec4(prev_world, 1.0);
   if (clip.w <= 0.0) {
     return vec4(0.0);
@@ -301,59 +303,64 @@ layout(std430, set = 5, binding = 3) readonly buffer Lights {
 // (see LightTerm). Opaque draws trace a ray toward each of their
 // strongest lights, stopping its core short of the center, and lose the
 // light of those blocked: hard shadows, no history.
+// (At most 4: the components of a vector.)
 const int kShadowedLights = 4;
 vec3 FrameLights(vec3 n) {
   vec3 sum = vec3(0.0);
   int count = int(frame.lights.x);
   int flags = int(pc.params.y);
-  // The strongest few terms so far, by luminance.
-  vec3 top_term[kShadowedLights];
-  float top_lum[kShadowedLights];
-  int top_light[kShadowedLights];
-  for (int k = 0; k < kShadowedLights; k++) {
-    top_lum[k] = 0.0;
-    top_light[k] = -1;
-  }
+  bool face = (flags & 4) == 0;
+  bool on_object = (flags & 1) != 0;
+  // The strongest few so far by luminance, strongest first. (Vectors, as
+  // arrays indexed in a loop go to slow memory.)
+  vec4 top_lum = vec4(0.0);
+  ivec4 top_light = ivec4(-1);
   for (int i = 0; i < count; i++) {
+    // Most lights don't reach most places; LightTerm's own test comes
+    // after more math.
+    vec2 across = lights[i].pos_size.xz - v_world.xz;
+    float size = lights[i].pos_size.w;
+    if (4.0 * dot(across, across) >= size * size) {
+      continue;
+    }
     vec3 term;
-    if (!LightTerm(lights[i], v_world, n, (flags & 4) == 0, (flags & 1) != 0,
-                   term)) {
+    if (!LightTerm(lights[i], v_world, n, face, on_object, term)) {
       continue;
     }
     sum += term;
-    // Keep it if it beats the weakest kept one.
     float lum = dot(term, vec3(0.299, 0.587, 0.114));
-    int weakest = 0;
-    for (int k = 1; k < kShadowedLights; k++) {
-      if (top_lum[k] < top_lum[weakest]) {
-        weakest = k;
-      }
-    }
-    if (lum > top_lum[weakest]) {
-      top_lum[weakest] = lum;
-      top_term[weakest] = term;
-      top_light[weakest] = i;
+    if (lum > top_lum.x) {
+      top_lum = vec4(lum, top_lum.xyz);
+      top_light = ivec4(i, top_light.xyz);
+    } else if (lum > top_lum.y) {
+      top_lum = vec4(top_lum.x, lum, top_lum.yz);
+      top_light = ivec4(top_light.x, i, top_light.yz);
+    } else if (lum > top_lum.z) {
+      top_lum = vec4(top_lum.xy, lum, top_lum.z);
+      top_light = ivec4(top_light.xy, i, top_light.z);
+    } else if (lum > top_lum.w) {
+      top_lum.w = lum;
+      top_light.w = i;
     }
   }
   // Transparent draws aren't in the scene and get no shadows, nor do
   // reflections and background passes.
-  if (pc.params.z == 0.0 && (int(pc.params.y) & 2) == 0) {
+  if (pc.params.z == 0.0 && (flags & 2) == 0 && top_light.x >= 0) {
     vec3 origin =
         v_world + n * (0.01 + 0.002 * length(frame.cam_pos.xyz - v_world));
     // These rays have no history, so what they hit moving doesn't
     // matter to it.
     bool hit_moving = g_hit_moving;
-    for (int k = 0; k < kShadowedLights; k++) {
-      if (top_light[k] < 0) {
-        continue;
-      }
+    for (int k = 0; k < kShadowedLights && top_light[k] >= 0; k++) {
       Light light = lights[top_light[k]];
       vec3 to_light = light.pos_size.xyz - origin;
       float d = length(to_light);
       // Inside the core (a shield's carrier): lit.
       float t_max = d - light.color_core.w;
       if (t_max > 0.01 && TraceHit(origin, to_light / d, t_max) >= 0.0) {
-        sum -= top_term[k];
+        vec3 term;
+        LightTerm(light, v_world, n, face, on_object, term);
+        sum -= term;
       }
     }
     g_hit_moving = hit_moving;
