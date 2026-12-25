@@ -428,6 +428,7 @@ void RendererVK::CombineReflections_(VkFormat color_format,
   if (reflect_add_set_ == VK_NULL_HANDLE || !rendering_active_) {
     return;
   }
+  ApplyViewport_();
   int debug = TraceDebugFlags(debug_view_);
   bool overwrite = (debug & (kTraceDebugWeight | kTraceDebugResult)) != 0;
   VkPipeline pipeline = ReflectCombinePipeline_(

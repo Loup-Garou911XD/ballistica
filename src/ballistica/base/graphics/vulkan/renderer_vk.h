@@ -1433,6 +1433,7 @@ class RendererVK : public Renderer {
   float depth_range_min_{0.0f};
   float depth_range_max_{1.0f};
   Rect viewport_rect_{};
+  bool viewport_dirty_{true};
   std::vector<Rect> scissor_rects_;
   Material material_;
   bool data_loaded_{};

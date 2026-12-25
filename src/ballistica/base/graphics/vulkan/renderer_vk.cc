@@ -3156,7 +3156,7 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   rendering_active_ = true;
   dynamic_state_dirty_ = true;
   viewport_rect_ = target->content_rect();
-  ApplyViewport_();
+  viewport_dirty_ = true;
   ApplyScissor_();
 }
 
@@ -3207,9 +3207,10 @@ auto RendererVK::EnsureRenderingTo_(RenderTargetVK* target) -> bool {
 }
 
 void RendererVK::ApplyViewport_() {
-  if (!rendering_active_ || current_target_ == nullptr) {
+  if (!viewport_dirty_ || !rendering_active_ || current_target_ == nullptr) {
     return;
   }
+  viewport_dirty_ = false;
   VkViewport vp{};
   vp.x = viewport_rect_.l;
   vp.width = viewport_rect_.width();
@@ -3735,6 +3736,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   if (depth_only) {
     key |= uint64_t{1} << 62;
   }
+  ApplyViewport_();
   // Nothing drawn yet, or something else drew in between.
   bool fresh = bound_pipeline_key_ == kNoPipeline;
   if (key != bound_pipeline_key_) {
@@ -4940,7 +4942,7 @@ void RendererVK::SetDepthRange(float min, float max) {
   if (min != depth_range_min_ || max != depth_range_max_) {
     depth_range_min_ = min;
     depth_range_max_ = max;
-    ApplyViewport_();
+    viewport_dirty_ = true;
   }
 }
 
