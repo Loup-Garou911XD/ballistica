@@ -1316,9 +1316,17 @@ class RendererVK : public Renderer {
   uint64_t motion_base_{};
   uint32_t motion_count_{};
   uint64_t motion_id_{};
-  /// Model-to-world matrices of keyed draws, this frame and last.
-  std::unordered_map<uint64_t, Matrix44f> motion_now_;
-  std::unordered_map<uint64_t, Matrix44f> motion_prev_;
+  /// Keyed draws' ids and model-to-world matrices, in drawing order.
+  struct MotionDrawsVK {
+    std::vector<uint64_t> ids;
+    std::vector<Matrix44f> model_worlds;
+  };
+  /// This frame's and last frame's, and where in last frame's the next
+  /// draw should be (frames mostly draw the same things in the same
+  /// order).
+  MotionDrawsVK motion_now_;
+  MotionDrawsVK motion_prev_;
+  size_t motion_prev_next_{};
   /// The main view's world to clip and camera position, this frame and
   /// last (once a ray-traced draw has recorded them).
   Matrix44f view_proj_now_;

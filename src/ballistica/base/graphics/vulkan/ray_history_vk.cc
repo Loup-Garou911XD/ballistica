@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "ballistica/base/graphics/graphics_server.h"
 #include "ballistica/base/graphics/vulkan/renderer_vk.h"
@@ -129,8 +130,10 @@ auto RendererVK::HistoryAttachment_(RenderTarget* target, const ImageVK* color,
 void RendererVK::BeginHistoryFrame_() {
   FrameResources& frame = frames_[frame_slot_];
   frame.motion_used = 1;
-  motion_prev_.swap(motion_now_);
-  motion_now_.clear();
+  std::swap(motion_prev_, motion_now_);
+  motion_now_.ids.clear();
+  motion_now_.model_worlds.clear();
+  motion_prev_next_ = 0;
   view_proj_prev_ = view_proj_now_;
   cam_prev_ = cam_now_;
   view_prev_set_ = view_now_set_;
@@ -249,15 +252,23 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
     return -1.0f;
   }
   motion_keyed_++;
-  motion_now_[id] = model_world;
-  auto i = motion_prev_.find(id);
-  if (i == motion_prev_.end()) {
-    motion_new_++;
-    ray_draw_moving_ = true;
-    return -1.0f;
+  motion_now_.ids.push_back(id);
+  motion_now_.model_worlds.push_back(model_world);
+  const auto& prev_ids = motion_prev_.ids;
+  size_t prev = motion_prev_next_;
+  if (prev >= prev_ids.size() || prev_ids[prev] != id) {
+    prev = static_cast<size_t>(std::find(prev_ids.begin(), prev_ids.end(), id)
+                               - prev_ids.begin());
+    if (prev == prev_ids.size()) {
+      motion_new_++;
+      ray_draw_moving_ = true;
+      return -1.0f;
+    }
   }
+  motion_prev_next_ = prev + 1;
   motion_matched_++;
-  if (i->second == model_world) {
+  const Matrix44f& prev_model_world = motion_prev_.model_worlds[prev];
+  if (prev_model_world == model_world) {
     return 0.0f;
   }
   FrameResources& frame = frames_[frame_slot_];
@@ -266,7 +277,7 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
   }
   // Undo this frame's placement, then redo last frame's (row-vector
   // order, as the engine composes).
-  Matrix44f motion = model_world.Inverse() * i->second;
+  Matrix44f motion = model_world.Inverse() * prev_model_world;
   // Moved enough to matter for what it shadows and occludes: more than
   // a few thousandths of a unit, or of a radian or so (idle sway
   // doesn't count).
