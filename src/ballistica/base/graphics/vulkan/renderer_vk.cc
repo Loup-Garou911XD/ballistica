@@ -3174,6 +3174,13 @@ void RendererVK::ApplyViewport_() {
   }
   vp.minDepth = depth_range_min_;
   vp.maxDepth = depth_range_max_;
+  // (Before the first draw, or after something else drew, we don't know
+  // what's set.)
+  if (bound_pipeline_key_ != kNoPipeline
+      && memcmp(&vp, &bound_viewport_, sizeof(vp)) == 0) {
+    return;
+  }
+  bound_viewport_ = vp;
   vkCmdSetViewport(cmd_, 0, 1, &vp);
 }
 
@@ -3203,6 +3210,11 @@ void RendererVK::ApplyScissor_() {
     sc.extent = {static_cast<uint32_t>(x1 - x0),
                  static_cast<uint32_t>(y1 - y0)};
   }
+  if (bound_pipeline_key_ != kNoPipeline
+      && memcmp(&sc, &bound_scissor_, sizeof(sc)) == 0) {
+    return;
+  }
+  bound_scissor_ = sc;
   vkCmdSetScissor(cmd_, 0, 1, &sc);
 }
 
@@ -3674,6 +3686,8 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   if (depth_only) {
     key |= uint64_t{1} << 62;
   }
+  // Nothing drawn yet, or something else drew in between.
+  bool fresh = bound_pipeline_key_ == kNoPipeline;
   if (key != bound_pipeline_key_) {
     vkCmdBindPipeline(
         cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -3685,22 +3699,39 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   // Draws the prepass laid down have to pass at their own depth. Others
   // keep the usual compare.
   bool equal_depth = draw_at_equal_depth_ || (in_prepass && !depth_only);
-  if (dynamic_state_dirty_ || equal_depth != bound_equal_depth_) {
-    VkCullModeFlags cull = VK_CULL_MODE_NONE;
+  DynamicStateVK& bound = bound_dynamic_state_;
+  if (fresh || dynamic_state_dirty_ || equal_depth != bound.equal_depth) {
+    DynamicStateVK now;
+    now.cull = VK_CULL_MODE_NONE;
     if (!material_.double_sided) {
-      cull = draw_front_ ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
+      now.cull = draw_front_ ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
     }
-    g_vk.cmd_set_cull_mode(cmd_, cull);
     // See the class notes on orientation: offscreen targets are drawn
     // unflipped, which mirrors what counts as clockwise.
-    g_vk.cmd_set_front_face(cmd_, current_target_->is_screen()
-                                      ? VK_FRONT_FACE_COUNTER_CLOCKWISE
-                                      : VK_FRONT_FACE_CLOCKWISE);
-    g_vk.cmd_set_depth_test_enable(cmd_, depth_testing_);
-    g_vk.cmd_set_depth_write_enable(cmd_, depth_writing_);
-    g_vk.cmd_set_depth_compare_op(
-        cmd_, equal_depth ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS);
-    bound_equal_depth_ = equal_depth;
+    now.front_face = current_target_->is_screen()
+                         ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                         : VK_FRONT_FACE_CLOCKWISE;
+    now.depth_test = depth_testing_;
+    now.depth_write = depth_writing_;
+    now.equal_depth = equal_depth;
+    if (fresh || now.cull != bound.cull) {
+      g_vk.cmd_set_cull_mode(cmd_, now.cull);
+    }
+    if (fresh || now.front_face != bound.front_face) {
+      g_vk.cmd_set_front_face(cmd_, now.front_face);
+    }
+    if (fresh || now.depth_test != bound.depth_test) {
+      g_vk.cmd_set_depth_test_enable(cmd_, now.depth_test);
+    }
+    if (fresh || now.depth_write != bound.depth_write) {
+      g_vk.cmd_set_depth_write_enable(cmd_, now.depth_write);
+    }
+    if (fresh || now.equal_depth != bound.equal_depth) {
+      g_vk.cmd_set_depth_compare_op(cmd_, now.equal_depth
+                                              ? VK_COMPARE_OP_LESS_OR_EQUAL
+                                              : VK_COMPARE_OP_LESS);
+    }
+    bound = now;
     dynamic_state_dirty_ = false;
   }
   bool object = program == Program::kObject;

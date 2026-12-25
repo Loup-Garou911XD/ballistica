@@ -1376,8 +1376,17 @@ class RendererVK : public Renderer {
   bool depth_testing_{};
   bool draw_at_equal_depth_{};
   DepthPrepass depth_prepass_{DepthPrepass::kOff};
-  // Whether the depth compare last set lets equal depths through.
-  bool bound_equal_depth_{};
+  /// Dynamic state as last set (see DrawMesh_).
+  struct DynamicStateVK {
+    VkCullModeFlags cull{};
+    VkFrontFace front_face{};
+    bool depth_test{};
+    bool depth_write{};
+    bool equal_depth{};
+  };
+  DynamicStateVK bound_dynamic_state_;
+  VkViewport bound_viewport_{};
+  VkRect2D bound_scissor_{};
   bool draw_front_{true};
   float depth_range_min_{0.0f};
   float depth_range_max_{1.0f};
