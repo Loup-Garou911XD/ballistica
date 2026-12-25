@@ -1369,6 +1369,14 @@ class RendererVK : public Renderer {
   uint32_t ray_instances_wanted_{};
   VkDeviceSize ray_scratch_alignment_{1};
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
+  /// Recently bound ones, by a hash of their keys: a frame switches
+  /// between a few dozen, over and over.
+  struct RecentPipelineVK {
+    uint64_t key{UINT64_MAX};
+    VkPipeline pipeline{};
+  };
+  static constexpr int kRecentPipelineBits = 7;
+  RecentPipelineVK recent_pipelines_[1 << kRecentPipelineBits];
   std::unordered_map<uint32_t, VkSampler> samplers_;
   ImageVK white_image_;
   VkDescriptorSet white_set_{};

@@ -3689,11 +3689,15 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   // Nothing drawn yet, or something else drew in between.
   bool fresh = bound_pipeline_key_ == kNoPipeline;
   if (key != bound_pipeline_key_) {
-    vkCmdBindPipeline(
-        cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        GetPipeline_(key, program, layout, material_.blend, lines, color_format,
-                     depth_format, samples, history_scope_, reflect_scope_,
-                     bounce_scope_, features, depth_only));
+    RecentPipelineVK& recent = recent_pipelines_[(key * 0x9E3779B97F4A7C15u)
+                                                 >> (64 - kRecentPipelineBits)];
+    if (recent.key != key) {
+      recent = {key, GetPipeline_(key, program, layout, material_.blend, lines,
+                                  color_format, depth_format, samples,
+                                  history_scope_, reflect_scope_, bounce_scope_,
+                                  features, depth_only)};
+    }
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, recent.pipeline);
     bound_pipeline_key_ = key;
   }
   // Draws the prepass laid down have to pass at their own depth. Others
