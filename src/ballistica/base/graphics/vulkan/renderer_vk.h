@@ -341,6 +341,28 @@ class RendererVK : public Renderer {
     Extra extra;
   };
   static constexpr uint32_t kSimplePushSize = offsetof(PushConstants, extra);
+  /// How much of them a program's shaders take.
+  static constexpr auto PushSize_(Program program) -> uint32_t {
+    switch (program) {
+      case Program::kSimple:
+      case Program::kShield:
+        return kSimplePushSize;
+      case Program::kFx:
+        return kSimplePushSize + sizeof(PushConstants::Fx);
+      case Program::kLayered:
+        return kSimplePushSize + sizeof(PushConstants::Layered);
+      case Program::kSprite:
+        return kSimplePushSize + sizeof(PushConstants::Sprite);
+      case Program::kSmoke:
+        return kSimplePushSize + sizeof(PushConstants::Smoke);
+      case Program::kBlur:
+        return kSimplePushSize + sizeof(PushConstants::Blur);
+      case Program::kPostProcess:
+        return kSimplePushSize + sizeof(PushConstants::PostProcess);
+      default:
+        return sizeof(PushConstants);
+    }
+  }
 
   /// Texture slots (descriptor set numbers). Programs give some of
   /// them different meanings; the camera buffer's depth is always in
@@ -1369,6 +1391,9 @@ class RendererVK : public Renderer {
   static constexpr uint64_t kNoPipeline = UINT64_MAX;
   uint64_t bound_pipeline_key_{kNoPipeline};
   VkDescriptorSet bound_sets_[kSlotCount]{};
+  /// Push constants as last pushed, up to bound_push_size_ bytes.
+  PushConstants bound_push_{};
+  uint32_t bound_push_size_{};
   VkBuffer bound_vertex_buffers_[2]{};
   VkBuffer bound_index_buffer_{};
   bool dynamic_state_dirty_{true};

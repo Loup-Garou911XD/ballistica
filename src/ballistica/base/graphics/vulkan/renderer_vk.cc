@@ -3789,7 +3789,6 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
   PushConstants push{};
   memcpy(push.mvp, gs->GetModelViewProjectionMatrix().m, sizeof(push.mvp));
   memcpy(push.color, material_.color, sizeof(push.color));
-  bool full_push = program != Program::kSimple;
   push.extra = material_.extra;
   if (object) {
     // Objects take on the view's tint (as in GL).
@@ -3821,9 +3820,34 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
     memcpy(push.extra.post_process.model_view, gs->model_view_matrix().m,
            sizeof(push.extra.post_process.model_view));
   }
-  vkCmdPushConstants(cmd_, pipeline_layout_,
-                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                     0, full_push ? sizeof(push) : kSimplePushSize, &push);
+  // Push from the first to the last vec4 that changed.
+  if (fresh) {
+    bound_push_size_ = 0;
+  }
+  auto* push_bytes = reinterpret_cast<const uint8_t*>(&push);
+  auto* bound_bytes = reinterpret_cast<uint8_t*>(&bound_push_);
+  auto same = [push_bytes, bound_bytes](uint32_t at) {
+    return memcmp(push_bytes + at, bound_bytes + at, 16) == 0;
+  };
+  uint32_t push_begin = 0;
+  uint32_t push_end = PushSize_(program);
+  while (push_begin < std::min(push_end, bound_push_size_)
+         && same(push_begin)) {
+    push_begin += 16;
+  }
+  while (push_end > push_begin && push_end <= bound_push_size_
+         && same(push_end - 16)) {
+    push_end -= 16;
+  }
+  if (push_begin < push_end) {
+    vkCmdPushConstants(
+        cmd_, pipeline_layout_,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, push_begin,
+        push_end - push_begin, push_bytes + push_begin);
+    memcpy(bound_bytes + push_begin, push_bytes + push_begin,
+           push_end - push_begin);
+    bound_push_size_ = std::max(bound_push_size_, push_end);
+  }
 
   VkBuffer vbs[2]{vb0->buffer, vb1 ? vb1->buffer : VK_NULL_HANDLE};
   if (vbs[0] != bound_vertex_buffers_[0]
@@ -4911,6 +4935,8 @@ void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   if (reflect) {
     TraceReflections_(depth, target->samples(), target->content_rect());
   }
+  // Those push constants in layouts of their own.
+  bound_push_size_ = 0;
   // Back to drawing into the camera target, where the transparent
   // passes carry on, starting with the traced reflections.
   BeginRendering_(target, false, false, nullptr, false);
