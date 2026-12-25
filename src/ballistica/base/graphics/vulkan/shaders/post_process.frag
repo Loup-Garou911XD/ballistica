@@ -27,30 +27,33 @@ layout(location = 1) in float v_calced_depth;
 
 layout(location = 0) out vec4 out_color;
 
+vec3 Glow(vec3 c, vec3 more) { return 0.55 * more + (0.62 + more) * c; }
+
+// Alpha is always 1: nothing the color goes into keeps or reads it. The
+// targets have a single level, so explicit reads of it do.
 void main() {
-  float depth = textureProj(depth_tex, v_screen).r;
-  vec4 color = textureProj(color_tex, v_screen);
+  vec2 uv = v_screen.xy / v_screen.w;
+  float depth = textureLod(depth_tex, uv, 0.0).r;
+  vec3 color = textureLod(color_tex, uv, 0.0).rgb;
+  vec3 blurred_more = textureLod(blurred_more_tex, uv, 0.0).rgb;
   float blur = smoothstep(pc.dof.z, pc.dof.w, depth) + 1.0
                - smoothstep(pc.dof.x, pc.dof.y, depth);
   if (kHigher || kEyes) {
-    vec4 blurred = textureProj(blurred_tex, v_screen);
-    vec4 blurred_more = 0.4 * textureProj(blurred_more_tex, v_screen);
-    vec4 diff = blurred - color;
-    diff = sign(diff) * max(vec4(0.0), abs(diff) - 0.12);
-    out_color = 0.55 * blurred_more
-                + (0.62 + blurred_more) * mix(color - diff, blurred, blur);
+    vec3 blurred = textureLod(blurred_tex, uv, 0.0).rgb;
+    blurred_more *= 0.4;
+    vec3 diff = blurred - color;
+    vec3 sharp = color - (diff - clamp(diff, -0.12, 0.12));
+    vec3 result = Glow(mix(sharp, blurred, blur), blurred_more);
     if (kEyes) {
-      vec4 slight_blurred = textureProj(slight_blurred_tex, v_screen);
-      vec4 diff_eye = blurred - color;
-      diff_eye = sign(diff_eye) * max(vec4(0.0), abs(diff_eye) - 0.06);
-      vec4 base_eye = mix(color - 10.0 * diff_eye, slight_blurred, 0.83);
-      vec4 eye_color = 0.55 * blurred_more
-                       + (0.62 + blurred_more) * mix(base_eye, blurred, blur);
-      float d_blend =
-          smoothstep(-0.0004, -0.0001, depth - v_calced_depth);
-      out_color = mix(out_color, eye_color, d_blend);
+      vec3 slight_blurred = textureLod(slight_blurred_tex, uv, 0.0).rgb;
+      vec3 diff_eye = diff - clamp(diff, -0.06, 0.06);
+      vec3 base_eye = mix(color - 10.0 * diff_eye, slight_blurred, 0.83);
+      vec3 eye_color = Glow(mix(base_eye, blurred, blur), blurred_more);
+      result = mix(result, eye_color,
+                   smoothstep(-0.0004, -0.0001, depth - v_calced_depth));
     }
+    out_color = vec4(result, 1.0);
   } else {
-    out_color = mix(color, textureProj(blurred_more_tex, v_screen), blur);
+    out_color = vec4(mix(color, blurred_more, blur), 1.0);
   }
 }

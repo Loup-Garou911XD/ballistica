@@ -388,6 +388,9 @@ figures are averages of alternating runs):
 
 - Blur steps no longer load what their targets held; each draw covers
   its whole target.
+- The post-process shader works on colors without alpha and divides its
+  screen coordinates once: its full-screen draw on Iris Xe went from
+  about 297 to 249us (1080p, per-draw times). No change on NVIDIA.
 
 Looked at and left alone:
 
@@ -395,6 +398,9 @@ Looked at and left alone:
   static mesh buffers in device-local, host-visible memory on both
   GPUs here (NVIDIA through its BAR window), so staging would only add
   copies. Revisit on platforms where that memory is missing or small.
+- Skipping the sharp color read where depth of field blurs a pixel
+  fully (a branch): slower than always reading on Iris Xe (264 against
+  249us). Not tried on NVIDIA.
 - A pipeline cache: about ten pipelines get created in all, about 1ms
   together, and the NVIDIA driver keeps its own disk cache.
 
