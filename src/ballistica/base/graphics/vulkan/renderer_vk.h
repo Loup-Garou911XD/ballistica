@@ -428,6 +428,8 @@ class RendererVK : public Renderer {
   static constexpr uint32_t kPostProcessEyes = 2;
   static constexpr uint32_t kColorizeMasked = 1;
   static constexpr uint32_t kFxMaskUV2 = 1;
+  /// Picks blur_quad.frag, rather than setting a constant.
+  static constexpr uint32_t kBlurQuad = 1;
   /// Ray-traced shadows and ambient occlusion, for object draws in the
   /// beauty pass when turned on (see ray_tracing_vk.cc).
   static constexpr uint32_t kObjectRayShadows = 8;
@@ -1016,6 +1018,8 @@ class RendererVK : public Renderer {
   uint32_t device_api_version_{};
   bool supports_anisotropy_{};
   bool supports_independent_blend_{};
+  /// Whether halving blur steps share texture reads between pixels.
+  bool blur_quads_{};
   bool supports_bc_{};
   bool supports_etc2_{};
   bool supports_astc_{};
@@ -1171,6 +1175,7 @@ class RendererVK : public Renderer {
   VkShaderModule smoke_frag_{};
   VkShaderModule blur_vert_{};
   VkShaderModule blur_frag_{};
+  VkShaderModule blur_quad_frag_{};
   VkShaderModule post_process_vert_{};
   VkShaderModule post_process_frag_{};
   VkShaderModule shield_vert_{};

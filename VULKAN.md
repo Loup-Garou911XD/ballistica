@@ -315,6 +315,12 @@ shows all of it.
   (one at High, at least four at Higher, plus a same-size extra), each
   an eight-tap blur drawn with the screen quad. Its output matched
   GL's to three decimals of mean brightness.
+- On discrete GPUs with quad operations in fragment shaders, the
+  halving steps use `blur_quad.frag`: taps of neighboring pixels land on
+  the same spots there, so each 2x2 quad shares its reads, four a pixel
+  instead of eight, for the same sum. Integrated GPUs keep `blur.frag`:
+  on Iris Xe the first step took 108us that way against 98us, as it
+  waits for memory traffic, which stays the same.
 - Depth-of-field ranges are computed as in
   `RendererGL::StandardPostProcessSetup_`, including the
   `BA_DISABLE_DOF` switch.
@@ -391,6 +397,8 @@ figures are averages of alternating runs):
 - The post-process shader works on colors without alpha and divides its
   screen coordinates once: its full-screen draw on Iris Xe went from
   about 297 to 249us (1080p, per-draw times). No change on NVIDIA.
+- Sharing blur reads in quads (see "High quality") took the chain from
+  65 to 55us on NVIDIA at 1080p.
 
 Looked at and left alone:
 

@@ -1130,6 +1130,7 @@ RendererVK::~RendererVK() {
   vkDestroyShaderModule(device_, smoke_frag_, nullptr);
   vkDestroyShaderModule(device_, blur_vert_, nullptr);
   vkDestroyShaderModule(device_, blur_frag_, nullptr);
+  vkDestroyShaderModule(device_, blur_quad_frag_, nullptr);
   vkDestroyShaderModule(device_, post_process_vert_, nullptr);
   vkDestroyShaderModule(device_, post_process_frag_, nullptr);
   vkDestroyShaderModule(device_, shield_vert_, nullptr);
@@ -1451,6 +1452,20 @@ void RendererVK::CreateDevice_() {
   // Ray tracing history needs its attachment's own write mask.
   supports_independent_blend_ = supported.independentBlend;
   enabled.independentBlend = supported.independentBlend;
+  // Sharing the blur's texture reads between pixels takes quad operations
+  // in fragment shaders. Only for GPUs with memory of their own: on an
+  // integrated one, where memory traffic (which stays the same) is what
+  // the blur waits for, it measured 10% slower.
+  VkPhysicalDeviceSubgroupProperties subgroup{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+  VkPhysicalDeviceProperties2 props2{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  props2.pNext = &subgroup;
+  vkGetPhysicalDeviceProperties2(physical_device_, &props2);
+  blur_quads_ =
+      device_props_.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+      && (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT)
+      && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
   enabled.textureCompressionBC = supported.textureCompressionBC;
   enabled.textureCompressionETC2 = supported.textureCompressionETC2;
   enabled.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
@@ -2019,6 +2034,10 @@ void RendererVK::CreatePipelineObjects_() {
   smoke_frag_ = make_module(kVkShaderSmokeFrag, sizeof(kVkShaderSmokeFrag));
   blur_vert_ = make_module(kVkShaderBlurVert, sizeof(kVkShaderBlurVert));
   blur_frag_ = make_module(kVkShaderBlurFrag, sizeof(kVkShaderBlurFrag));
+  if (blur_quads_) {
+    blur_quad_frag_ =
+        make_module(kVkShaderBlurQuadFrag, sizeof(kVkShaderBlurQuadFrag));
+  }
   post_process_vert_ =
       make_module(kVkShaderPostProcessVert, sizeof(kVkShaderPostProcessVert));
   post_process_frag_ =
@@ -3634,7 +3653,7 @@ auto RendererVK::GetPipeline_(uint64_t key, Program program,
       break;
     case Program::kBlur:
       vert = blur_vert_;
-      frag = blur_frag_;
+      frag = (features & kBlurQuad) ? blur_quad_frag_ : blur_frag_;
       break;
     case Program::kPostProcess:
       vert = post_process_vert_;
@@ -5187,7 +5206,9 @@ void RendererVK::GenerateCameraBufferBlurPasses() {
   for (auto& buffer : view->blur_buffers) {
     auto* dst = static_cast<RenderTargetVK*>(buffer.get());
     // The same-size extra spreads its taps wider.
-    float scale = dst->physical_width() == src->physical_width() ? 2.0f : 1.0f;
+    bool same_size = dst->physical_width() == src->physical_width();
+    float scale = same_size ? 2.0f : 1.0f;
+    m.features = blur_quads_ && !same_size ? kBlurQuad : 0;
     m.extra.blur.pixel_size[0] = scale / dst->physical_width();
     m.extra.blur.pixel_size[1] = scale / dst->physical_height();
     m.sets[kColorSlot] = src->set();
