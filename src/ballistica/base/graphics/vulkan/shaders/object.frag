@@ -307,6 +307,10 @@ layout(std430, set = 5, binding = 3) readonly buffer Lights {
 const int kShadowedLights = 4;
 vec3 FrameLights(vec3 n) {
   vec3 sum = vec3(0.0);
+  // (See RayLight.)
+  if (gl_HelperInvocation) {
+    return sum;
+  }
   int count = int(frame.lights.x);
   int flags = int(pc.params.y);
   bool face = (flags & 4) == 0;
@@ -382,6 +386,11 @@ vec3 FaceNormal() {
 float RayLight() {
   vec3 to_cam = frame.cam_pos.xyz - v_world;
   vec3 n = FaceNormal();
+  // Pixels only shaded for their neighbors' derivatives need no rays:
+  // nothing after this takes a derivative of the result.
+  if (gl_HelperInvocation) {
+    return 1.0;
+  }
   // Off the surface a little more with distance, against self-hits.
   vec3 origin = v_world + n * (0.01 + 0.002 * length(to_cam));
 
