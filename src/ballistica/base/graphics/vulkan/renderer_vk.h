@@ -845,6 +845,7 @@ class RendererVK : public Renderer {
   /// targets or for others; false if the driver can't (which gets logged
   /// once).
   auto BouncePipelines_(bool multisampled) -> bool;
+  auto CreateBounceCompute_(const uint32_t* code, size_t size) -> VkPipeline;
   auto BounceCombinePipeline_(VkFormat color_format,
                               VkSampleCountFlagBits samples, bool overwrite)
       -> VkPipeline;
@@ -1230,14 +1231,18 @@ class RendererVK : public Renderer {
   bool bounce_scope_{};
   /// All at half the camera target's size, rounded up. Bounced light
   /// averaged over frames (rgb) and the share of rays that hit anything
-  /// (a), and what it was seen from (see BounceInfo in
-  /// shaders/bounce_common.glsl): the trace writes
+  /// (a), what it was seen from and how old it is (see
+  /// PackBounceGeometry in shaders/bounce_common.glsl): the trace writes
   /// [bounce_history_write_] and reads the other, last frame's.
   ImageVK bounce_history_[2];
-  ImageVK bounce_info_[2];
+  ImageVK bounce_geometry_[2];
+  ImageVK bounce_age_[2];
   int bounce_history_write_{};
   /// Smoothed between neighbors; [0] has the end result.
   ImageVK bounce_blur_[2];
+  /// One pixel per compute group: which got any light, and which of them or
+  /// their neighbors did (so only those get smoothed).
+  ImageVK bounce_tiles_[2];
   /// This frame's trace wrote history, and last frame's did.
   bool bounce_wrote_{};
   bool bounce_history_valid_{};
@@ -1254,8 +1259,12 @@ class RendererVK : public Renderer {
   VkDescriptorSet bounce_sets_[kFramesInFlight]{};
   VkPipelineLayout bounce_layout_{};
   /// The second of each reads multisampled targets.
-  RayPipelineVK bounce_pipelines_[2];
-  VkPipeline bounce_blur_pipelines_[2]{};
+  struct BouncePipelinesVK {
+    VkPipeline trace{};
+    VkPipeline smooth{};
+    bool failed{};
+  };
+  BouncePipelinesVK bounce_pipelines_[2];
   VkShaderModule bounce_combine_frag_{};
   VkShaderModule bounce_combine_ms_frag_{};
   // Ray traced reflections; see ray_reflections_vk.cc.

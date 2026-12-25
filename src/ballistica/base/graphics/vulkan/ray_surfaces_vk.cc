@@ -53,7 +53,7 @@ auto RendererVK::BounceAttachments_(RenderTarget* target, const ImageVK* color,
   // (With the right images there's a pipeline too, unless the target
   // changed since the frame began.)
   return *surface != nullptr
-         && bounce_pipelines_[samples != VK_SAMPLE_COUNT_1_BIT].pipeline
+         && bounce_pipelines_[samples != VK_SAMPLE_COUNT_1_BIT].smooth
                 != VK_NULL_HANDLE
          && material_image_.image != VK_NULL_HANDLE
          && material_image_.width == color->width

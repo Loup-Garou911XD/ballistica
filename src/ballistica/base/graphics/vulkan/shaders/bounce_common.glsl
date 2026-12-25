@@ -37,6 +37,13 @@ layout(push_constant) uniform Push {
 const int kBounceShadowAll = 1;
 const int kBounceDebug = 2;
 
+// Points that weigh more than this next to each other (see SameSurface)
+// are as good as on one flat surface, where they all weigh the same.
+const float kFlat = 0.97;
+
+// The size of the compute passes' groups.
+const int kTile = 8;
+
 #ifdef MULTISAMPLE
 layout(set = 0, binding = 0) uniform sampler2DMS surface_tex;
 layout(set = 0, binding = 1) uniform sampler2DMS depth_tex;
@@ -52,21 +59,37 @@ layout(set = 0, binding = 2) uniform sampler2D material_tex;
 #define SAMPLES 1
 #define TARGET_SIZE textureSize(surface_tex, 0)
 #endif
-// (Fragment shaders may only read storage images, and say so.)
-#ifndef BOUNCE_ACCESS
-#define BOUNCE_ACCESS
-#endif
+#ifdef BOUNCE_TRACE
 // 3 and 4 are the trace's lights and motion matrices.
 // Last frame's average and this frame's: bounced light (rgb) and the
-// share of rays that hit anything (a), and what that was seen from (see
-// PackBounceInfo).
+// share of rays that hit anything (a), what that was seen from (see
+// PackBounceGeometry), and how old it is (see PackBounceAge).
 layout(set = 0, binding = 5, rgba16f) uniform readonly image2D history_in;
-layout(set = 0, binding = 6, rgba16ui) uniform readonly uimage2D info_in;
-layout(set = 0, binding = 7, rgba16f) uniform BOUNCE_ACCESS image2D history_out;
-layout(set = 0, binding = 8, rgba16ui) uniform BOUNCE_ACCESS uimage2D info_out;
-// What smoothing between neighbors makes of it, going back and forth.
-layout(set = 0, binding = 9, rgba16f) uniform BOUNCE_ACCESS image2D blur_a;
-layout(set = 0, binding = 10, rgba16f) uniform BOUNCE_ACCESS image2D blur_b;
+layout(set = 0, binding = 6, r32ui) uniform readonly uimage2D geometry_in;
+layout(set = 0, binding = 7, r16ui) uniform readonly uimage2D age_in;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D history_out;
+layout(set = 0, binding = 9, r32ui) uniform writeonly uimage2D geometry_out;
+layout(set = 0, binding = 10, r16ui) uniform writeonly uimage2D age_out;
+// Which tiles (kTile half-size pixels wide) got any bounced light.
+layout(set = 0, binding = 17, r16ui) uniform writeonly uimage2D lit_out;
+#else
+// This frame's average, its geometry, and what smoothing between
+// neighbors makes of it: the first step reads the average and writes b, the
+// second reads that and writes a. (Sampled, as gathers and filtering read
+// four at once.)
+layout(set = 0, binding = 11) uniform sampler2D history_tex;
+layout(set = 0, binding = 12) uniform usampler2D geometry_tex;
+layout(set = 0, binding = 13) uniform sampler2D blur_a_tex;
+layout(set = 0, binding = 14) uniform sampler2D blur_b_tex;
+layout(set = 0, binding = 15, rgba16f) uniform writeonly image2D blur_a;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D blur_b;
+// Which tiles have a lit one next to them, or are lit. Only those get
+// smoothed; the others' pixels in blur_a and blur_b are left over from
+// earlier frames.
+layout(set = 0, binding = 18, r16ui) uniform writeonly uimage2D active_out;
+layout(set = 0, binding = 19) uniform usampler2D lit_tex;
+layout(set = 0, binding = 20) uniform usampler2D active_tex;
+#endif
 
 // Which of its four pixels of the target a half-size one stands for this
 // frame, each in turn.
@@ -88,41 +111,67 @@ vec3 PixelRay(ivec2 p) {
 
 vec3 PixelDirection(ivec2 p) { return normalize(PixelRay(p)); }
 
-// What a half-size pixel's average was seen from.
-struct BounceInfo {
-  // Distance from the camera (0 for nothing here).
-  float dist;
-  // How many frames it averages.
-  float frames;
-  // Counts down the frames since a ray hit something moving.
-  uint moving;
+// What a half-size pixel's average was seen from: the distance from the
+// camera (0 for nothing here) and the surface's normal.
+uint PackBounceGeometry(float dist, vec3 normal) {
+  uint n = packUnorm4x8(vec4(0.5 * OctEncode(normal) + 0.5, 0.0, 0.0));
+  return (packHalf2x16(vec2(dist, 0.0)) & 0xFFFFu) | (n << 16);
+}
+
+float BounceDistance(uint v) { return unpackHalf2x16(v).x; }
+
+vec3 BounceNormal(uint v) {
+  return OctDecode(2.0 * unpackUnorm4x8(v >> 16).xy - 1.0);
+}
+
+// How many frames it averages (up to 16, in 64ths), and what counts down
+// the frames since a ray hit something moving.
+uint PackBounceAge(float frames, uint moving) {
+  return (uint(64.0 * frames + 0.5) << 5) | moving;
+}
+
+float BounceFrames(uint v) { return float(v >> 5) / 64.0; }
+
+uint BounceMoving(uint v) { return v & 31u; }
+
+// A flat surface through a point the camera sees, for telling how much
+// other points have to do with it. (Directions go up evenly across the
+// target, and so does how far along the normal they get.)
+struct BouncePlane {
   vec3 normal;
+  // How far along the normal the point is, and what differences in that
+  // count as one off.
+  float at;
+  float scale;
+  // How far along the normal PixelRay gets: in the target's first pixel,
+  // and what one pixel right and one down add.
+  vec3 ray;
 };
 
-uvec4 PackBounceInfo(BounceInfo info) {
-  uint n = packUnorm4x8(vec4(0.5 * OctEncode(info.normal) + 0.5, 0.0, 0.0));
-  // Up to 16 frames in 64ths.
-  uint frames = uint(64.0 * info.frames + 0.5);
-  return uvec4(packHalf2x16(vec2(info.dist, 0.0)) & 0xFFFFu,
-               (frames << 5) | info.moving, 0u, n & 0xFFFFu);
+BouncePlane PlaneThrough(ivec2 p, float dist, vec3 normal) {
+  vec3 ray = vec3(dot(pc.ray_corner.xyz, normal), dot(pc.ray_dx.xyz, normal),
+                  dot(pc.ray_dy.xyz, normal));
+  return BouncePlane(normal,
+                     dist * dot(ray, vec3(1.0, p)) / length(PixelRay(p)),
+                     1.0 / (0.02 * dist), ray);
 }
 
-BounceInfo UnpackBounceInfo(uvec4 v) {
-  return BounceInfo(unpackHalf2x16(v.x).x, float(v.y >> 5) / 64.0, v.y & 31u,
-                    OctDecode(2.0 * unpackUnorm4x8(v.w).xy - 1.0));
-}
-
-// How much a point `to` from the camera facing `to_n` has to do with one
-// at `at` facing `n`: 1 on the same flat surface, less the farther off
-// its plane or the more it's turned.
-float SameSurface(vec3 at, vec3 n, vec3 to, vec3 to_n) {
-  float off = abs(dot(to - at, n)) / (0.02 * length(at));
-  float turn = max(dot(n, to_n), 0.0);
+// How much half-size pixel `q` with geometry `v` has to do with the
+// plane's point: 1 on the same flat surface, less the farther off its
+// plane or the more it's turned; 0 for nothing there.
+float SameSurface(BouncePlane plane, ivec2 q, uint v, ivec2 size) {
+  float dist = BounceDistance(v);
+  if (dist == 0.0) {
+    return 0.0;
+  }
+  ivec2 p = BouncePixel(q, size);
+  float at = dist * dot(plane.ray, vec3(1.0, p)) * inversesqrt(dot(PixelRay(p), PixelRay(p)));
+  float turn = max(dot(plane.normal, BounceNormal(v)), 0.0);
   turn *= turn;
   turn *= turn;
   turn *= turn;
   turn *= turn;
-  return exp(-off) * turn * turn;
+  return exp(-abs(at - plane.at) * plane.scale) * turn * turn;
 }
 
 // The first of a target pixel's samples that recorded a surface, and is

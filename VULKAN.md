@@ -1226,10 +1226,18 @@ where the result differs from it:
   in reflections (`lit_hit.glsl`) and fade out toward the range. The
   frame's lights (shields, blasts, flags, fuses) shine on hits whether
   Ray Traced Lights is on or off, the first 64 of them.
+  A compute shader with ray queries, which took a third less time than the
+  same as a ray tracing pipeline.
 - Averaged over up to 16 frames (8 near hits that moved lately), then
   smoothed between neighbors on the same surface by two compute passes.
-  The smoothed result never goes into the history.
-- Combine: a full-screen draw scales that up along edges and blends it
+  The smoothed result never goes into the history. The trace notes which 8x8
+  tiles got any light, and only those and their neighbors get smoothed; the
+  combine skips the rest too.
+- Geometry for telling surfaces apart is 32 bits a pixel (distance and
+  normal), so one gather reads four. On flat surfaces, filtering reads the
+  light.
+- Combine: a full-screen draw scales that up along edges (going by depth
+  where it's nearly flat, else by the recorded surface) and blends it
   into the scene ahead of reflections. Shadows get back part of what was
   taken away, never more: at any strength they stay no brighter than the
   surface without a shadow. The rest keeps its brightness and only shifts
@@ -1241,11 +1249,11 @@ where the result differs from it:
   `BA_VULKAN_RT_BOUNCE_FAIL=memory` or `=pipeline` forces either.
 - `BA_VULKAN_RT_COLOR_BLEEDING=0/1` overrides the setting, and the
   `bounce` debug view shows the bounced light alone.
-- Memory at 1080p (computed, not measured): 63 MiB, or 32 on top of
-  reflections; with MSAA 4x 182 and 55. Freed when the setting goes off.
+- Memory at 1080p (computed, not measured): 61 MiB, or 30 on top of
+  reflections; with MSAA 4x 180 and 53. Freed when the setting goes off.
 
-GPU time per frame (RTX 3050 Laptop, release, 1080p window, Higher
-quality, shadows, occlusion at High and lights on):
+GPU time per frame before the passes got faster (RTX 3050 Laptop, release,
+1080p window, Higher quality, shadows, occlusion at High and lights on):
 
 | | Off | On | Added |
 | --- | --- | --- | --- |
@@ -1254,7 +1262,12 @@ quality, shadows, occlusion at High and lights on):
 | Six characters fighting, reflections on | 8.26 ms | 9.95 ms | 1.7 ms |
 | The same with MSAA 4x | 9.47 ms | 10.83 ms | 1.4 ms |
 
-That's over the 1 ms the design aimed for, and accepted for now.
+Since then, with everything on, six characters and frames capped at 150
+fps, the passes went from 984 to 715 us: trace 480 to 362, smoothing 224 to
+168, combine 280 to 185. Smoothing with groupshared memory instead of
+sampling was slower (310 us against 234), and cheaper math alone didn't help
+the combine: reading the recorded surface and running its edge code did
+cost.
 
 Known limits: one bounce; no bounced light in reflections; smoke,
 sprites, shields' bubbles and the background neither give nor take it
@@ -1305,8 +1318,9 @@ texture slots that a shader looks up at a hit.
 
 Next steps:
 
-- Color bleeding under 1 ms: fewer traced pixels, or skipping areas with
-  nothing near.
+- A smaller surface target (16 bytes a pixel now). The distance, normal,
+  motion slot and mip level fit in 8; the deficit would have to move to
+  the weight target.
 - Half-resolution reflection tracing with an edge-aware upscale in the
   combine. The replay doesn't need it, but views full of reflecting
   boxes would gain (see the costs above).

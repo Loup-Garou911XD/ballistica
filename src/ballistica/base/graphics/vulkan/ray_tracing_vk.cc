@@ -172,8 +172,9 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
       && rtp_props.maxRayRecursionDepth >= 1 && supports_independent_blend_
       && TextureArraysFit_();
   // Color bleeding draws to one target more than the four every device
-  // has (see BeginRendering_).
+  // has (see BeginRendering_), and keeps history in 16 bit integers.
   bounce_supported_ = reflections_supported_
+                      && f2.features.shaderStorageImageExtendedFormats
                       && p2.properties.limits.maxColorAttachments >= 5
                       && p2.properties.limits.maxFragmentOutputAttachments >= 5;
   if (reflections_supported_) {
@@ -336,7 +337,8 @@ void RendererVK::CreateRayResources_() {
   if (reflections_supported_) {
     bindings[0].stageFlags |= VK_SHADER_STAGE_RAYGEN_BIT_KHR
                               | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
-                              | VK_SHADER_STAGE_MISS_BIT_KHR;
+                              | VK_SHADER_STAGE_MISS_BIT_KHR
+                              | VK_SHADER_STAGE_COMPUTE_BIT;
   }
   bindings[1] = bindings[0];
   bindings[1].binding = 1;
@@ -753,6 +755,7 @@ void RendererVK::BuildRayStructures_() {
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                     | (reflections_supported_
                            ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                                 | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
                            : VK_PIPELINE_STAGE_2_NONE),
                 VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 }

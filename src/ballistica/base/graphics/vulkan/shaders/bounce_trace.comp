@@ -6,10 +6,11 @@
 // toward the range, and gets averaged with earlier frames.
 
 #version 460
-#extension GL_EXT_ray_tracing : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 #define RAY_HIT_SET 1
+#define BOUNCE_TRACE
 #include "ray_hit.glsl"
 #include "ray_sampling.glsl"
 #include "object_material.glsl"
@@ -29,9 +30,18 @@ layout(std430, set = 0, binding = 4) readonly buffer Motion {
 
 layout(set = 1, binding = 0) uniform accelerationStructureEXT scene;
 
-layout(location = 0) rayPayloadEXT ReflectPayload payload;
+// The bindless textures (see ray_hit_data_vk.cc).
+layout(set = 2, binding = 0) uniform sampler2D textures[];
+layout(set = 2, binding = 1) uniform samplerCube cubes[];
+
+layout(local_size_x = kTile, local_size_y = kTile) in;
+
+shared uint g_lit;
+
+ReflectPayload payload;
 
 #include "lit_hit.glsl"
+#include "hit_material.glsl"
 
 // The most frames a pixel averages, and near hits that moved lately,
 // where what it shows changes.
@@ -46,6 +56,16 @@ const uint kMovingHold = 16u;
 // How much of the scene around a hit stands in for it, as the angle its
 // texture is blurred by: rays are few, and spread over a half sphere.
 const float kHitSpread = 0.3;
+// Less than this share of rays hitting anything shows nowhere.
+const float kLeastLight = 1.0 / 4096.0;
+
+// What a pixel's average was seen from, and how old it is.
+struct BounceInfo {
+  float dist;
+  float frames;
+  uint moving;
+  vec3 normal;
+};
 
 // Last frame's average for the point that was at `prev`, facing `n`, then.
 // `p` is this half-size pixel and `q` the target pixel it stands for.
@@ -71,7 +91,7 @@ bool ReadHistory(ivec2 p, ivec2 q, vec3 prev, vec3 n, out vec4 result,
   // Which one it stood for then may have been two pixels away.
   float slant = max(abs(dot(to_prev, n)) / expected, 0.05);
   float tolerance = expected * (0.01 + 2.0 * pc.params.z / slant);
-  ivec2 last = ivec2(gl_LaunchSizeEXT.xy) - 1;
+  ivec2 last = imageSize(history_out) - 1;
   result = vec4(0.0);
   info = BounceInfo(expected, 0.0, 0u, n);
   float total = 0.0;
@@ -84,7 +104,10 @@ bool ReadHistory(ivec2 p, ivec2 q, vec3 prev, vec3 n, out vec4 result,
     if (w < 0.01 || any(lessThan(t, ivec2(0))) || any(greaterThan(t, last))) {
       continue;
     }
-    BounceInfo tap = UnpackBounceInfo(imageLoad(info_in, t));
+    uint age = imageLoad(age_in, t).x;
+    uint geometry = imageLoad(geometry_in, t).x;
+    BounceInfo tap = BounceInfo(BounceDistance(geometry), BounceFrames(age),
+                                BounceMoving(age), BounceNormal(geometry));
     if (tap.frames == 0.0 || !(abs(tap.dist - expected) <= tolerance)
         || !(dot(tap.normal, n) >= 0.9)) {
       continue;
@@ -103,16 +126,20 @@ bool ReadHistory(ivec2 p, ivec2 q, vec3 prev, vec3 n, out vec4 result,
   return true;
 }
 
-void main() {
-  ivec2 p = ivec2(gl_LaunchIDEXT.xy);
+// Traces for one half-size pixel. Whether it has any bounced light.
+bool Trace(ivec2 p) {
+  if (any(greaterThanEqual(p, imageSize(history_out)))) {
+    return false;
+  }
   ivec2 q = BouncePixel(p, TARGET_SIZE);
   vec3 view_dir = PixelDirection(q);
   int s;
   vec4 surface;
   if (!FindSurface(q, s, surface)) {
     imageStore(history_out, p, vec4(0.0));
-    imageStore(info_out, p, uvec4(0u));
-    return;
+    imageStore(geometry_out, p, uvec4(0u));
+    imageStore(age_out, p, uvec4(0u));
+    return false;
   }
   vec3 n = UnitOr(SurfaceNormal(surface), -view_dir);
   vec3 origin = pc.cam_pos.xyz + view_dir * surface.w;
@@ -155,17 +182,25 @@ void main() {
     float phi = 6.2831853 * place.y;
     vec3 ray = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
                          + n * sqrt(1.0 - place.x));
-    payload.color = vec3(pc.params.z * surface.w, 0.0, 0.0);
-    payload.dist = kHitSpread;
-    payload.add = vec3(0.0);
-    payload.normal = vec3(0.0);
-    payload.flags = 0u;
-    traceRayEXT(scene,
-                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                0xFF, 0, 0, 0, origin, t_min, ray, range, 0);
-    if (payload.dist < 0.0) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(
+        query, scene,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF,
+        origin, t_min, ray, range);
+    while (rayQueryProceedEXT(query)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true)
+        != gl_RayQueryCommittedIntersectionTriangleEXT) {
       continue;
     }
+    // (The ray's cone goes in; see reflect_payload.glsl.)
+    payload.color = vec3(pc.params.z * surface.w, 0.0, 0.0);
+    payload.dist = kHitSpread;
+    HitMaterial(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)),
+                uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true)),
+                rayQueryGetIntersectionBarycentricsEXT(query, true),
+                mat3(rayQueryGetIntersectionObjectToWorldEXT(query, true)), ray,
+                rayQueryGetIntersectionTEXT(query, true), payload);
     float near = payload.dist / range;
     float fade = max(1.0 - near * near, 0.0);
     fade *= fade;
@@ -185,7 +220,27 @@ void main() {
   float cap = info.moving > 0u ? kMostFramesMoving : kMostFrames;
   // A first frame's extra rays count as frames.
   float frames = min(fresh ? float(rays) : info.frames + 1.0, cap);
-  imageStore(history_out, p, fresh ? now : mix(past, now, 1.0 / frames));
-  imageStore(info_out, p,
-             PackBounceInfo(BounceInfo(surface.w, frames, moving, n)));
+  vec4 average = fresh ? now : mix(past, now, 1.0 / frames);
+  // What's left of light that's gone would take seconds to reach 0.
+  if (average.a < kLeastLight) {
+    average = vec4(0.0);
+  }
+  imageStore(history_out, p, average);
+  imageStore(geometry_out, p, uvec4(PackBounceGeometry(surface.w, n)));
+  imageStore(age_out, p, uvec4(PackBounceAge(frames, moving)));
+  return average.a > 0.0;
+}
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u) {
+    g_lit = 0u;
+  }
+  barrier();
+  if (Trace(ivec2(gl_GlobalInvocationID.xy))) {
+    atomicOr(g_lit, 1u);
+  }
+  barrier();
+  if (gl_LocalInvocationIndex == 0u) {
+    imageStore(lit_out, ivec2(gl_WorkGroupID.xy), uvec4(g_lit));
+  }
 }

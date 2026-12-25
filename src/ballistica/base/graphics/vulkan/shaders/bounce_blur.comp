@@ -9,68 +9,145 @@
 #include "reflect_surface.glsl"
 #include "bounce_common.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = kTile, local_size_y = kTile) in;
 
-bool first = pc.reach.w == 0.0;
+shared uint g_active;
 
-vec4 Load(ivec2 p) {
-  return first ? imageLoad(history_out, p) : imageLoad(blur_b, p);
+// Each step weighs its 3x3 taps 1 2 1 across and down.
+float TapWeight(ivec2 d) {
+  return (d.x == 0 ? 1.0 : 0.5) * (d.y == 0 ? 1.0 : 0.5);
 }
 
-void Store(ivec2 p, vec4 value) {
-  if (first) {
-    imageStore(blur_b, p, value);
-  } else {
-    imageStore(blur_a, p, value);
+// The first step, on direct neighbors.
+vec4 SmoothNear(ivec2 p, ivec2 size) {
+  // Filtering at its corners weighs the 3x3 pixels just that way.
+  vec2 texel = 1.0 / vec2(size);
+  vec2 low = vec2(p) * texel;
+  vec2 high = low + texel;
+  vec4 even = 0.25
+              * (textureLod(history_tex, low, 0.0)
+                 + textureLod(history_tex, vec2(high.x, low.y), 0.0)
+                 + textureLod(history_tex, vec2(low.x, high.y), 0.0)
+                 + textureLod(history_tex, high, 0.0));
+  // Open ground has no bounced light anywhere near: done early.
+  if (even.a == 0.0) {
+    return vec4(0.0);
   }
+  // (Texel order in a gather: 01, 11, 10, 00.)
+  uvec4 g00 = textureGather(geometry_tex, low);
+  uvec4 g10 = textureGather(geometry_tex, vec2(high.x, low.y));
+  uvec4 g01 = textureGather(geometry_tex, vec2(low.x, high.y));
+  uvec4 g11 = textureGather(geometry_tex, high);
+  uint geometry[9] = uint[9](g00.w, g00.z, g10.z, g00.x, g00.y, g10.y, g01.x,
+                             g01.y, g11.y);
+  float dist = BounceDistance(geometry[4]);
+  if (dist == 0.0) {
+    return vec4(0.0);
+  }
+  BouncePlane plane = PlaneThrough(BouncePixel(p, TARGET_SIZE), dist,
+                                   BounceNormal(geometry[4]));
+  bool inside = all(greaterThan(p, ivec2(0))) && all(lessThan(p, size - 1));
+  float weights[9];
+  float least = inside ? 1.0 : 0.0;
+  for (int i = 0; i < 9; i++) {
+    ivec2 q = p + ivec2(i % 3 - 1, i / 3 - 1);
+    weights[i] = SameSurface(plane, q, geometry[i], TARGET_SIZE);
+    least = min(least, weights[i]);
+  }
+  if (least > kFlat) {
+    return even;
+  }
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  for (int i = 0; i < 9; i++) {
+    ivec2 d = ivec2(i % 3 - 1, i / 3 - 1);
+    ivec2 q = p + d;
+    if (weights[i] == 0.0 || any(lessThan(q, ivec2(0)))
+        || any(greaterThanEqual(q, size))) {
+      continue;
+    }
+    float w = TapWeight(d) * weights[i];
+    sum += w * texelFetch(history_tex, q, 0);
+    total += w;
+  }
+  return total > 0.0 ? sum / total : texelFetch(history_tex, p, 0);
+}
+
+// The second, on every third pixel around.
+vec4 SmoothFar(ivec2 p, ivec2 size) {
+  vec4 taps[9];
+  float any_light = 0.0;
+  for (int i = 0; i < 9; i++) {
+    ivec2 q = clamp(p + 3 * ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), size - 1);
+    taps[i] = texelFetch(blur_b_tex, q, 0);
+    any_light += taps[i].a;
+  }
+  if (any_light == 0.0) {
+    return vec4(0.0);
+  }
+  uint geometry = texelFetch(geometry_tex, p, 0).x;
+  float dist = BounceDistance(geometry);
+  if (dist == 0.0) {
+    return taps[4];
+  }
+  BouncePlane plane = PlaneThrough(BouncePixel(p, TARGET_SIZE), dist,
+                                   BounceNormal(geometry));
+  vec4 sum = vec4(0.0);
+  float total = 0.0;
+  for (int i = 0; i < 9; i++) {
+    ivec2 d = ivec2(i % 3 - 1, i / 3 - 1);
+    ivec2 q = p + 3 * d;
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+      continue;
+    }
+    float w = TapWeight(d)
+              * SameSurface(plane, q, texelFetch(geometry_tex, q, 0).x,
+                            TARGET_SIZE);
+    sum += w * taps[i];
+    total += w;
+  }
+  return total > 0.0 ? sum / total : taps[4];
+}
+
+// Whether this group's tile or one around it is lit, noted for the next step
+// and the combine.
+bool TileActive() {
+  ivec2 tile = ivec2(gl_WorkGroupID.xy);
+  int i = int(gl_LocalInvocationIndex);
+  if (i == 0) {
+    g_active = 0u;
+  }
+  barrier();
+  if (i < 9) {
+    ivec2 q = clamp(tile + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0),
+                    textureSize(lit_tex, 0) - 1);
+    atomicOr(g_active, texelFetch(lit_tex, q, 0).x);
+  }
+  barrier();
+  if (i == 0) {
+    imageStore(active_out, tile, uvec4(g_active));
+  }
+  return g_active != 0u;
 }
 
 void main() {
   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-  ivec2 last = imageSize(info_out) - 1;
-  if (any(greaterThan(p, last))) {
-    return;
-  }
-  // Open ground has no bounced light anywhere near: done early.
-  int stride = first ? 1 : 3;
-  vec4 taps[9];
-  float any_light = 0.0;
-  for (int i = 0; i < 9; i++) {
-    ivec2 q = p + stride * ivec2(i % 3 - 1, i / 3 - 1);
-    // (Reads outside the image give 0.)
-    taps[i] = Load(q);
-    any_light += taps[i].a;
-  }
-  if (any_light == 0.0) {
-    Store(p, vec4(0.0));
-    return;
-  }
-  vec4 here = taps[4];
-  BounceInfo info = UnpackBounceInfo(imageLoad(info_out, p));
-  if (info.dist == 0.0) {
-    Store(p, here);
-    return;
-  }
-  ivec2 size = TARGET_SIZE;
-  vec3 at = info.dist * PixelDirection(BouncePixel(p, size));
-  vec4 sum = vec4(0.0);
-  float total = 0.0;
-  for (int y = -1; y <= 1; y++) {
-    for (int x = -1; x <= 1; x++) {
-      ivec2 q = p + stride * ivec2(x, y);
-      if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) {
-        continue;
-      }
-      BounceInfo tap = UnpackBounceInfo(imageLoad(info_out, q));
-      if (tap.dist == 0.0) {
-        continue;
-      }
-      vec3 to = tap.dist * PixelDirection(BouncePixel(q, size));
-      float w = (x == 0 ? 1.0 : 0.5) * (y == 0 ? 1.0 : 0.5)
-                * SameSurface(at, info.normal, to, tap.normal);
-      sum += w * taps[3 * y + x + 4];
-      total += w;
+  ivec2 size = textureSize(geometry_tex, 0);
+  if (pc.reach.w == 0.0) {
+    if (TileActive() && all(lessThan(p, size))) {
+      imageStore(blur_b, p, SmoothNear(p, size));
     }
+    return;
   }
-  Store(p, total > 0.0 ? sum / total : here);
+  if (texelFetch(active_tex, ivec2(gl_WorkGroupID.xy), 0).x == 0u
+      || any(greaterThanEqual(p, size))) {
+    return;
+  }
+  // This near a tile that isn't active, there's no light, and that tile has
+  // old pixels. (The tiles that everything within half a tile is in.)
+  vec2 corner = vec2((p + kTile / 2) / kTile);
+  bool inside = all(notEqual(
+      textureGather(active_tex, corner / vec2(textureSize(active_tex, 0))),
+      uvec4(0u)));
+  imageStore(blur_a, p, inside ? SmoothFar(p, size) : vec4(0.0));
 }

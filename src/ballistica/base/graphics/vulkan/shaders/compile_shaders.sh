@@ -89,10 +89,9 @@ trap 'rm -rf "$TMP"' EXIT
     -fshader-stage=rgen -DMULTISAMPLE
   # Color bleeding's trace, smoothing and combine, also with a build each
   # for multisampled targets.
-  emit bounce.rgen kVkShaderBounceRgen --target-env=vulkan1.2 \
-    -fshader-stage=rgen
-  emit bounce.rgen kVkShaderBounceMsRgen --target-env=vulkan1.2 \
-    -fshader-stage=rgen -DMULTISAMPLE
+  emit bounce_trace.comp kVkShaderBounceTraceComp --target-env=vulkan1.2
+  emit bounce_trace.comp kVkShaderBounceMsTraceComp --target-env=vulkan1.2 \
+    -DMULTISAMPLE
   emit bounce_blur.comp kVkShaderBounceBlurComp --target-env=vulkan1.2
   emit bounce_blur.comp kVkShaderBounceMsBlurComp --target-env=vulkan1.2 \
     -DMULTISAMPLE

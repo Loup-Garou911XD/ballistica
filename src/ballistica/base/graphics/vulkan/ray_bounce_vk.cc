@@ -4,7 +4,7 @@
 // once off nearby surfaces and carries their color. Opaque object draws
 // record their surface and material (ray_surfaces_vk.cc). Once they're
 // all in (CameraOpaqueDone), rays go out from every other pixel each way
-// and get averaged over frames (shaders/bounce.rgen), compute passes
+// and get averaged over frames (shaders/bounce_trace.comp), more compute passes
 // smooth that between neighbors (bounce_blur.comp), and a full-screen
 // draw scales it up along edges and blends it in (bounce_combine.frag),
 // ahead of reflections. See
@@ -52,22 +52,32 @@ constexpr int kBounceShadowAll = 1;
 constexpr int kBounceDebug = 2;
 
 /// The passes' set (bounce_common.glsl): 0 to 2 the surface, depth and
-/// material to read, 3 the frame's lights, 4 its motion matrices, 5 and 6
-/// last frame's average and its info, 7 and 8 this frame's, 9 and 10 the
-/// smoothing's.
-constexpr uint32_t kBounceBindings = 11;
+/// material to read, 3 the frame's lights, 4 its motion matrices, 5 to 7
+/// last frame's average, its geometry and its age, 8 to 10 this frame's, 11
+/// to 14 the average, its geometry and the smoothing's two images to sample,
+/// 15 and 16 those two to write, 17 and 18 the lit and the active tiles to
+/// write, 19 and 20 those to sample.
+constexpr uint32_t kBounceBindings = 21;
+
+/// The compute passes' group size (kTile in bounce_common.glsl).
+constexpr uint32_t kBounceTile = 8;
+
+/// See PackBounceGeometry and PackBounceAge (bounce_common.glsl).
+constexpr VkFormat kBounceGeometryFormat = VK_FORMAT_R32_UINT;
+constexpr VkFormat kBounceAgeFormat = VK_FORMAT_R16_UINT;
 
 auto BounceBindingType(uint32_t binding) -> VkDescriptorType {
-  return binding < 3   ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+  bool sampled =
+      binding < 3 || (binding >= 11 && binding < 15) || binding >= 19;
+  return sampled       ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
          : binding < 5 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                        : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
 
-constexpr VkShaderStageFlags kBounceShaders = VK_SHADER_STAGE_RAYGEN_BIT_KHR
-                                              | VK_SHADER_STAGE_COMPUTE_BIT
-                                              | VK_SHADER_STAGE_FRAGMENT_BIT;
+constexpr VkShaderStageFlags kBounceShaders =
+    VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 constexpr VkPipelineStageFlags2 kBounceStages =
-    kRayStage | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
     | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 
 /// What BA_VULKAN_RT_BOUNCE_FAIL makes fail, to test that: "memory" or
@@ -120,8 +130,10 @@ void RendererVK::EndBounceFrame_() {
   // Frames in flight may still use the old ones.
   for (int i = 0; i < 2; i++) {
     DestroyImageDeferred(&bounce_history_[i]);
-    DestroyImageDeferred(&bounce_info_[i]);
+    DestroyImageDeferred(&bounce_geometry_[i]);
+    DestroyImageDeferred(&bounce_age_[i]);
     DestroyImageDeferred(&bounce_blur_[i]);
+    DestroyImageDeferred(&bounce_tiles_[i]);
   }
   bounce_wrote_ = false;
   if (w == 0) {
@@ -131,10 +143,15 @@ void RendererVK::EndBounceFrame_() {
   for (int i = 0; i < 2; i++) {
     for (auto [image, format] :
          {std::pair{&bounce_history_[i], kReflectResultFormat},
-          std::pair{&bounce_info_[i], kReflectInfoFormat},
-          std::pair{&bounce_blur_[i], kReflectResultFormat}}) {
-      if (!CreateBounceImage_(image, w, h, format, VK_IMAGE_USAGE_STORAGE_BIT,
-                              VK_SAMPLE_COUNT_1_BIT)) {
+          std::pair{&bounce_geometry_[i], kBounceGeometryFormat},
+          std::pair{&bounce_age_[i], kBounceAgeFormat},
+          std::pair{&bounce_blur_[i], kReflectResultFormat},
+          std::pair{&bounce_tiles_[i], kBounceAgeFormat}}) {
+      uint32_t size = image == &bounce_tiles_[i] ? kBounceTile : 1;
+      if (!CreateBounceImage_(
+              image, (w + size - 1) / size, (h + size - 1) / size, format,
+              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+              VK_SAMPLE_COUNT_1_BIT)) {
         return;
       }
     }
@@ -162,8 +179,10 @@ auto RendererVK::CreateBounceImage_(ImageVK* image, uint32_t width,
   // Frames in flight may still use the ones there are.
   for (int i = 0; i < 2; i++) {
     DestroyImageDeferred(&bounce_history_[i]);
-    DestroyImageDeferred(&bounce_info_[i]);
+    DestroyImageDeferred(&bounce_geometry_[i]);
+    DestroyImageDeferred(&bounce_age_[i]);
     DestroyImageDeferred(&bounce_blur_[i]);
+    DestroyImageDeferred(&bounce_tiles_[i]);
   }
   DestroyImageDeferred(&material_image_);
   bounce_wrote_ = false;
@@ -190,22 +209,39 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
     return;
   }
   int variant = color->samples != VK_SAMPLE_COUNT_1_BIT ? 1 : 0;
-  const ImageVK& history_in = bounce_history_[bounce_history_write_ ^ 1];
-  const ImageVK& info_in = bounce_info_[bounce_history_write_ ^ 1];
-  const ImageVK& history_out = bounce_history_[bounce_history_write_];
-  const ImageVK& info_out = bounce_info_[bounce_history_write_];
+  int now = bounce_history_write_;
+  int last = now ^ 1;
 
   // This slot's set: nothing in flight uses it now. (Written each time, as
   // in TraceReflections_.)
   const FrameResources& frame = frames_[frame_slot_];
   VkDescriptorSet set = bounce_sets_[frame_slot_];
-  VkSampler sampler = GetSampler(TextureWrapping::kClamp,
+  VkSampler nearest = GetSampler(TextureWrapping::kClamp,
                                  TextureWrapping::kClamp, false, false);
+  VkSampler linear =
+      GetSampler(TextureWrapping::kClamp, TextureWrapping::kClamp, false, true);
   VkImageView views[kBounceBindings]{
-      surface_image_.view,  depth->view,          material_image_.view,
-      VK_NULL_HANDLE,       VK_NULL_HANDLE,       history_in.view,
-      info_in.view,         history_out.view,     info_out.view,
-      bounce_blur_[0].view, bounce_blur_[1].view,
+      surface_image_.view,
+      depth->view,
+      material_image_.view,
+      VK_NULL_HANDLE,
+      VK_NULL_HANDLE,
+      bounce_history_[last].view,
+      bounce_geometry_[last].view,
+      bounce_age_[last].view,
+      bounce_history_[now].view,
+      bounce_geometry_[now].view,
+      bounce_age_[now].view,
+      bounce_history_[now].view,
+      bounce_geometry_[now].view,
+      bounce_blur_[0].view,
+      bounce_blur_[1].view,
+      bounce_blur_[0].view,
+      bounce_blur_[1].view,
+      bounce_tiles_[0].view,
+      bounce_tiles_[1].view,
+      bounce_tiles_[0].view,
+      bounce_tiles_[1].view,
   };
   VkDescriptorImageInfo infos[kBounceBindings];
   VkDescriptorBufferInfo buffers[kBounceBindings];
@@ -224,7 +260,11 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
       infos[i] = {VK_NULL_HANDLE, views[i], VK_IMAGE_LAYOUT_GENERAL};
       writes[i].pImageInfo = &infos[i];
     } else {
-      infos[i] = {sampler, views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      // (Only bounced light gets filtered: whole numbers can't be.)
+      bool light = i == 11 || i == 13 || i == 14;
+      infos[i] = {light ? linear : nearest, views[i],
+                  i < 3 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        : VK_IMAGE_LAYOUT_GENERAL};
       writes[i].pImageInfo = &infos[i];
     }
   }
@@ -234,7 +274,8 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
   constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   constexpr VkImageLayout kGeneral = VK_IMAGE_LAYOUT_GENERAL;
   constexpr VkAccessFlags2 kSampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-  constexpr VkAccessFlags2 kLoad = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+  constexpr VkAccessFlags2 kLoad =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | kSampled;
   constexpr VkAccessFlags2 kStore = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
   std::vector<VkImageMemoryBarrier2> barriers;
   for (ImageVK* image : {&surface_image_, &material_image_}) {
@@ -252,7 +293,8 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
   // The rest, from last frame's passes.
   for (int i = 0; i < 2; i++) {
     for (ImageVK* image :
-         {&bounce_history_[i], &bounce_info_[i], &bounce_blur_[i]}) {
+         {&bounce_history_[i], &bounce_geometry_[i], &bounce_age_[i],
+          &bounce_blur_[i], &bounce_tiles_[i]}) {
       barriers.push_back(Barrier(image->image, VK_IMAGE_ASPECT_COLOR_BIT,
                                  image->layout, kGeneral, kBounceStages, kStore,
                                  kBounceStages, kLoad | kStore));
@@ -322,18 +364,18 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
 
   // Trace.
   GPUMark_("bounce trace");
-  const RayPipelineVK& trace = bounce_pipelines_[variant];
-  VkDescriptorSet sets[3]{set, ray_frames_[frame_slot_].set, bindless_set_};
-  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                    trace.pipeline);
-  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
-                          bounce_layout_, 0, 3, sets, 0, nullptr);
-  vkCmdPushConstants(cmd_, bounce_layout_, kBounceShaders, 0, sizeof(push),
-                     &push);
   uint32_t w = bounce_blur_[0].width;
   uint32_t h = bounce_blur_[0].height;
-  vkCmdTraceRaysKHR(cmd_, &trace.regions[0], &trace.regions[1],
-                    &trace.regions[2], &trace.regions[3], w, h, 1);
+  uint32_t groups_x = (w + kBounceTile - 1) / kBounceTile;
+  uint32_t groups_y = (h + kBounceTile - 1) / kBounceTile;
+  VkDescriptorSet sets[3]{set, ray_frames_[frame_slot_].set, bindless_set_};
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    bounce_pipelines_[variant].trace);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bounce_layout_,
+                          0, 3, sets, 0, nullptr);
+  vkCmdPushConstants(cmd_, bounce_layout_, kBounceShaders, 0, sizeof(push),
+                     &push);
+  vkCmdDispatch(cmd_, groups_x, groups_y, 1);
   bounce_wrote_ = true;
 
   GPUMark_("bounce smooth");
@@ -342,18 +384,23 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
     return Barrier(image.image, VK_IMAGE_ASPECT_COLOR_BIT, kGeneral, kGeneral,
                    kBounceStages, kStore, kBounceStages, kLoad | kStore);
   };
-  Barriers(cmd_, {written(history_out), written(info_out)});
+  Barriers(cmd_, {written(bounce_history_[now]), written(bounce_geometry_[now]),
+                  written(bounce_tiles_[0])});
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                    bounce_blur_pipelines_[variant]);
-  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bounce_layout_,
-                          0, 1, sets, 0, nullptr);
+                    bounce_pipelines_[variant].smooth);
   for (int step = 0; step < 2; step++) {
     push.reach[3] = static_cast<float>(step);
     vkCmdPushConstants(cmd_, bounce_layout_, kBounceShaders, 0, sizeof(push),
                        &push);
-    vkCmdDispatch(cmd_, (w + 7) / 8, (h + 7) / 8, 1);
-    // (Both: the next step writes what this one read.)
-    Barriers(cmd_, {written(bounce_blur_[0]), written(bounce_blur_[1])});
+    vkCmdDispatch(cmd_, groups_x, groups_y, 1);
+    if (step == 0) {
+      // (Both images: the steps are one shader, so as far as Vulkan can tell
+      // each writes both.)
+      Barriers(cmd_, {written(bounce_blur_[0]), written(bounce_blur_[1]),
+                      written(bounce_tiles_[1])});
+    } else {
+      Barriers(cmd_, {written(bounce_blur_[0])});
+    }
   }
   bounce_history_write_ ^= 1;
 
@@ -475,39 +522,40 @@ void RendererVK::CreateBounceLayout_() {
 }
 
 auto RendererVK::BouncePipelines_(bool multisampled) -> bool {
-  int variant = multisampled ? 1 : 0;
-  RayPipelineVK& trace = bounce_pipelines_[variant];
-  if (trace.pipeline != VK_NULL_HANDLE || trace.failed) {
-    return !trace.failed;
+  auto& pipelines = bounce_pipelines_[multisampled ? 1 : 0];
+  if (pipelines.smooth != VK_NULL_HANDLE || pipelines.failed) {
+    return !pipelines.failed;
   }
   if (bounce_layout_ == VK_NULL_HANDLE) {
     CreateBounceLayout_();
   }
-  auto fail = [&trace] {
-    trace.failed = true;
+  if (ForcedFailure() != "pipeline") {
+    pipelines.trace =
+        multisampled ? CreateBounceCompute_(kVkShaderBounceMsTraceComp,
+                                            sizeof(kVkShaderBounceMsTraceComp))
+                     : CreateBounceCompute_(kVkShaderBounceTraceComp,
+                                            sizeof(kVkShaderBounceTraceComp));
+    pipelines.smooth =
+        multisampled ? CreateBounceCompute_(kVkShaderBounceMsBlurComp,
+                                            sizeof(kVkShaderBounceMsBlurComp))
+                     : CreateBounceCompute_(kVkShaderBounceBlurComp,
+                                            sizeof(kVkShaderBounceBlurComp));
+  }
+  if (pipelines.trace == VK_NULL_HANDLE || pipelines.smooth == VK_NULL_HANDLE) {
+    pipelines.failed = true;
     g_core->logging->Log(LogName::kBaGraphics, LogLevel::kWarning,
                          "Can't create a pipeline for ray traced color"
                          " bleeding; it stays off.");
     return false;
-  };
-  if (ForcedFailure() == "pipeline") {
-    return fail();
   }
-  bool ok = multisampled
-                ? CreateRayPipeline_(
-                      "Ray traced color bleeding (MSAA)", kVkShaderBounceMsRgen,
-                      sizeof(kVkShaderBounceMsRgen), bounce_layout_, &trace)
-                : CreateRayPipeline_(
-                      "Ray traced color bleeding", kVkShaderBounceRgen,
-                      sizeof(kVkShaderBounceRgen), bounce_layout_, &trace);
-  if (!ok) {
-    return false;
-  }
+  return true;
+}
+
+auto RendererVK::CreateBounceCompute_(const uint32_t* code, size_t size)
+    -> VkPipeline {
   VkShaderModuleCreateInfo minfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-  minfo.codeSize = multisampled ? sizeof(kVkShaderBounceMsBlurComp)
-                                : sizeof(kVkShaderBounceBlurComp);
-  minfo.pCode =
-      multisampled ? kVkShaderBounceMsBlurComp : kVkShaderBounceBlurComp;
+  minfo.codeSize = size;
+  minfo.pCode = code;
   VkShaderModule module{};
   BA_VK_CHECK(vkCreateShaderModule(device_, &minfo, nullptr, &module));
   VkComputePipelineCreateInfo cinfo{
@@ -517,15 +565,11 @@ auto RendererVK::BouncePipelines_(bool multisampled) -> bool {
   cinfo.stage.module = module;
   cinfo.stage.pName = "main";
   cinfo.layout = bounce_layout_;
-  VkResult result =
-      vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cinfo, nullptr,
-                               &bounce_blur_pipelines_[variant]);
+  VkPipeline pipeline{};
+  VkResult result = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cinfo,
+                                             nullptr, &pipeline);
   vkDestroyShaderModule(device_, module, nullptr);
-  if (result != VK_SUCCESS) {
-    DestroyRayPipeline_(&trace);
-    return fail();
-  }
-  return true;
+  return result == VK_SUCCESS ? pipeline : VK_NULL_HANDLE;
 }
 
 auto RendererVK::BounceCombinePipeline_(VkFormat color_format,
@@ -554,12 +598,14 @@ auto RendererVK::BounceCombinePipeline_(VkFormat color_format,
 void RendererVK::DestroyBounceResources_() {
   for (int i = 0; i < 2; i++) {
     DestroyImageNow(&bounce_history_[i]);
-    DestroyImageNow(&bounce_info_[i]);
+    DestroyImageNow(&bounce_geometry_[i]);
+    DestroyImageNow(&bounce_age_[i]);
     DestroyImageNow(&bounce_blur_[i]);
-    DestroyRayPipeline_(&bounce_pipelines_[i]);
+    DestroyImageNow(&bounce_tiles_[i]);
     // (Destroying null handles does nothing.)
-    vkDestroyPipeline(device_, bounce_blur_pipelines_[i], nullptr);
-    bounce_blur_pipelines_[i] = VK_NULL_HANDLE;
+    vkDestroyPipeline(device_, bounce_pipelines_[i].trace, nullptr);
+    vkDestroyPipeline(device_, bounce_pipelines_[i].smooth, nullptr);
+    bounce_pipelines_[i] = {};
   }
   vkDestroyPipelineLayout(device_, bounce_layout_, nullptr);
   vkDestroyDescriptorPool(device_, bounce_pool_, nullptr);

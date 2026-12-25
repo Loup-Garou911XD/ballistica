@@ -1466,6 +1466,9 @@ void RendererVK::CreateDevice_() {
       device_props_.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
       && (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT)
       && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
+  // For color bleeding (see WantRayTracing_).
+  enabled.shaderStorageImageExtendedFormats =
+      supported.shaderStorageImageExtendedFormats;
   enabled.textureCompressionBC = supported.textureCompressionBC;
   enabled.textureCompressionETC2 = supported.textureCompressionETC2;
   enabled.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
