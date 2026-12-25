@@ -341,6 +341,7 @@ void RendererVK::TraceReflections_(ImageVK* depth,
       image->layout = VK_IMAGE_LAYOUT_GENERAL;
     }
   }
+  GPUMark_("reflect trace");
   Barriers(cmd_, before);
 
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,

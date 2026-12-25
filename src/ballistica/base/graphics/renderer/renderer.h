@@ -108,6 +108,9 @@ class Renderer {
   /// Turn GPU frame timing (the part of BA_RENDER_PROFILE the renderer
   /// does) on or off, for renderers that can. Graphics context only.
   virtual void SetGPUProfile(bool on) {}
+  /// GPU time by pass since the last call, as text to log; empty if this
+  /// renderer doesn't measure it.
+  virtual auto TakeGPUPassTimes() -> std::string { return {}; }
 
   // Used when recreating contexts.
   virtual void Unload();

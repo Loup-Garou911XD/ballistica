@@ -321,6 +321,7 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
   push.ray_dy[3] = inv.m[15] / (0.5f * inv.m[11] + inv.m[15]);
 
   // Trace.
+  GPUMark_("bounce trace");
   const RayPipelineVK& trace = bounce_pipelines_[variant];
   VkDescriptorSet sets[3]{set, ray_frames_[frame_slot_].set, bindless_set_};
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
@@ -335,6 +336,7 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
                     &trace.regions[2], &trace.regions[3], w, h, 1);
   bounce_wrote_ = true;
 
+  GPUMark_("bounce smooth");
   // Smooth, each step from what the one before wrote.
   auto written = [&](const ImageVK& image) {
     return Barrier(image.image, VK_IMAGE_ASPECT_COLOR_BIT, kGeneral, kGeneral,
@@ -355,6 +357,7 @@ void RendererVK::RunBounce_(ImageVK* color, ImageVK* depth,
   }
   bounce_history_write_ ^= 1;
 
+  GPUMark_("bounce combine");
   // Combine, in a scope of its own without depth, which it reads.
   if (color->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
     AttachmentBarrier_(color);

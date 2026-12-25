@@ -81,7 +81,7 @@ below). Environment variables override the settings, for testing:
 | `BA_VULKAN_PREPASS=0/1` | Debug builds: the depth prepass never or always, instead of only when it pays off (see "Depth prepass"). |
 | `BA_VULKAN_CORE13=0` | Use the extensions for the 1.3 features even on a 1.3 device, to test the path older devices take. |
 | `BA_AUTOMATION_LOCAL=1` | Local only, see below. Turns on the automation capture subsystem. |
-| `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries (without uploads and acceleration structure builds, see "Ray tracing"). Needs `ba.gfx` at INFO. |
+| `BA_RENDER_PROFILE=1` | The engine's CPU render profile, every 5 seconds; Vulkan adds GPU time per frame from timestamp queries (without uploads and acceleration structure builds), and by pass (those included, as "uploads"). Needs `ba.gfx` at INFO. |
 
 Graphics log output (device choice, texture compression, validation
 messages) goes to the `ba.gfx` logger; `BA_LOG_LEVELS="ba.gfx=DEBUG"`

@@ -1661,8 +1661,10 @@ void RendererVK::SetGPUProfile(bool on) {
   gpu_profile_ = on;
   // Frames still in flight were timed for an earlier window.
   for (auto& frame : frames_) {
-    frame.timed = false;
+    frame.timed = frame.upload_timed = false;
   }
+  gpu_pass_ns_.clear();
+  gpu_pass_frames_ = 0;
   // The pool is made the first time it's wanted and kept after that.
   if (on && timestamp_pool_ == VK_NULL_HANDLE && timestamp_valid_bits_ > 0
       && device_props_.limits.timestampPeriod > 0.0f) {
@@ -1671,7 +1673,7 @@ void RendererVK::SetGPUProfile(bool on) {
                           : (uint64_t{1} << timestamp_valid_bits_) - 1;
     VkQueryPoolCreateInfo qinfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qinfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qinfo.queryCount = 2 * kFramesInFlight;
+    qinfo.queryCount = kGPUQueriesPerSlot * kFramesInFlight;
     BA_VK_CHECK(vkCreateQueryPool(device_, &qinfo, nullptr, &timestamp_pool_));
   }
 }
@@ -1714,23 +1716,105 @@ void RendererVK::SetLook(const RenderLook& look) {
 }
 
 void RendererVK::ReadGPUTimestamps_(FrameResources* frame) {
+  auto base = static_cast<uint32_t>(frame - frames_) * kGPUQueriesPerSlot;
+  uint64_t stamps[kMaxGPUMarks]{};
+  // The frame's fence has signaled, so the results are there.
+  auto read = [&](uint32_t first, uint32_t count) {
+    return vkGetQueryPoolResults(device_, timestamp_pool_, first, count,
+                                 count * sizeof(stamps[0]), stamps,
+                                 sizeof(stamps[0]), VK_QUERY_RESULT_64_BIT)
+           == VK_SUCCESS;
+  };
+  if (frame->upload_timed) {
+    frame->upload_timed = false;
+    if (read(base + kMaxGPUMarks, 2)) {
+      AddGPUPassTime_("uploads", stamps[0], stamps[1]);
+    }
+  }
   if (!frame->timed) {
     return;
   }
   frame->timed = false;
-  auto slot = static_cast<uint32_t>(frame - frames_);
-  uint64_t stamps[2]{};
-  // The frame's fence has signaled, so the results are there.
-  if (vkGetQueryPoolResults(device_, timestamp_pool_, slot * 2, 2,
-                            sizeof(stamps), stamps, sizeof(stamps[0]),
-                            VK_QUERY_RESULT_64_BIT)
-      != VK_SUCCESS) {
+  auto count = static_cast<uint32_t>(frame->gpu_marks.size());
+  if (count < 2 || !read(base, count)) {
     return;
   }
-  uint64_t ticks = (stamps[1] - stamps[0]) & timestamp_mask_;
+  for (uint32_t i = 0; i + 1 < count; i++) {
+    AddGPUPassTime_(frame->gpu_marks[i], stamps[i], stamps[i + 1]);
+  }
+  gpu_pass_frames_++;
+  uint64_t ticks = (stamps[count - 1] - stamps[0]) & timestamp_mask_;
   stats()->gpu_ns += static_cast<int64_t>(
       static_cast<double>(ticks) * device_props_.limits.timestampPeriod);
   stats()->gpu_frames++;
+}
+
+void RendererVK::GPUMark_(const char* name) {
+  FrameResources& frame = frames_[frame_slot_];
+  // (The last one is kept for the frame's end.)
+  if (cmd_ == VK_NULL_HANDLE || !frame.timed
+      || frame.gpu_marks.size() + 1 >= kMaxGPUMarks) {
+    return;
+  }
+  // Another piece of the same pass.
+  if (!frame.gpu_marks.empty() && strcmp(frame.gpu_marks.back(), name) == 0) {
+    return;
+  }
+  g_vk.cmd_write_timestamp2(
+      cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamp_pool_,
+      static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot
+          + static_cast<uint32_t>(frame.gpu_marks.size()));
+  frame.gpu_marks.push_back(name);
+}
+
+auto RendererVK::GPUPassName_(const RenderTargetVK* target) const -> const
+    char* {
+  auto* view = static_cast<const RenderViewDataVK*>(view_data());
+  if (view->light_render_target.get() == target) {
+    return "light";
+  }
+  if (view->light_shadow_render_target.get() == target) {
+    return "shadow";
+  }
+  if (view->camera_render_target.get() == target
+      || view->camera_msaa_render_target.get() == target) {
+    return "world";
+  }
+  for (auto& buffer : view->blur_buffers) {
+    if (buffer.get() == target) {
+      return "blur";
+    }
+  }
+  return view == main_view_data() ? "screen" : "texture view";
+}
+
+void RendererVK::AddGPUPassTime_(const char* name, uint64_t begin,
+                                 uint64_t end) {
+  auto ns = static_cast<int64_t>(
+      static_cast<double>((end - begin) & timestamp_mask_)
+      * device_props_.limits.timestampPeriod);
+  for (auto& entry : gpu_pass_ns_) {
+    if (entry.first == name) {
+      entry.second += ns;
+      return;
+    }
+  }
+  gpu_pass_ns_.emplace_back(name, ns);
+}
+
+auto RendererVK::TakeGPUPassTimes() -> std::string {
+  std::string out;
+  for (auto& entry : gpu_pass_ns_) {
+    char text[96];
+    snprintf(text, sizeof(text), "%s%s %.1f", out.empty() ? "" : ", ",
+             entry.first.c_str(),
+             1.0e-3 * static_cast<double>(entry.second)
+                 / std::max(1, gpu_pass_frames_));
+    out += text;
+  }
+  gpu_pass_ns_.clear();
+  gpu_pass_frames_ = 0;
+  return out;
 }
 
 void RendererVK::CreatePipelineObjects_() {
@@ -2589,6 +2673,15 @@ auto RendererVK::UploadCommands() -> VkCommandBuffer {
     binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     BA_VK_CHECK(vkBeginCommandBuffer(frame.upload_cmd, &binfo));
     upload_cmd_ = frame.upload_cmd;
+    if (gpu_profile_ && timestamp_pool_ != VK_NULL_HANDLE) {
+      uint32_t first = static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot
+                       + kMaxGPUMarks;
+      vkCmdResetQueryPool(upload_cmd_, timestamp_pool_, first, 2);
+      g_vk.cmd_write_timestamp2(upload_cmd_,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                timestamp_pool_, first);
+      frame.upload_timed = true;
+    }
   }
   return upload_cmd_;
 }
@@ -2644,10 +2737,11 @@ void RendererVK::BeginFrameIfNeeded_() {
   binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   BA_VK_CHECK(vkBeginCommandBuffer(frame.cmd, &binfo));
   if (gpu_profile_ && timestamp_pool_ != VK_NULL_HANDLE) {
-    auto first = static_cast<uint32_t>(frame_slot_ * 2);
-    vkCmdResetQueryPool(frame.cmd, timestamp_pool_, first, 2);
+    auto first = static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot;
+    vkCmdResetQueryPool(frame.cmd, timestamp_pool_, first, kMaxGPUMarks);
     g_vk.cmd_write_timestamp2(frame.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                               timestamp_pool_, first);
+    frame.gpu_marks.assign(1, "begin");
     frame.timed = true;
   }
   if (ray_tracing_) {
@@ -2694,9 +2788,11 @@ void RendererVK::EndFrame_() {
                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   }
   if (frame.timed) {
-    g_vk.cmd_write_timestamp2(cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-                              timestamp_pool_,
-                              static_cast<uint32_t>(frame_slot_ * 2 + 1));
+    g_vk.cmd_write_timestamp2(
+        cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamp_pool_,
+        static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot
+            + static_cast<uint32_t>(frame.gpu_marks.size()));
+    frame.gpu_marks.push_back("end");
   }
   BA_VK_CHECK(vkEndCommandBuffer(cmd_));
 
@@ -2712,6 +2808,12 @@ void RendererVK::EndFrame_() {
       {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
   uint32_t cmd_count = 0;
   if (upload_cmd_ != VK_NULL_HANDLE) {
+    if (frame.upload_timed) {
+      g_vk.cmd_write_timestamp2(
+          upload_cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamp_pool_,
+          static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot
+              + kMaxGPUMarks + 1);
+    }
     BA_VK_CHECK(vkEndCommandBuffer(upload_cmd_));
     cinfos[cmd_count++].commandBuffer = upload_cmd_;
     upload_cmd_ = VK_NULL_HANDLE;
@@ -2869,6 +2971,7 @@ void RendererVK::BeginRendering_(RenderTargetVK* target, bool fresh,
   }
   ImageVK* depth = target->depth_image();
   stats()->target_begins++;
+  GPUMark_(GPUPassName_(target));
 
   if (target->samples() != VK_SAMPLE_COUNT_1_BIT) {
     // These stay in attachment layouts, so nothing else orders this
@@ -4588,6 +4691,7 @@ void RendererVK::BlitBuffer(RenderTarget* src_in, RenderTarget* dst_in,
     return;
   }
   stats()->blits++;
+  GPUMark_(src->samples() != VK_SAMPLE_COUNT_1_BIT ? "resolve" : "blit");
   if (src->samples() != VK_SAMPLE_COUNT_1_BIT) {
     ResolveMultisampled_(src, dst, depth, invalidate_source);
     return;
@@ -4731,12 +4835,16 @@ auto RendererVK::WantsDepthPrepass() -> bool {
   return (ray_features_ & (kObjectRayShadows | kObjectRayAO)) != 0;
 }
 
-void RendererVK::SetDepthPrepass(DepthPrepass stage) { depth_prepass_ = stage; }
+void RendererVK::SetDepthPrepass(DepthPrepass stage) {
+  depth_prepass_ = stage;
+  GPUMark_(stage == DepthPrepass::kDrawing ? "prepass" : "world");
+}
 
 void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   // The main view's opaque world is in the camera target, and what its
   // draws recorded for the ray traced passes, if this frame has those (see
   // ray_surfaces_vk.cc).
+  GPUMark_("world late");
   if (!surfaces_cleared_ || surfaces_used_) {
     return;
   }
@@ -4764,6 +4872,7 @@ void RendererVK::CameraOpaqueDone(FrameDef* frame_def) {
   // Back to drawing into the camera target, where the transparent
   // passes carry on, starting with the traced reflections.
   BeginRendering_(target, false, false, nullptr, false);
+  GPUMark_("world late");
   if (reflect) {
     CombineReflections_(target->color_image()->format, depth->format,
                         target->samples());

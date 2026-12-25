@@ -128,6 +128,7 @@ class RendererVK : public Renderer {
   void SetDebugView(int view) override;
   void SetLook(const RenderLook& look) override;
   void SetGPUProfile(bool on) override;
+  auto TakeGPUPassTimes() -> std::string override;
 
   void Load() override;
   void Unload() override;
@@ -464,8 +465,12 @@ class RendererVK : public Renderer {
     BufferVK uniforms;
     VkDescriptorSet uniform_set{};
     VkDeviceSize uniform_used{};
-    /// Whether this frame's command buffer wrote GPU timestamps.
+    /// Whether this frame's command buffer writes GPU timestamps.
     bool timed{};
+    /// Whether its upload commands did (always their own pair).
+    bool upload_timed{};
+    /// What starts at each of the frame's timestamps, in order.
+    std::vector<const char*> gpu_marks;
     /// Motion matrices for this frame's draws (see MotionSlot_); slot 0
     /// is identity.
     BufferVK motion;
@@ -1035,9 +1040,20 @@ class RendererVK : public Renderer {
   uint64_t frame_number_{1};
   uint64_t completed_frame_number_{};
 
-  // GPU timing under BA_RENDER_PROFILE: a begin and end timestamp per
-  // frame slot, added to stats() for the graphics server to log.
+  // GPU timing under BA_RENDER_PROFILE: timestamps where each pass starts
+  // and at the frame's end, plus a pair around the upload commands. Whole
+  // frames go to stats() for the graphics server to log, passes to
+  // TakeGPUPassTimes. Passes can overlap on the GPU, so a pass's time is
+  // what it added, not all it did.
+  static constexpr uint32_t kMaxGPUMarks = 62;
+  static constexpr uint32_t kGPUQueriesPerSlot = kMaxGPUMarks + 2;
   void ReadGPUTimestamps_(FrameResources* frame);
+  /// Note that the pass called `name` (a literal) starts here.
+  void GPUMark_(const char* name);
+  auto GPUPassName_(const RenderTargetVK* target) const -> const char*;
+  void AddGPUPassTime_(const char* name, uint64_t begin, uint64_t end);
+  std::vector<std::pair<std::string, int64_t>> gpu_pass_ns_;
+  int gpu_pass_frames_{};
   VkQueryPool timestamp_pool_{};
   uint64_t timestamp_mask_{};
   uint32_t timestamp_valid_bits_{};

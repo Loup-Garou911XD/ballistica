@@ -283,6 +283,10 @@ void GraphicsServer::UpdateRenderProfile_(double preprocess_ms,
              1.0e-3 * static_cast<double>(stats->gpu_ns)
                  / static_cast<double>(stats->gpu_frames));
     g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo, buffer);
+    if (auto passes = renderer()->TakeGPUPassTimes(); !passes.empty()) {
+      g_core->logging->Log(LogName::kBaGraphics, LogLevel::kInfo,
+                           "render profile (gpu passes, us): " + passes);
+    }
   }
   stats->ResetCounts();
 
