@@ -3773,15 +3773,21 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       set_count = kSlotCount;
       break;
   }
-  for (uint32_t i = 0; i < set_count; i++) {
-    if (sets[i] != bound_sets_[i]) {
-      // Rebind from the first changed one on.
-      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              pipeline_layout_, i, set_count - i, sets + i, 0,
-                              nullptr);
-      std::copy(sets + i, sets + set_count, bound_sets_ + i);
-      break;
-    }
+  // Rebind from the first to the last changed one. (With one layout for
+  // everything, that leaves the others bound.)
+  uint32_t set_begin = 0;
+  while (set_begin < set_count && sets[set_begin] == bound_sets_[set_begin]) {
+    set_begin++;
+  }
+  while (set_count > set_begin
+         && sets[set_count - 1] == bound_sets_[set_count - 1]) {
+    set_count--;
+  }
+  if (set_begin < set_count) {
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipeline_layout_, set_begin, set_count - set_begin,
+                            sets + set_begin, 0, nullptr);
+    std::copy(sets + set_begin, sets + set_count, bound_sets_ + set_begin);
   }
 
   // GL-style matrices; the vertex shader remaps depth for Vulkan.
