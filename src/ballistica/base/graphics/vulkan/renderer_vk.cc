@@ -4185,6 +4185,16 @@ void RendererVK::SetMaterialTexture_(Material* m, TextureSlot slot,
 
 void RendererVK::BindFrameUniforms_() {
   auto* gs = g_base->graphics_server;
+  // The rest holds for the whole frame, but for the lights (see
+  // SetViewLights).
+  int light_shadow_state = gs->light_shadow_projection_matrix_state();
+  int cam_pos_state = gs->cam_pos_state();
+  if (uniforms_bound_ && light_shadow_state == uniforms_light_shadow_state_
+      && cam_pos_state == uniforms_cam_pos_state_) {
+    return;
+  }
+  uniforms_light_shadow_state_ = light_shadow_state;
+  uniforms_cam_pos_state_ = cam_pos_state;
   FrameUniforms u{};
   memcpy(u.light_shadow_projection, gs->light_shadow_projection_matrix().m,
          sizeof(u.light_shadow_projection));

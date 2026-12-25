@@ -55,6 +55,8 @@ void RendererVK::DestroyLightResources_() {
 void RendererVK::SetViewLights(const std::vector<LightDef>* lights) {
   lights_active_ = false;
   lights_uploaded_ = 0;
+  // The frame uniforms have the count.
+  uniforms_bound_ = false;
   // Color bleeding lights what its rays hit with them whether draws take
   // them or not.
   bool draws = (ray_features_ & kObjectRayLights) != 0 && lights

@@ -1090,6 +1090,9 @@ class RendererVK : public Renderer {
   /// What's bound at kFrameSet in this frame's command buffer.
   FrameUniforms bound_uniforms_{};
   bool uniforms_bound_{};
+  /// The states (see GraphicsServer) of the matrices those came from.
+  int uniforms_light_shadow_state_{};
+  int uniforms_cam_pos_state_{};
   std::vector<VkDescriptorPool> descriptor_pools_;
   std::unordered_map<VkDescriptorSet, VkDescriptorPool> set_pools_;
   VkPipelineLayout pipeline_layout_{};
