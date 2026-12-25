@@ -41,6 +41,22 @@ auto NowSeconds() -> double {
       .count();
 }
 
+/// Whether a matrix differs from identity by more than `turn` in its first
+/// three rows (rotation and scale) or `shift` in its last (translation).
+auto IsMotion(const Matrix44f& m, float turn, float shift) -> bool {
+  for (int e = 0; e < 16; e++) {
+    if (std::abs(m.m[e] - kMatrix44fIdentity.m[e]) > (e >= 12 ? shift : turn)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Rounding: model to world matrices go through the camera's, so they
+/// differ a little from frame to frame while the camera moves.
+constexpr float kRoundingTurn = 0.0001f;
+constexpr float kRoundingShift = 0.0005f;
+
 }  // namespace
 
 void RendererVK::CreateHistoryResources_() {
@@ -129,7 +145,8 @@ auto RendererVK::HistoryAttachment_(RenderTarget* target, const ImageVK* color,
 
 void RendererVK::BeginHistoryFrame_() {
   FrameResources& frame = frames_[frame_slot_];
-  frame.motion_used = 1;
+  frame.motion_used = kFirstMotionSlot;
+  std::fill(std::begin(moved_boxes_), std::end(moved_boxes_), MovedBoxVK{});
   std::swap(motion_prev_, motion_now_);
   motion_now_.ids.clear();
   motion_now_.model_worlds.clear();
@@ -176,10 +193,10 @@ void RendererVK::BeginHistoryFrame_() {
 
 void RendererVK::EndHistoryFrame_() {
   FrameResources& frame = frames_[frame_slot_];
-  if (frame.motion_used > 1) {
-    vmaFlushAllocation(allocator_, frame.motion.allocation, 0,
-                       frame.motion_used * sizeof(Matrix44f));
-  }
+  memcpy(static_cast<uint8_t*>(frame.motion.mapped) + sizeof(Matrix44f),
+         moved_boxes_, sizeof(moved_boxes_));
+  vmaFlushAllocation(allocator_, frame.motion.allocation, 0,
+                     frame.motion_used * sizeof(Matrix44f));
 
   uint32_t w = history_need_w_;
   uint32_t h = history_need_h_;
@@ -245,6 +262,9 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
     view_now_set_ = true;
   }
   if (id == 0) {
+    // Nothing says whether it moved. What's placed by its vertices alone
+    // didn't.
+    ray_draw_moved_ = IsMotion(model_world, kRoundingTurn, kRoundingShift);
     return 0.0f;
   }
   // Shows nothing now, and counts as new once it does.
@@ -273,6 +293,7 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
   }
   FrameResources& frame = frames_[frame_slot_];
   if (frame.motion_used >= kMaxMotionSlots) {
+    ray_draw_moved_ = true;
     return -1.0f;
   }
   // Undo this frame's placement, then redo last frame's (row-vector
@@ -281,13 +302,10 @@ auto RendererVK::MotionSlot_(uint64_t id, const Matrix44f& model_world)
   // Moved enough to matter for what it shadows and occludes: more than
   // a few thousandths of a unit, or of a radian or so (idle sway
   // doesn't count).
-  for (int e = 0; e < 16; e++) {
-    float limit = e >= 12 ? 0.005f : 0.002f;
-    if (std::abs(motion.m[e] - kMatrix44fIdentity.m[e]) > limit) {
-      ray_draw_moving_ = true;
-      break;
-    }
+  if (IsMotion(motion, 0.002f, 0.005f)) {
+    ray_draw_moving_ = true;
   }
+  ray_draw_moved_ = IsMotion(motion, kRoundingTurn, kRoundingShift);
   memcpy(static_cast<uint8_t*>(frame.motion.mapped)
              + frame.motion_used * sizeof(Matrix44f),
          motion.m, sizeof(Matrix44f));

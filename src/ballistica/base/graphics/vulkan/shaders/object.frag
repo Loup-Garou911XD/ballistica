@@ -82,7 +82,8 @@ layout(set = 5, binding = 0) uniform FrameUniforms {
 // Last frame's (shadow, occlusion, distance to camera, frames). Frames
 // has 0.5 added where a ray hit something moving (see RayLight).
 layout(set = 5, binding = 1) uniform sampler2D history_tex;
-// World space to last frame's world space, by motion slot.
+// World space to last frame's world space, by motion slot. Slots 1 to 4
+// hold boxes instead (see MovedNear).
 layout(std430, set = 5, binding = 2) readonly buffer Motion {
   mat4 motion[];
 };
@@ -111,12 +112,13 @@ layout(location = 4) out vec4 out_material;
 // last frame (its row's moving flag; see RendererVK::AddRayInstance_).
 bool g_hit_moving = false;
 
-// Distance to the first opaque hit, or -1 for none.
-float TraceHit(vec3 origin, vec3 dir, float t_max) {
+// Distance to the first opaque hit on instances `mask` takes in, or -1 for
+// none.
+float TraceHit(vec3 origin, vec3 dir, float t_max, uint mask) {
   rayQueryEXT q;
   rayQueryInitializeEXT(
-      q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-      0xFF, origin, 0.0, dir, t_max);
+      q, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, mask,
+      origin, 0.0, dir, t_max);
   while (rayQueryProceedEXT(q)) {
   }
   if (rayQueryGetIntersectionTypeEXT(q, true)
@@ -128,6 +130,31 @@ float TraceHit(vec3 origin, vec3 dir, float t_max) {
     return rayQueryGetIntersectionTEXT(q, true);
   }
   return -1.0;
+}
+
+// Keep in step with RendererVK::kRayMaskMoved: only what moved at all since
+// last frame.
+const uint kMaskAll = 0xFFu;
+const uint kMaskMoved = 0x02u;
+
+// RendererVK::kMovedBoxes.
+const int kMovedBoxes = 8;
+
+// Whether anything that moved since last frame may be within `reach` of the
+// box with corners a and b, going by the boxes around all of it (motion
+// slots 1 on, two each; see RendererVK::AddMovedBox_).
+bool MovedNear(vec3 a, vec3 b, float reach) {
+  vec3 lo = min(a, b) - reach;
+  vec3 hi = max(a, b) + reach;
+  for (int i = 0; i < kMovedBoxes; i++) {
+    int slot = 1 + (i >> 1);
+    int column = 2 * (i & 1);
+    if (all(lessThanEqual(lo, motion[slot][column + 1].xyz))
+        && all(greaterThanEqual(hi, motion[slot][column].xyz))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // A per-pixel value in [0, 1). Fixed without history, so the pattern
@@ -142,8 +169,8 @@ float PixelNoise(vec2 offset) {
 }
 
 // How much of the sun this point sees (0-1), from `rays` rays at points
-// on its disc.
-float ShadowVisibility(vec3 origin, int rays) {
+// on its disc. mask: which instances count.
+float ShadowVisibility(vec3 origin, int rays, uint mask) {
   vec3 sun = frame.sun_dir.xyz;
   float cone = frame.history.y;
   vec3 t, b;
@@ -169,7 +196,7 @@ float ShadowVisibility(vec3 origin, int rays) {
       float phi = 6.2831853 * s.y;
       dir = normalize(sun + t * (r * cos(phi)) + b * (r * sin(phi)));
     }
-    if (TraceHit(origin, dir, 100.0) < 0.0) {
+    if (TraceHit(origin, dir, 100.0, mask) < 0.0) {
       lit += 1.0;
     }
   }
@@ -180,13 +207,13 @@ float ShadowVisibility(vec3 origin, int rays) {
 // occluding more. s (each 0-1) picks its direction, cosine-weighted
 // around the normal n: how far it tilts from n (x) and which way (y); t
 // and b are n's Basis.
-float Occlusion(vec3 origin, vec3 n, vec3 t, vec3 b, vec2 s) {
+float Occlusion(vec3 origin, vec3 n, vec3 t, vec3 b, vec2 s, uint mask) {
   float radius = frame.ray_params.z;
   float phi = 6.2831853 * s.y;
   float r = sqrt(s.x);
   vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi))
                        + n * sqrt(1.0 - s.x));
-  float hit = TraceHit(origin, dir, radius);
+  float hit = TraceHit(origin, dir, radius, mask);
   return hit >= 0.0 ? 1.0 - hit / radius : 0.0;
 }
 
@@ -201,7 +228,8 @@ float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
   for (int i = 0; i < rays; i++) {
     occlusion += Occlusion(origin, n, t, b,
                            vec2((float(i) + jitter) / float(rays),
-                                fract(float(i) * 0.618034 + spin)));
+                                fract(float(i) * 0.618034 + spin)),
+                           kMaskAll);
   }
   return 1.0 - occlusion / float(rays);
 }
@@ -211,15 +239,15 @@ float OcclusionVisibility(vec3 origin, vec3 n, int rays) {
 // sequence, from a different start per pixel). PixelNoise doesn't do for
 // this: its values at two offsets move together, so few rays would miss
 // most directions and get the occlusion wrong.
-float SettledOcclusionVisibility(vec3 origin, vec3 n, int rays) {
+float SettledOcclusionVisibility(vec3 origin, vec3 n, int rays, uint mask) {
   vec3 t, b;
   Basis(n, t, b);
   vec2 start = SequenceStart(gl_FragCoord.xy);
   float first = frame.history_size.w * float(rays);
   float occlusion = 0.0;
   for (int i = 0; i < rays; i++) {
-    occlusion +=
-        Occlusion(origin, n, t, b, SequenceSample(start, first + float(i)));
+    occlusion += Occlusion(origin, n, t, b,
+                           SequenceSample(start, first + float(i)), mask);
   }
   return 1.0 - occlusion / float(rays);
 }
@@ -228,6 +256,12 @@ float SettledOcclusionVisibility(vec3 origin, vec3 n, int rays) {
 // cap shrinks with the frame rate; this is about 47 fps, clear of a
 // steady 50 or 60.
 const float kSettledMinFrames = 7.5;
+
+// How close to 1 history has to be to count as fully lit or fully open.
+// (Averaging 16 frames in half floats stops short of 1 by up to 0.004.)
+// After one ray found otherwise, it takes a shadow about 40 frames to get
+// back here.
+const float kFullyLit = 0.9955;
 
 // Last frame's history for this surface, or a = 0 for none: the draw
 // is new, there's no history this frame, the point was off screen, or
@@ -361,7 +395,8 @@ vec3 FrameLights(vec3 n) {
       float d = length(to_light);
       // Inside the core (a shield's carrier): lit.
       float t_max = d - light.color_core.w;
-      if (t_max > 0.01 && TraceHit(origin, to_light / d, t_max) >= 0.0) {
+      if (t_max > 0.01
+          && TraceHit(origin, to_light / d, t_max, kMaskAll) >= 0.0) {
         vec3 term;
         LightTerm(light, v_world, n, face, on_object, term);
         sum -= term;
@@ -417,9 +452,30 @@ float RayLight() {
   if (fresh) {
     ao_rays = min(2 * ao_rays, 16);
   }
+  // Where a still surface has been fully lit or open for long, only what
+  // moved can change that, so rays go for just that, and only where it's
+  // near. Every fourth frame (taking turns by 8x8 pixels, so whole groups
+  // of pixels skip together) traces as usual, against missing the rare ray
+  // that finds a little shadow.
+  bool still = false;
+  if (kRayHistory && pc.params.w == 0.0 && h.a > 15.5) {
+    uvec2 tile = uvec2(gl_FragCoord.xy) >> 3;
+    still = ((tile.x + 2u * tile.y + uint(frame.history_size.w)) & 3u) != 0u;
+  }
   vec2 vis = vec2(1.0);
   if (kRayShadows) {
-    vis.x = ShadowVisibility(origin, shadow_rays);
+    if (still && h.r > kFullyLit) {
+      // As far up as anything that moved goes.
+      vec3 sun = frame.sun_dir.xyz;
+      float up = sun.y > 0.05
+                     ? max(motion[1][0].w - origin.y, 0.0) / sun.y
+                     : 100.0;
+      if (MovedNear(origin, origin + sun * up, frame.history.y * up)) {
+        vis.x = ShadowVisibility(origin, shadow_rays, kMaskMoved);
+      }
+    } else {
+      vis.x = ShadowVisibility(origin, shadow_rays, kMaskAll);
+    }
   }
   if (kRayAO) {
     // With something moving in reach, this frame counts for half of the
@@ -429,7 +485,11 @@ float RayLight() {
                    && h.a >= frame.history.w - 1.0
                    && ao_rays > settled_rays && !g_hit_moving;
     if (settled) {
-      vis.y = SettledOcclusionVisibility(origin, n, settled_rays);
+      bool open = still && h.g > kFullyLit;
+      if (!open || MovedNear(origin, origin, frame.ray_params.z)) {
+        vis.y = SettledOcclusionVisibility(origin, n, settled_rays,
+                                           open ? kMaskMoved : kMaskAll);
+      }
     }
     if (!settled || g_hit_moving) {
       vis.y = OcclusionVisibility(origin, n, ao_rays);

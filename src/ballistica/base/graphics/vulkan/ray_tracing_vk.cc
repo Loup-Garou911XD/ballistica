@@ -564,7 +564,12 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
     }
     // Shaders find the instance's row (what the ray hit) by this.
     instance.instanceCustomIndex = rf.count;
-    instance.mask = 0xFF;
+    // Shadow and occlusion rays can go for just what moved.
+    instance.mask = kRayMaskStill;
+    if (moving || ray_draw_moved_) {
+      instance.mask |= kRayMaskMoved;
+      AddMovedBox_(geometry);
+    }
     // Reflection rays cull what drawing culls (shadow and occlusion rays
     // hit both sides). Facing goes by the mesh's own winding, whatever
     // the transform; mirroring ones come with flipped culling. (What GL
@@ -590,6 +595,50 @@ void RendererVK::AddRayInstance_(RayMeshVK* mesh,
   }
   // Past capacity, count on: the next frame in this slot grows to fit.
   rf.count++;
+}
+
+void RendererVK::AddMovedBox_(const RayGeometryVK& geometry) {
+  const float* m = ray_model_world_;
+  float lo[3];
+  float hi[3];
+  for (int a = 0; a < 3; a++) {
+    lo[a] = hi[a] = m[12 + a];
+    for (int c = 0; c < 3; c++) {
+      float p = m[c * 4 + a] * geometry.lo[c];
+      float q = m[c * 4 + a] * geometry.hi[c];
+      lo[a] += std::min(p, q);
+      hi[a] += std::max(p, q);
+    }
+  }
+  if (std::equal(geometry.lo, geometry.lo + 3, geometry.hi)) {
+    // No bounds, so it could be anywhere.
+    std::fill_n(lo, 3, -1e6f);
+    std::fill_n(hi, 3, 1e6f);
+  }
+  // Into the box whose area from above grows least, or a new one where
+  // that's by more than about a character's.
+  MovedBoxVK* best = nullptr;
+  float best_growth = 1.0f;
+  for (auto& b : moved_boxes_) {
+    if (b.lo[0] > b.hi[0]) {
+      if (best == nullptr || best_growth > 1.0f) {
+        best = &b;
+      }
+      break;
+    }
+    float growth = (std::max(b.hi[0], hi[0]) - std::min(b.lo[0], lo[0]))
+                       * (std::max(b.hi[2], hi[2]) - std::min(b.lo[2], lo[2]))
+                   - (b.hi[0] - b.lo[0]) * (b.hi[2] - b.lo[2]);
+    if (best == nullptr || growth < best_growth) {
+      best_growth = growth;
+      best = &b;
+    }
+  }
+  for (int a = 0; a < 3; a++) {
+    best->lo[a] = std::min(best->lo[a], lo[a]);
+    best->hi[a] = std::max(best->hi[a], hi[a]);
+  }
+  moved_boxes_[0].lo[3] = std::max(moved_boxes_[0].lo[3], hi[1]);
 }
 
 void RendererVK::BuildRayStructures_() {

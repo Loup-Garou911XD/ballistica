@@ -607,6 +607,9 @@ class RendererVK : public Renderer {
   /// int16 triples): byte offsets within a vertex, uvs in their own
   /// buffer for split layouts and in `positions` otherwise.
   struct RayGeometryVK {
+    /// The positions' bounds; left as they are if unknown.
+    float lo[3]{};
+    float hi[3]{};
     const BufferVK* positions{};
     VkDeviceSize stride{};
     uint32_t vertex_count{};
@@ -1298,6 +1301,24 @@ class RendererVK : public Renderer {
   /// The pending draw moved since last frame (or is new), so rays that
   /// hit it shouldn't lean on history (see MotionSlot_).
   bool ray_draw_moving_{};
+  /// Whether it moved at all, however little.
+  bool ray_draw_moved_{};
+  /// Boxes around everything in the scene that moved since last frame, for
+  /// object.frag's MovedNear (motion slots 1 on). Empty ones have lo above
+  /// hi. The first one's lo[3] is the top of them all.
+  struct MovedBoxVK {
+    float lo[4]{1e6f, 1e6f, 1e6f, -1e6f};
+    float hi[4]{-1e6f, -1e6f, -1e6f, 0.0f};
+  };
+  static constexpr int kMovedBoxes = 8;
+  static_assert(sizeof(MovedBoxVK[2]) == sizeof(Matrix44f));
+  /// Slot 0 is for what doesn't move, and the boxes come next.
+  static constexpr uint32_t kFirstMotionSlot = 1 + kMovedBoxes / 2;
+  MovedBoxVK moved_boxes_[kMovedBoxes]{};
+  void AddMovedBox_(const RayGeometryVK& geometry);
+  /// Scene instance masks: rays that take all of them hit either kind.
+  static constexpr uint32_t kRayMaskStill = 0x01;
+  static constexpr uint32_t kRayMaskMoved = 0x02;
   /// The last frame with something moving in the scene.
   uint64_t ray_moving_frame_{};
   /// This view's lights are in the frame's light buffer, and the shader

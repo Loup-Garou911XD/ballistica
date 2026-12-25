@@ -806,6 +806,14 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
       return;
     }
     vertex_count_ = static_cast<uint32_t>(verts.size());
+    std::copy_n(verts[0].position, 3, lo_);
+    std::copy_n(verts[0].position, 3, hi_);
+    for (const auto& v : verts) {
+      for (int a = 0; a < 3; a++) {
+        lo_[a] = std::min(lo_[a], v.position[a]);
+        hi_[a] = std::max(hi_[a], v.position[a]);
+      }
+    }
     vertices_ = renderer->CreateMeshBuffer_(verts.size() * sizeof(verts[0]),
                                             sizeof(verts[0]), verts.data());
     switch (mesh.GetIndexSize()) {
@@ -843,6 +851,8 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
         geometry.indices = &indices_;
         geometry.index_type = index_type_;
         geometry.index_count = count_;
+        std::copy_n(lo_, 3, geometry.lo);
+        std::copy_n(hi_, 3, geometry.hi);
         // Model data never changes.
         geometry.version = 1;
         geometry.uvs = &vertices_;
@@ -870,6 +880,8 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
   RendererVK* renderer_{};
   BufferVK vertices_;
   BufferVK indices_;
+  float lo_[3]{};
+  float hi_[3]{};
   uint32_t count_{};
   uint32_t vertex_count_{};
   VkIndexType index_type_{VK_INDEX_TYPE_UINT16};
@@ -3695,6 +3707,7 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
                            bool lines) {
   ray_draw_pending_ = false;
   ray_draw_moving_ = false;
+  ray_draw_moved_ = false;
   // This draw's identity across frames, if its component has one.
   uint64_t motion_id = motion_id_;
   motion_id_ = 0;
