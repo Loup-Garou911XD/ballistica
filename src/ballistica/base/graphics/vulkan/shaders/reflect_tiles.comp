@@ -1,0 +1,98 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Lists the tiles the reflection trace has to cover (see
+// ray_reflections_vk.cc): those where something reflects, and those where
+// the history this frame writes over still holds something, which the
+// trace then clears. One invocation per tile, or under MSAA, whose samples
+// have to be read one at a time, a group per tile and one per pixel.
+
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define TILES_ACCESS
+#include "reflect_tiles.glsl"
+
+layout(local_size_x = kTileSize, local_size_y = kTileSize) in;
+
+// The end of the trace's push constants (look.w in reflect.comp).
+layout(push_constant) uniform Push {
+  // Which info image this frame writes (0 or 1), plus kTiles* below.
+  layout(offset = 236) float tile_flags;
+} pc;
+
+// The images are new: what they hold is unknown everywhere.
+const int kTilesReset = 2;
+// List every tile (debug views).
+const int kTilesAll = 4;
+
+#ifdef MULTISAMPLE
+layout(set = 0, binding = 0) uniform sampler2DMS weight_tex;
+#else
+layout(set = 0, binding = 0) uniform sampler2D weight_tex;
+#endif
+
+#ifdef MULTISAMPLE
+shared uint tile_reflects;
+#else
+// Whether any pixel of the tile starting at `corner` has a reflection type.
+bool TileReflects(ivec2 corner, ivec2 size) {
+  // Four pixels at a time.
+  vec4 any_type = vec4(0.0);
+  for (int y = 0; y < kTileSize; y += 2) {
+    for (int x = 0; x < kTileSize; x += 2) {
+      vec2 at = vec2(corner + ivec2(x, y) + 1) / vec2(size);
+      any_type = max(any_type, textureGather(weight_tex, at, 3));
+    }
+  }
+  return any(notEqual(any_type, vec4(0.0)));
+}
+#endif
+
+void main() {
+#ifdef MULTISAMPLE
+  ivec2 size = textureSize(weight_tex);
+  ivec2 tile = ivec2(gl_WorkGroupID.xy);
+  if (gl_LocalInvocationIndex == 0u) {
+    tile_reflects = 0u;
+  }
+  barrier();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (all(lessThan(p, size))) {
+    int samples = textureSamples(weight_tex);
+    for (int s = 0; s < samples; s++) {
+      if (texelFetch(weight_tex, p, s).a != 0.0) {
+        atomicOr(tile_reflects, 1u);
+        break;
+      }
+    }
+  }
+  barrier();
+  // One does the rest.
+  if (gl_LocalInvocationIndex != 0u) {
+    return;
+  }
+  bool reflects = tile_reflects != 0u;
+#else
+  ivec2 size = textureSize(weight_tex, 0);
+  ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+#endif
+  ivec2 count = (size + kTileSize - 1) / kTileSize;
+  if (any(greaterThanEqual(tile, count))) {
+    return;
+  }
+  int flags = int(pc.tile_flags);
+  uint written = 1u << (flags & 1);
+  uint at = uint(count.x * count.y + tile.y * count.x + tile.x);
+  uint before = (flags & kTilesReset) != 0 ? 3u : tiles[at];
+#ifndef MULTISAMPLE
+  bool reflects = TileReflects(tile * kTileSize, size);
+#endif
+  uint after = reflects ? before | written : before & ~written;
+  if (after != before || (flags & kTilesReset) != 0) {
+    tiles[at] = after;
+  }
+  if (reflects || (before & written) != 0u || (flags & kTilesAll) != 0) {
+    uint listed = atomicAdd(instance_count, 1u);
+    atomicMax(trace_rows, listed / kTraceRow + 1u);
+    tiles[listed] = uint(tile.x) | (uint(tile.y) << 16);
+  }
+}

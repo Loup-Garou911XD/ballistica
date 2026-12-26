@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if BA_PLATFORM_MACOS && BA_OPENGL_IS_ES
@@ -28,6 +29,11 @@
 #include "ballistica/base/graphics/gl/renderer_gl.h"
 #include "ballistica/base/graphics/graphics.h"
 #include "ballistica/base/graphics/graphics_server.h"
+#if BA_ENABLE_VULKAN
+#include <SDL3/SDL_vulkan.h>
+
+#include "ballistica/base/graphics/vulkan/renderer_vk.h"
+#endif
 #include "ballistica/base/input/device/joystick_input.h"
 #include "ballistica/base/input/input.h"
 #include "ballistica/base/logic/logic.h"
@@ -307,11 +313,80 @@ auto AppAdapterSDL::CreateHardwareCursor_() -> SDL_Cursor* {
   return cursor;
 }
 
+#if BA_ENABLE_VULKAN
+namespace {
+
+auto RayTracingFromAppConfig() -> RendererVK::RayTracingSettings {
+  auto* config = g_base->app_config;
+  RendererVK::RayTracingSettings out;
+  out.shadows = config->Resolve(AppConfig::BoolID::kRayTracedShadows);
+  out.ao = config->Resolve(AppConfig::BoolID::kRayTracedAO);
+  out.shadow_strength =
+      config->Resolve(AppConfig::FloatID::kRayTracedShadowStrength);
+  out.ao_strength = config->Resolve(AppConfig::FloatID::kRayTracedAOStrength);
+  out.ao_radius = config->Resolve(AppConfig::FloatID::kRayTracedAORadius);
+  std::string quality =
+      config->Resolve(AppConfig::StringID::kRayTracedAOQuality);
+  out.ao_rays = quality == "Low" ? 3 : quality == "High" ? 12 : 6;
+  out.shadow_softness =
+      config->Resolve(AppConfig::FloatID::kRayTracedShadowSoftness);
+  out.smoothing = config->Resolve(AppConfig::BoolID::kRayTracedSmoothing);
+  out.lights = config->Resolve(AppConfig::BoolID::kRayTracedLights);
+  out.reflections = config->Resolve(AppConfig::BoolID::kRayTracedReflections);
+  out.bounce = config->Resolve(AppConfig::BoolID::kRayTracedColorBleeding);
+  out.bounce_strength =
+      config->Resolve(AppConfig::FloatID::kRayTracedColorBleedingStrength);
+  out.bounce_range =
+      config->Resolve(AppConfig::FloatID::kRayTracedColorBleedingRange);
+  return out;
+}
+
+/// Whether to make a Vulkan window: BA_RENDERER if set, else the
+/// 'Renderer' setting, falling back to OpenGL (with a warning) when
+/// Vulkan can't run here, so a setting can't leave the game unable to
+/// start.
+auto WantVulkan(const std::string& renderer_setting) -> bool {
+  if (auto env = g_core->platform->GetEnv("BA_RENDERER")) {
+    return *env == "vulkan";
+  }
+  if (renderer_setting != "Vulkan") {
+    return false;
+  }
+  bool ok{};
+  std::string why;
+  if (SDL_Vulkan_LoadLibrary(nullptr)) {
+    ok = RendererVK::CanRun(reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                                SDL_Vulkan_GetVkGetInstanceProcAddr()),
+                            &why);
+    // (The window loads it again for itself.)
+    SDL_Vulkan_UnloadLibrary();
+  } else {
+    why = SDL_GetError();
+  }
+  if (!ok) {
+    g_core->logging->Log(
+        LogName::kBaGraphics, LogLevel::kWarning,
+        "Vulkan is not available here (" + why + "); using OpenGL.");
+  }
+  return ok;
+}
+
+}  // namespace
+#endif  // BA_ENABLE_VULKAN
+
 /// Our particular flavor of graphics settings.
 struct AppAdapterSDL::GraphicsSettings_ : public GraphicsSettings {
   bool fullscreen = g_base->app_config->Resolve(AppConfig::BoolID::kFullscreen);
   VSyncRequest vsync = g_base->graphics->VSyncFromAppConfig();
   int max_fps = g_base->app_config->Resolve(AppConfig::IntID::kMaxFPS);
+#if BA_ENABLE_VULKAN
+  // Renderer and GPU only matter when the window is made.
+  std::string renderer =
+      g_base->app_config->Resolve(AppConfig::StringID::kRenderer);
+  std::string vulkan_device =
+      g_base->app_config->Resolve(AppConfig::StringID::kVulkanDevice);
+  RendererVK::RayTracingSettings ray_tracing = RayTracingFromAppConfig();
+#endif
 };
 
 auto AppAdapterSDL::GetGraphicsSettings() -> GraphicsSettings* {
@@ -377,7 +452,15 @@ void AppAdapterSDL::ApplyGraphicsSettings(
     vsync_ = vsync;
     vsync_actually_enabled_ = false;
   }
-  if (vsync != vsync_) {
+  if (use_vulkan_) {
+#if BA_ENABLE_VULKAN
+    // No GL swap interval here; it's the swapchain's present mode.
+    auto* renderer = static_cast<RendererVK*>(graphics_server->renderer());
+    vsync_actually_enabled_ = renderer->SetVSync(vsync);
+    renderer->SetRayTracingSettings(settings->ray_tracing);
+#endif
+    vsync_ = vsync;
+  } else if (vsync != vsync_) {
     switch (vsync) {
       case VSync::kUnset:
       case VSync::kNever: {
@@ -461,6 +544,10 @@ void AppAdapterSDL::SwapBuffers_() {
     return;
   }
 #endif
+  if (use_vulkan_) {
+    // The Vulkan renderer presents at the end of each frame itself.
+    return;
+  }
   SDL_GL_SwapWindow(sdl_window_);
 }
 
@@ -1360,9 +1447,14 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
     // is exactly what fails in session 0).
     offscreen = OffscreenGLWindows::Requested();
 #endif
+#if BA_ENABLE_VULKAN
+    use_vulkan_ = !offscreen && WantVulkan(settings->renderer);
+#endif
     SDL_WindowFlags flags =
         SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE;
-    if (!offscreen) {
+    if (use_vulkan_) {
+      flags |= SDL_WINDOW_VULKAN;
+    } else if (!offscreen) {
       flags |= SDL_WINDOW_OPENGL;
     }
     if (settings->fullscreen) {
@@ -1429,7 +1521,9 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
                  + " by " + std::to_string(height) + " (video driver "
                  + SDLVideoDriverName_() + "): " + SDL_GetError());
     }
-    if (offscreen) {
+    if (use_vulkan_) {
+      // The renderer makes its own instance and surface below.
+    } else if (offscreen) {
 #if BA_HAVE_OFFSCREEN_GL_WINDOWS
       int pixels_x{}, pixels_y{};
       SDL_GetWindowSizeInPixels(sdl_window_, &pixels_x, &pixels_y);
@@ -1470,7 +1564,44 @@ void AppAdapterSDL::ReloadRenderer_(const GraphicsSettings_* settings) {
     // Now assign a GL renderer to the graphics-server to do its work.
     assert(!gs->renderer());
     if (!gs->renderer()) {
+#if BA_ENABLE_VULKAN
+      if (use_vulkan_) {
+        RendererVK::SurfaceProvider provider;
+        Uint32 ext_count{};
+        const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+        if (exts == nullptr) {
+          FatalError(std::string("SDL has no Vulkan support here: ")
+                     + SDL_GetError());
+        }
+        for (Uint32 i = 0; i < ext_count; i++) {
+          provider.instance_extensions.emplace_back(exts[i]);
+        }
+        // SDL loaded the Vulkan loader for our Vulkan window.
+        provider.get_instance_proc_addr =
+            reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                SDL_Vulkan_GetVkGetInstanceProcAddr());
+        SDL_Window* window = sdl_window_;
+        provider.create_surface = [window](VkInstance instance) {
+          VkSurfaceKHR surface{};
+          if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
+            g_core->logging->Log(
+                LogName::kBaGraphics, LogLevel::kError,
+                std::string("SDL_Vulkan_CreateSurface failed: ")
+                    + SDL_GetError());
+            return VkSurfaceKHR{};
+          }
+          return surface;
+        };
+        if (settings->vulkan_device != "Auto") {
+          provider.device_name = settings->vulkan_device;
+        }
+        gs->set_renderer(new RendererVK(std::move(provider)));
+      } else {
+        gs->set_renderer(new RendererGL());
+      }
+#else
       gs->set_renderer(new RendererGL());
+#endif
     }
   }
 

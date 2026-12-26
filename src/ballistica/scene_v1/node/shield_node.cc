@@ -142,20 +142,18 @@ void ShieldNode::Draw(base::FrameDef* frame_def) {
               + hurt_ * (1.0f * hurt_rand_ * hurt_rand_ * hurt_rand_);
     float s_density, s_scale;
     shadow_.GetValues(&s_scale, &s_density);
-    float brightness = s_density * 0.8f * o;
+    float brightness = 0.8f * o;
     if (flash_ > 0.0f) {
       brightness *= (1.0f + 6.0f * flash_);
     }
     float rs = (0.6f + hurt_rand_ * 0.05f) * radius_ * s_scale * r_scale_;
 
-    // draw our light on both terrain and objects
-    scene()->render_view()->DrawBlotchSoft(
+    // Draw our light on both terrain and objects (dimmer on objects, and
+    // faded with height). The carrier is inside the shield, so
+    // shadow rays stop at its inner radius.
+    scene()->render_view()->DrawLight(
         Vector3f(&position_[0]), 3.4f * rs, color_[0] * brightness,
-        color_[1] * brightness, color_[2] * brightness, 0.0f);
-    // draw our light on both terrain and objects
-    scene()->render_view()->DrawBlotchSoftObj(
-        Vector3f(&position_[0]), 3.4f * rs, color_[0] * brightness * 0.4f,
-        color_[1] * brightness * 0.4f, color_[2] * brightness * 0.4f, 0.0f);
+        color_[1] * brightness, color_[2] * brightness, 0.4f, rs, s_density);
   }
 
   // Life bar.

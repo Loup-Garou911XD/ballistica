@@ -390,6 +390,9 @@ void FlagNode::Draw(base::FrameDef* frame_def) {
     // Drew the physics shape.
   } else {
     base::ObjectComponent c(frame_def->beauty_pass());
+    // Lets the Vulkan renderer follow the pole between frames (the
+    // cloth is drawn in world space, so a key would add nothing).
+    c.SetMotionKey(base::RenderComponent::MotionKey(id(), 0));
     c.SetTexture(g_base->assets->base_assets().flag_pole_color());
     c.SetReflection(base::ReflectionType::kSharp);
     c.SetReflectionScale(0.1f, 0.1f, 0.1f);

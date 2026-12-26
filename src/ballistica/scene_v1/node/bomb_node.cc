@@ -90,15 +90,13 @@ void BombNode::Draw(base::FrameDef* frame_def) {
   PropNode::Draw(frame_def);
   float s_scale, s_density;
   shadow_.GetValues(&s_scale, &s_density);
-  float intensity = SimpleNoise(static_cast<uint32_t>(id() + scene()->time()))
-                    * s_density * 0.2f;
+  float intensity =
+      SimpleNoise(static_cast<uint32_t>(id() + scene()->time())) * 0.2f;
   float s = 4.0f * s_scale;
-  float r = 1.5f * intensity;
-  float g = 0.1f * intensity;
-  float b = 0.1f * intensity;
-  float a = 0.0f;
-  scene()->render_view()->DrawBlotchSoft(light_translate_, s, r, g, b, a);
-  scene()->render_view()->DrawBlotchSoftObj(light_translate_, s, r, g, b, a);
+  // The fuse glow, faded with height.
+  scene()->render_view()->DrawLight(light_translate_, s, 1.5f * intensity,
+                                    0.1f * intensity, 0.1f * intensity, 1.0f,
+                                    0.1f, s_density);
 #endif  // !BA_HEADLESS_BUILD
 }
 

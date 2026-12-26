@@ -214,6 +214,7 @@ SCRIPT_TARGETS_PY_PUBLIC = \
   $(BUILD_DIR)/ba_data/python/babase/_devconsole.py \
   $(BUILD_DIR)/ba_data/python/babase/_devconsoletabs.py \
   $(BUILD_DIR)/ba_data/python/babase/_devconsoletabui.py \
+  $(BUILD_DIR)/ba_data/python/babase/_devconsolevulkan.py \
   $(BUILD_DIR)/ba_data/python/babase/_dualstack.py \
   $(BUILD_DIR)/ba_data/python/babase/_emptyappmode.py \
   $(BUILD_DIR)/ba_data/python/babase/_env.py \
@@ -414,6 +415,7 @@ SCRIPT_TARGETS_PY_PUBLIC = \
   $(BUILD_DIR)/ba_data/python/bascenev1lib/game/targetpractice.py \
   $(BUILD_DIR)/ba_data/python/bascenev1lib/game/thelaststand.py \
   $(BUILD_DIR)/ba_data/python/bascenev1lib/gameutils.py \
+  $(BUILD_DIR)/ba_data/python/bascenev1lib/graphicsbenchmark.py \
   $(BUILD_DIR)/ba_data/python/bascenev1lib/mainmenu.py \
   $(BUILD_DIR)/ba_data/python/bascenev1lib/mapdata/__init__.py \
   $(BUILD_DIR)/ba_data/python/bascenev1lib/mapdata/big_g.py \
@@ -613,6 +615,7 @@ SCRIPT_TARGETS_PY_PUBLIC = \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/sendinfo.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/serverdialog.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/__init__.py \
+  $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/_graphicsrenderer.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/advanced.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/allsettingsdocui.py \
   $(BUILD_DIR)/ba_data/python/bauiv1lib/settings/audio.py \

@@ -14,6 +14,7 @@
 #include "ballistica/base/graphics/renderer/render_target.h"
 #include "ballistica/base/graphics/renderer/render_view_renderer_data.h"
 #include "ballistica/base/graphics/support/frame_def.h"
+#include "ballistica/base/graphics/support/graphics_settings.h"
 #include "ballistica/base/graphics/support/render_command_buffer.h"
 #include "ballistica/shared/foundation/object.h"
 #include "ballistica/shared/math/vector3f.h"
@@ -92,6 +93,25 @@ class Renderer {
   void set_debug_draw_mode(bool debugModeIn) { debug_draw_mode_ = debugModeIn; }
   auto debug_draw_mode() -> bool { return debug_draw_mode_; }
 
+  /// Show an internal view instead of normal shading, for renderers that
+  /// have some: 0 off, 1 history length, 2 ray-traced light alone, 3
+  /// lights alone, 4 traced reflections alone, 5 bounced light alone.
+  /// Graphics context only.
+  virtual void SetDebugView(int view) {}
+  static constexpr int kDebugViewReflections = 4;
+  static constexpr int kDebugViewBounce = 5;
+
+  /// Override how ray tracing looks, for renderers that do any. Values are
+  /// in range already. Graphics context only.
+  virtual void SetLook(const RenderLook& look) {}
+
+  /// Turn GPU frame timing (the part of BA_RENDER_PROFILE the renderer
+  /// does) on or off, for renderers that can. Graphics context only.
+  virtual void SetGPUProfile(bool on) {}
+  /// GPU time by pass since the last call, as text to log; empty if this
+  /// renderer doesn't measure it.
+  virtual auto TakeGPUPassTimes() -> std::string { return {}; }
+
   // Used when recreating contexts.
   virtual void Unload();
   virtual void Load();
@@ -111,6 +131,46 @@ class Renderer {
   /// Multisample counts (above 1) usable for the world's MSAA buffer on
   /// this hardware, ascending. Only valid once loaded.
   virtual auto GetMSAASampleCounts() -> std::vector<int> = 0;
+
+  /// The graphics API in use, as the 'Renderer' setting names it
+  /// ('OpenGL' or 'Vulkan').
+  virtual auto GetBackendName() -> std::string = 0;
+
+  /// GPUs the user can choose between for the next launch, and the one in
+  /// use; empty where there's no choice. Only valid once loaded.
+  virtual auto GetDeviceNames() -> std::vector<std::string> { return {}; }
+  virtual auto GetDeviceName() -> std::string { return {}; }
+
+  /// Whether ray-traced effects can be turned on.
+  virtual auto SupportsRayTracing() -> bool { return false; }
+
+  /// Whether ray-traced reflections can be turned on.
+  virtual auto SupportsRayTracedReflections() -> bool { return false; }
+
+  /// Whether ray-traced color bleeding can be turned on.
+  virtual auto SupportsRayTracedColorBleeding() -> bool { return false; }
+
+  /// The world's opaque draws can go in twice: for their depth alone
+  /// (kDrawing), then again to be shaded where that depth is theirs
+  /// (kDrawn).
+  enum class DepthPrepass : uint8_t { kOff, kDrawing, kDrawn };
+
+  /// Whether the current view's opaque world should get a depth prepass.
+  virtual auto WantsDepthPrepass() -> bool { return false; }
+  virtual void SetDepthPrepass(DepthPrepass stage) {}
+
+  /// Called once the camera buffer's opaque pass is drawn, before the
+  /// transparent pass.
+  virtual void CameraOpaqueDone(FrameDef* frame_def) {}
+
+  /// Read back the frame just drawn for a screenshot: RGBA, top row
+  /// first, with `content_only` set if the image holds just the content
+  /// region. Called after the frame is submitted. Returns false to leave
+  /// reading to the caller (the GL path in Automation does its own).
+  virtual auto ReadBackFrame(std::vector<uint8_t>* rgba, int* width,
+                             int* height, bool* content_only) -> bool {
+    return false;
+  }
 
   void OnScreenSizeChange();
   auto has_camera_render_target() const -> bool {
@@ -178,6 +238,17 @@ class Renderer {
     /// Pixels held by offscreen render targets right now (a running
     /// total, not a per-frame count).
     int64_t target_pixels{};
+    /// GPU time, for renderers that can measure it, and the frames it
+    /// covers (they arrive a frame or two late).
+    int64_t gpu_ns{};
+    int64_t gpu_frames{};
+
+    /// Start over all but the running totals.
+    void ResetCounts() {
+      int64_t pixels = target_pixels;
+      *this = Stats{};
+      target_pixels = pixels;
+    }
   };
   auto stats() -> Stats* { return &stats_; }
 
@@ -218,6 +289,10 @@ class Renderer {
   virtual void FlipCullFace() = 0;
 
  protected:
+  /// The main view's data, to tell it apart from texture views'.
+  auto main_view_data() const -> RenderViewRendererData* {
+    return main_view_data_.get();
+  }
   /// What we hold for a texture view, or nullptr if we hold nothing
   /// for it (it hasn't been drawn yet, or it is gone).
   auto GetTextureViewData(int view_id) const -> RenderViewRendererData* {
@@ -291,8 +366,13 @@ class Renderer {
   void CreateCameraRenderTargets_(GraphicsQuality quality, int w, int h,
                                   int max_res);
   void RenderLightAndShadowPasses(FrameDef* frame_def);
+  /// The lights of the view whose light passes are about to draw:
+  /// the main view's, or null for views drawn to textures.
+  virtual void SetViewLights(const std::vector<LightDef>* lights) {}
   void UpdateSizesQualitiesAndColors(FrameDef* frame_def);
   void DrawWorldToCameraBuffer(FrameDef* frame_def);
+  /// The world's opaque passes, with a depth prepass if wanted.
+  void DrawWorldOpaque_(FrameDef* frame_def, RenderTarget* target);
   void UpdatePixelScaleAndBackingBuffer(FrameDef* frame_def);
   void UpdateCameraRenderTargets(FrameDef* frame_def);
   void LoadMedia(FrameDef* frame_def);

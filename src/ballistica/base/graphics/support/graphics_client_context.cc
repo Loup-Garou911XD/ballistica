@@ -15,10 +15,16 @@ GraphicsClientContext::GraphicsClientContext()
           g_base->graphics_server->renderer()->GetAutoTextureQuality()},
       texture_compression_types{
           g_base->graphics_server->texture_compression_types()} {
+  auto* renderer = g_base->graphics_server->renderer();
   if (Graphics::SupportsMSAASetting()) {
-    msaa_sample_counts =
-        g_base->graphics_server->renderer()->GetMSAASampleCounts();
+    msaa_sample_counts = renderer->GetMSAASampleCounts();
   }
+  backend_name = renderer->GetBackendName();
+  device_names = renderer->GetDeviceNames();
+  device_name = renderer->GetDeviceName();
+  ray_tracing_supported = renderer->SupportsRayTracing();
+  ray_reflections_supported = renderer->SupportsRayTracedReflections();
+  ray_color_bleeding_supported = renderer->SupportsRayTracedColorBleeding();
 }
 
 GraphicsClientContext::GraphicsClientContext(int dummy)

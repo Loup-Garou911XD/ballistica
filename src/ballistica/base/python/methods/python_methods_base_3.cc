@@ -14,6 +14,7 @@
 #include "ballistica/base/app_platform/app_platform.h"
 #include "ballistica/base/assets/sound_asset.h"
 #include "ballistica/base/graphics/graphics.h"
+#include "ballistica/base/graphics/graphics_server.h"
 #include "ballistica/base/input/input.h"
 #include "ballistica/base/logic/logic.h"
 #include "ballistica/base/python/base_python.h"
@@ -2671,6 +2672,294 @@ static PyMethodDef PySetDebugDrawDef = {
     ":meta private:",
 };
 
+// ------------------------ get_renderer_debug_view ---------------------------
+
+static auto PyGetRendererDebugView(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  return PyUnicode_FromString(g_base->graphics->render_debug_view().c_str());
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRendererDebugViewDef = {
+    "get_renderer_debug_view",            // name
+    (PyCFunction)PyGetRendererDebugView,  // method
+    METH_NOARGS,                          // flags
+
+    "get_renderer_debug_view() -> str\n"
+    "\n"
+    ":meta private:",
+};
+
+// ------------------------ set_renderer_debug_view ---------------------------
+
+static auto PySetRendererDebugView(PyObject* self, PyObject* args,
+                                   PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  const char* name;
+  static const char* kwlist[] = {"name", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "s",
+                                   const_cast<char**>(kwlist), &name)) {
+    return nullptr;
+  }
+  if (!g_base->graphics->set_render_debug_view(name)) {
+    throw Exception(std::string("Unknown debug view: '") + name + "'.",
+                    PyExcType::kValue);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetRendererDebugViewDef = {
+    "set_renderer_debug_view",            // name
+    (PyCFunction)PySetRendererDebugView,  // method
+    METH_VARARGS | METH_KEYWORDS,         // flags
+
+    "set_renderer_debug_view(name: str) -> None\n"
+    "\n"
+    "Show an internal view of the Vulkan renderer in place of normal\n"
+    "shading: ``'off'``, ``'history'`` (ray result history length),\n"
+    "``'light'`` (ray-traced light alone), ``'lights'`` (the frame's\n"
+    "lights alone), ``'reflections'`` (traced reflections alone) or\n"
+    "``'bounce'`` (the bounced light of color bleeding alone).\n"
+    "Other renderers ignore it. Not saved; the ``BA_VULKAN_RT_DEBUG``\n"
+    "env var sets it at launch.\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- get_renderer_look -------------------------------
+
+static auto PyGetRendererLook(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  const RenderLook& look = g_base->graphics->render_look();
+  PythonRef sun_height(Py_None, PythonRef::kAcquire);
+  if (look.sun_height) {
+    sun_height.Steal(PyFloat_FromDouble(*look.sun_height));
+  }
+  return Py_BuildValue("{sOsfsfsfsf}", "sun_height", sun_height.get(),
+                       "sun_direction", look.sun_direction, "shininess",
+                       look.shininess, "powerup_shine", look.powerup_shine,
+                       "blur", look.blur);
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRendererLookDef = {
+    "get_renderer_look",             // name
+    (PyCFunction)PyGetRendererLook,  // method
+    METH_NOARGS,                     // flags
+
+    "get_renderer_look() -> dict[str, Any]\n"
+    "\n"
+    "The values in use, by :func:`set_renderer_look()`'s argument names.\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- set_renderer_look -------------------------------
+
+static auto PySetRendererLook(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  RenderLook look;
+  PyObject* sun_height_obj{Py_None};
+  static const char* kwlist[] = {"sun_height",    "sun_direction", "shininess",
+                                 "powerup_shine", "blur",          nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "|Offff",
+                                   const_cast<char**>(kwlist), &sun_height_obj,
+                                   &look.sun_direction, &look.shininess,
+                                   &look.powerup_shine, &look.blur)) {
+    return nullptr;
+  }
+  if (sun_height_obj != Py_None) {
+    look.sun_height = Python::GetFloat(sun_height_obj);
+  }
+  if (!g_base->graphics->set_render_look(look)) {
+    throw Exception("Look values must be finite numbers.", PyExcType::kValue);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetRendererLookDef = {
+    "set_renderer_look",             // name
+    (PyCFunction)PySetRendererLook,  // method
+    METH_VARARGS | METH_KEYWORDS,    // flags
+
+    "set_renderer_look(sun_height: float | None = None,\n"
+    "                  sun_direction: float = 180.0,\n"
+    "                  shininess: float = 1.0,\n"
+    "                  powerup_shine: float = 0.2,\n"
+    "                  blur: float = 1.0) -> None\n"
+    "\n"
+    "Change how the Vulkan renderer's ray tracing looks, to compare looks\n"
+    "while the game runs. Values left out go back to their defaults, which\n"
+    "change nothing. Not saved; other renderers ignore it.\n"
+    "\n"
+    "``sun_height`` is in degrees above the horizon (None for the map's own\n"
+    "sun) and ``sun_direction``, used only with a height, in degrees\n"
+    "clockwise seen from above, 0 being away from the usual camera. The\n"
+    "sun moves ray-traced shadows only. ``shininess`` multiplies the\n"
+    "strength of ray-traced reflections, ``powerup_shine`` is that of\n"
+    "powerup boxes seen head-on, and ``blur`` multiplies how blurry\n"
+    "reflections are. Values are clamped to sane ranges.\n"
+    "\n"
+    ":meta private:",
+};
+
+// -------------------------- get_render_profile ------------------------------
+
+static auto PyGetRenderProfile(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  if (g_base->graphics->render_profile()) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRenderProfileDef = {
+    "get_render_profile",             // name
+    (PyCFunction)PyGetRenderProfile,  // method
+    METH_NOARGS,                      // flags
+
+    "get_render_profile() -> bool\n"
+    "\n"
+    ":meta private:",
+};
+
+// -------------------------- set_render_profile ------------------------------
+
+static auto PySetRenderProfile(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  int value;
+  static const char* kwlist[] = {"value", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p",
+                                   const_cast<char**>(kwlist), &value)) {
+    return nullptr;
+  }
+  g_base->graphics->set_render_profile(value);
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetRenderProfileDef = {
+    "set_render_profile",             // name
+    (PyCFunction)PySetRenderProfile,  // method
+    METH_VARARGS | METH_KEYWORDS,     // flags
+
+    "set_render_profile(value: bool) -> None\n"
+    "\n"
+    "Log render timing every 5 seconds (CPU, and GPU where the renderer\n"
+    "can), as the ``BA_RENDER_PROFILE`` env var does from launch.\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- set_frame_timing --------------------------------
+
+static auto PySetFrameTiming(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  int value;
+  static const char* kwlist[] = {"value", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p",
+                                   const_cast<char**>(kwlist), &value)) {
+    return nullptr;
+  }
+  if (!g_buildconfig.headless_build()) {
+    bool on = value;
+    g_base->app_adapter->PushGraphicsContextCall(
+        [on] { g_base->graphics_server->SetFrameTiming(on); });
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetFrameTimingDef = {
+    "set_frame_timing",             // name
+    (PyCFunction)PySetFrameTiming,  // method
+    METH_VARARGS | METH_KEYWORDS,   // flags
+
+    "set_frame_timing(value: bool) -> None\n"
+    "\n"
+    "Start timing frames afresh, or stop and keep what was gathered; see\n"
+    "``get_frame_timing()``. Takes effect a moment later, on the graphics\n"
+    "thread.\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- get_frame_timing --------------------------------
+
+static auto PyGetFrameTiming(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  if (g_buildconfig.headless_build()) {
+    Py_RETURN_NONE;
+  }
+  auto timing = g_base->graphics_server->GetFrameTiming();
+  if (timing.frames == 0) {
+    Py_RETURN_NONE;
+  }
+  const char* quality{""};
+  switch (timing.quality) {
+    case GraphicsQuality::kLow:
+      quality = "Low";
+      break;
+    case GraphicsQuality::kMedium:
+      quality = "Medium";
+      break;
+    case GraphicsQuality::kHigh:
+      quality = "High";
+      break;
+    case GraphicsQuality::kHigher:
+      quality = "Higher";
+      break;
+    default:
+      break;
+  }
+  PythonRef gpu_ms(timing.gpu_ms < 0.0 ? Py_NewRef(Py_None)
+                                       : PyFloat_FromDouble(timing.gpu_ms),
+                   PythonRef::kSteal);
+  return Py_BuildValue("{sisdsdsdsOsisiss}", "frames", timing.frames, "seconds",
+                       timing.seconds, "slowest_ms", timing.slowest_ms,
+                       "cpu_ms", timing.cpu_ms, "gpu_ms", gpu_ms.get(), "width",
+                       timing.width, "height", timing.height, "quality",
+                       quality);
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetFrameTimingDef = {
+    "get_frame_timing",             // name
+    (PyCFunction)PyGetFrameTiming,  // method
+    METH_NOARGS,                    // flags
+
+    "get_frame_timing() -> dict[str, Any] | None\n"
+    "\n"
+    "What frames took since ``set_frame_timing(True)``, or None if there\n"
+    "were none.\n"
+    "\n"
+    "Keys: 'frames', 'seconds' (wall time they covered), 'slowest_ms'\n"
+    "(mean wall time of the slowest 1%), 'cpu_ms' (the render thread's cpu\n"
+    "time per frame), 'gpu_ms' (GPU time per frame, or None if the\n"
+    "renderer can't measure it), 'width' and 'height' (in pixels) and\n"
+    "'quality' (the graphics quality in use).\n"
+    "\n"
+    ":meta private:",
+};
+
 // ---------------- get_force_max_virtual_bounds_margins -----------------------
 
 static auto PyGetForceMaxVirtualBoundsMargins(PyObject* self) -> PyObject* {
@@ -3175,6 +3464,14 @@ auto PythonMoethodsBase3::GetMethods() -> std::vector<PyMethodDef> {
       PySetDebugBoundsDef,
       PyGetDebugDrawDef,
       PySetDebugDrawDef,
+      PyGetRendererDebugViewDef,
+      PySetRendererDebugViewDef,
+      PyGetRendererLookDef,
+      PySetRendererLookDef,
+      PyGetRenderProfileDef,
+      PySetRenderProfileDef,
+      PySetFrameTimingDef,
+      PyGetFrameTimingDef,
       PyGetForceMaxVirtualBoundsMarginsDef,
       PySetForceMaxVirtualBoundsMarginsDef,
       PyVirtualBoundsProjectProbeDef,

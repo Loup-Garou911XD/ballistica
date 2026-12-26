@@ -337,6 +337,28 @@ class Graphics {
     return debug_draw_;
   }
   void set_debug_draw(bool val);
+
+  /// Render timing, logged every 5s (what BA_RENDER_PROFILE turns on at
+  /// launch); the dev console's Vulkan tab switches it at runtime.
+  auto render_profile() -> bool;
+  void set_render_profile(bool val);
+
+  /// Name of the internal view a renderer shows in place of normal
+  /// shading ('off', 'history', 'light', 'lights' or 'reflections';
+  /// BA_VULKAN_RT_DEBUG at launch). Returns false for an unknown name. Not
+  /// saved; renderers without such views ignore it.
+  auto render_debug_view() -> const std::string&;
+  auto set_render_debug_view(const std::string& name) -> bool;
+
+  /// Overrides for how ray tracing looks, as renderers use them. Setting
+  /// clamps values to sane ranges, or returns false and changes nothing if
+  /// any isn't a finite number. Not saved; renderers without ray tracing
+  /// ignore it.
+  auto render_look() const -> const RenderLook& {
+    assert(g_base->InLogicThread());
+    return render_look_;
+  }
+  auto set_render_look(const RenderLook& look) -> bool;
   /// Unit cube (edge 1, centered at origin) with flat face normals, for
   /// debug-drawing box rigid bodies; scale by the body's dimensions.
   /// Built lazily. Logic thread only.
@@ -820,6 +842,8 @@ class Graphics {
   double render_profile_world_ms_{};
   double render_profile_ui_ms_{};
   seconds_t render_profile_window_start_{};
+  std::string render_debug_view_;
+  RenderLook render_look_;
 
   seconds_t last_cursor_visibility_event_time_{};
   millisecs_t fade_start_{};

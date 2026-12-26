@@ -1254,6 +1254,67 @@ static PyMethodDef PyGetMSAASampleCountsDef = {
     ":meta private:\n",
 };
 
+// --------------------------- get_renderer_info -------------------------------
+
+static auto PyGetRendererInfo(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  std::string backend;
+  std::vector<std::string> devices;
+  std::string device;
+  bool ray_tracing{};
+  bool ray_reflections{};
+  bool ray_color_bleeding{};
+  if (g_base->graphics->has_client_context()) {
+    auto* context = g_base->graphics->client_context();
+    backend = context->backend_name;
+    devices = context->device_names;
+    device = context->device_name;
+    ray_tracing = context->ray_tracing_supported;
+    ray_reflections = context->ray_reflections_supported;
+    ray_color_bleeding = context->ray_color_bleeding_supported;
+  }
+  PythonRef device_list(PyList_New(0), PythonRef::kSteal);
+  for (auto& name : devices) {
+    PythonRef val(PyUnicode_FromString(name.c_str()), PythonRef::kSteal);
+    PyList_Append(device_list.get(), val.get());
+  }
+  // Whether there's a renderer to choose (builds with Vulkan support).
+  bool choice{};
+#if BA_ENABLE_VULKAN
+  choice = !backend.empty();
+#endif
+  return Py_BuildValue("{sssOsssOsOsOsO}", "backend", backend.c_str(),
+                       "devices", device_list.get(), "device", device.c_str(),
+                       "ray_tracing", ray_tracing ? Py_True : Py_False,
+                       "ray_reflections", ray_reflections ? Py_True : Py_False,
+                       "ray_color_bleeding",
+                       ray_color_bleeding ? Py_True : Py_False,
+                       "renderer_choice", choice ? Py_True : Py_False);
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetRendererInfoDef = {
+    "get_renderer_info",             // name
+    (PyCFunction)PyGetRendererInfo,  // method
+    METH_NOARGS,                     // flags
+
+    "get_renderer_info() -> dict[str, Any]\n"
+    "\n"
+    "The renderer in use and what it offers, for graphics settings.\n"
+    "\n"
+    "Keys: 'backend' ('OpenGL' or 'Vulkan'; empty before graphics are\n"
+    "up), 'devices' (GPU names to choose between at next launch),\n"
+    "'device' (the one in use), 'ray_tracing' (whether ray-traced\n"
+    "effects can be turned on), 'ray_reflections' (whether ray-traced\n"
+    "reflections can be), 'ray_color_bleeding' (whether ray-traced\n"
+    "color bleeding can be) and 'renderer_choice' (whether the\n"
+    "'Renderer' setting does anything in this build). Must be called\n"
+    "from the logic thread.\n"
+    "\n"
+    ":meta private:\n",
+};
+
 // --------------------------- supports_max_fps --------------------------------
 
 static auto PySupportsMaxFPS(PyObject* self) -> PyObject* {
@@ -2300,6 +2361,7 @@ auto PythonMethodsBase2::GetMethods() -> std::vector<PyMethodDef> {
       PyAllowsTicketSalesDef,
       PySupportsVSyncDef,
       PyGetMSAASampleCountsDef,
+      PyGetRendererInfoDef,
       PySupportsMaxFPSDef,
       PyGetLastFPSDef,
       PySupportsUnicodeDisplayDef,

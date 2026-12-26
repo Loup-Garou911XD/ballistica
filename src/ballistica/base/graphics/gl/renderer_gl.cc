@@ -2301,6 +2301,17 @@ void RendererGL::ProcessRenderCommandBuffer(RenderCommandBuffer* buffer,
         debug_draw_verts_.push_back(z);
         break;
       }
+      case RenderCommandBuffer::Command::kMotionKey: {
+        // Only the Vulkan renderer uses these.
+        buffer->GetInt();
+        buffer->GetInt();
+        break;
+      }
+      case RenderCommandBuffer::Command::kLightBlobs: {
+        // GL always draws light blobs.
+        buffer->GetInt();
+        break;
+      }
       case RenderCommandBuffer::Command::kEndDebugDraw: {
         FlushDebugDraw_();
         break;

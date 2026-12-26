@@ -227,6 +227,26 @@ else()
     ${_BA_GL_LIBS}
   )
 
+  # Vulkan renderer (work in progress; GL stays the default and Vulkan
+  # gets picked at runtime with BA_RENDERER=vulkan). AUTO builds it when
+  # the Vulkan SDK is found. Only its headers get used: SDL loads the
+  # loader at runtime, so builds still start without one.
+  set(BALLISTICA_VULKAN "AUTO" CACHE STRING
+    "Build the Vulkan renderer: AUTO (if found) / ON (require) / OFF")
+  if(NOT BALLISTICA_VULKAN STREQUAL "OFF" AND NOT PORTABLE)
+    if(BALLISTICA_VULKAN STREQUAL "ON")
+      find_package(Vulkan REQUIRED)
+    else()
+      find_package(Vulkan QUIET)
+    endif()
+    if(Vulkan_FOUND)
+      message(STATUS "Ballistica Vulkan renderer: enabled")
+      target_compile_definitions(common_deps INTERFACE BA_ENABLE_VULKAN=1)
+      target_compile_definitions(common_deps INTERFACE VK_NO_PROTOTYPES)
+      target_link_libraries(ba_deps INTERFACE Vulkan::Headers)
+    endif()
+  endif()
+
   # Pango+Cairo for OS font rendering (unicode text rendering + line
   # breaks) on Linux/macOS cmake builds. Required by default so a
   # missing pangocairo fails the configure loudly instead of silently
@@ -620,6 +640,20 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_bounce_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_history_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_hit_data_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_lights_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_pass_vk.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_reflections_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_surfaces_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/ray_tracing_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/renderer_vk.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/shaders_spv.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/vma_impl.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/vulkan_functions_vk.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/vulkan/vulkan_functions_vk.h
   ${BA_SRC_ROOT}/ballistica/base/input/device/feedback_event.h
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device.cc
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device.h

@@ -3,6 +3,7 @@
 #ifndef BALLISTICA_BASE_GRAPHICS_SUPPORT_GRAPHICS_CLIENT_CONTEXT_H_
 #define BALLISTICA_BASE_GRAPHICS_SUPPORT_GRAPHICS_CLIENT_CONTEXT_H_
 
+#include <string>
 #include <vector>
 
 #include "ballistica/base/base.h"
@@ -30,6 +31,14 @@ struct GraphicsClientContext {
   /// MSAA sample counts the user can choose from, ascending. Empty if
   /// MSAA is unavailable or not user-configurable here.
   std::vector<int> msaa_sample_counts;
+
+  /// See the matching Renderer calls.
+  std::string backend_name;
+  std::vector<std::string> device_names;
+  std::string device_name;
+  bool ray_tracing_supported{};
+  bool ray_reflections_supported{};
+  bool ray_color_bleeding_supported{};
 };
 
 }  // namespace ballistica::base

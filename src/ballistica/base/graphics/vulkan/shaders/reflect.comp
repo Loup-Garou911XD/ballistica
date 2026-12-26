@@ -1,0 +1,591 @@
+// Released under the MIT License. See LICENSE for details.
+//
+// Reflection rays for the reflecting pixels of the main view's camera
+// target (see ray_reflections_vk.cc). Reads the weight and surface
+// targets the opaque object draws wrote (reflect_surface.glsl) and the
+// depth buffer (under MSAA, built with MULTISAMPLE, of the pixel's
+// first sample that reflects), traces around the mirror direction, as
+// widely as the reflection type is blurry, lights what the rays hit and
+// averages that with last frame's. Then it shades the share of rays that
+// missed with the pixel's own cube map, and writes what all that adds to
+// the pixel and how much it dims it, for the combine.
+
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#define RAY_HIT_SET 1
+#include "ray_hit.glsl"
+#include "ray_sampling.glsl"
+#include "object_material.glsl"
+#include "reflect_payload.glsl"
+#include "reflect_surface.glsl"
+#define TILES_ACCESS readonly
+#include "reflect_tiles.glsl"
+
+// A group per tile.
+layout(local_size_x = kTileSize, local_size_y = kTileSize) in;
+
+// Keep in step with ReflectTracePush in ray_reflections_vk.cc.
+layout(push_constant) uniform Push {
+  // GL-style clip space to world space for the main view.
+  mat4 inv_view_proj;
+  // w: frame index, wrapping at 1024.
+  vec4 cam_pos;
+  // The camera target's viewport in pixels: x, y, width, height.
+  vec4 viewport;
+  // x, y: the depth range (min, max - min) the world was drawn with.
+  // z: flags (kFlag* below). w: how much a pixel widens per unit of
+  // distance from the camera.
+  vec4 params;
+  // Toward the sun; w: what its shadow multiplies colors by.
+  vec4 sun;
+  // The view's tint times its ambient color, which weights carry; w: how
+  // many ray traced lights.
+  vec4 tint;
+  // Last frame's world to clip (GL-style) and camera (w: 1 if there's
+  // history).
+  mat4 prev_view_proj;
+  vec4 prev_cam_pos;
+  // How it should look (see RenderLook): x scales the strength of
+  // reflections, y is kFaceOnStrength for powerups, z scales kRoughness.
+  // (w is for reflect_tiles.comp.)
+  vec4 look;
+} pc;
+
+const int kFlagMiss = 1;
+const int kFlagDebugWeight = 2;
+const int kFlagDebugResult = 4;
+// The sun's shadow falls on every hit, not just those that take the light
+// textures (ray traced shadows are on, which do the same).
+const int kFlagShadowAll = 8;
+// Nothing in the scene moved this frame or the last three, which is as far
+// back as ReadHistory looks around for it.
+const int kFlagAllStill = 16;
+
+#ifdef MULTISAMPLE
+layout(set = 0, binding = 0) uniform sampler2DMS weight_tex;
+layout(set = 0, binding = 1) uniform sampler2DMS surface_tex;
+layout(set = 0, binding = 2) uniform sampler2DMS depth_tex;
+#define FETCH(tex, p, s) texelFetch(tex, p, s)
+#else
+layout(set = 0, binding = 0) uniform sampler2D weight_tex;
+layout(set = 0, binding = 1) uniform sampler2D surface_tex;
+layout(set = 0, binding = 2) uniform sampler2D depth_tex;
+#define FETCH(tex, p, s) texelFetch(tex, p, 0)
+#endif
+// Per pixel, what the reflection adds (rgb) and the share of the
+// surface's own color it takes away (a: a hit's strength, 0 for misses);
+// see the combine.
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D add_img;
+// The frame's lights (see LightTerm).
+layout(std430, set = 0, binding = 4) readonly buffer Lights {
+  Light lights[];
+};
+// World space to last frame's world space, by motion slot (see
+// RendererVK::MotionSlot_).
+layout(std430, set = 0, binding = 5) readonly buffer Motion {
+  mat4 motion[];
+};
+// Last frame's history and this frame's: what rays hit, averaged (rgb),
+// and the share of them that hit anything (a; rgb is already scaled by
+// it), and what that was seen from (see PackHistoryInfo).
+layout(set = 0, binding = 6, rgba16f) uniform readonly image2D history_in;
+layout(set = 0, binding = 7, rgba16ui) uniform readonly uimage2D info_in;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D history_out;
+layout(set = 0, binding = 9, rgba16ui) uniform writeonly uimage2D info_out;
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT scene;
+
+// The bindless textures and cube maps (see ray_hit_data_vk.cc).
+layout(set = 2, binding = 0) uniform sampler2D textures[];
+layout(set = 2, binding = 1) uniform samplerCube cubes[];
+
+// What the last ray hit.
+ReflectPayload payload;
+
+#include "hit_material.glsl"
+#include "lit_hit.glsl"
+
+// Traces a ray and fills in the payload with what it hit. The pixel's cone
+// is `width` wide where it starts and widens by `spread` per unit. False for
+// a miss.
+bool TraceReflection(vec3 origin, float t_min, vec3 ray, float width,
+                     float spread) {
+  rayQueryEXT q;
+  rayQueryInitializeEXT(
+      q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+      0xFF, origin, t_min, ray, 1000.0);
+  while (rayQueryProceedEXT(q)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(q, true)
+      != gl_RayQueryCommittedIntersectionTriangleEXT) {
+    return false;
+  }
+  payload.color = vec3(width, 0.0, 0.0);
+  payload.dist = spread;
+  HitMaterial(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+              uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)),
+              rayQueryGetIntersectionBarycentricsEXT(q, true),
+              mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)), ray,
+              rayQueryGetIntersectionTEXT(q, true), payload);
+  return true;
+}
+
+bool Reflects(vec4 weight) {
+  return ReflectType(weight) != 0u && any(notEqual(weight.rgb, vec3(0.0)));
+}
+
+// How much the surface's normal turns over one pixel. The smaller step
+// of each pair counts, so edges where something else begins don't;
+// neighbors off the screen or without a reflecting surface don't either.
+float NormalStep(ivec2 p, vec3 n) {
+  ivec2 size = imageSize(add_img);
+  float widest = 0.0;
+  for (int axis = 0; axis < 2; axis++) {
+    ivec2 d = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    float least = -1.0;
+    for (int side = -1; side <= 1; side += 2) {
+      ivec2 q = p + side * d;
+      if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+        continue;
+      }
+      if (!Reflects(FETCH(weight_tex, q, 0))) {
+        continue;
+      }
+      vec3 turn = SurfaceNormal(FETCH(surface_tex, q, 0)) - n;
+      float step2 = dot(turn, turn);
+      least = least < 0.0 ? step2 : min(least, step2);
+    }
+    widest = max(widest, least);
+  }
+  return sqrt(widest);
+}
+
+// How much of its color a surface facing the viewer reflects, by
+// reflection type (see reflect_surface.glsl), where its reflection color
+// is white. Cube maps are mostly black with a few highlights, so weights
+// made for them would drown surfaces in a whole scene's worth of light.
+// The powerup entry isn't used: they go by pc.look.y, whose default is
+// RenderLook::powerup_shine in graphics_settings.h; change it there.
+const float kFaceOnStrength[8] =
+    float[8](0.0, 0.1, 0.2, 0.1, 0.2, 0.25, 0.3, 0.0);
+
+const uint kTypePowerup = 2u;
+
+// How strongly a surface reflects what a ray hit, per channel: as its
+// type does face-on, more toward grazing angles (Schlick's Fresnel),
+// times its reflection color and pc.look.x, but never by more than 1.
+// `weight` has the view's tint and ambient color in that, which the hit's
+// color already has, so they come off. Reflection colors above 1 (eyes
+// have 3, to bring out a dark cube map) count as 1, scaled down as a
+// whole to keep their hue.
+vec3 HitStrength(vec4 weight, float n_dot_v) {
+  uint type = ReflectType(weight);
+  float f0 = type == kTypePowerup ? pc.look.y : kFaceOnStrength[type];
+  float away = 1.0 - clamp(n_dot_v, 0.0, 1.0);
+  float away2 = away * away;
+  float f = f0 + (1.0 - f0) * away2 * away2 * away;
+  vec3 scale = max(weight.rgb, vec3(0.0)) / max(pc.tint.rgb, vec3(1e-3));
+  vec3 strength = f * scale / max(1.0, max(scale.r, max(scale.g, scale.b)));
+  strength *= pc.look.x;
+  return strength / max(1.0, max(strength.r, max(strength.g, strength.b)));
+}
+
+// Per reflection type (see reflect_surface.glsl): how far rays stray from
+// the mirror direction (half the cone's angle, in radians), how many
+// frames their results average over, and how many rays a pixel gets at
+// most when it has no history to lean on, or only a short one.
+const float kRoughness[8] =
+    float[8](0.0, 0.35, 0.12, 0.35, 0.08, 0.04, 0.01, 0.0);
+const float kHistoryFrames[8] =
+    float[8](1.0, 16.0, 8.0, 16.0, 8.0, 4.0, 2.0, 1.0);
+const int kFreshRays[8] = int[8](1, 4, 4, 4, 4, 2, 1, 1);
+
+// The most rays may stray, with pc.look.z above 1: wider, and they'd no
+// longer be about the mirror direction.
+const float kWidestRoughness = 0.8;
+
+// How far history may lag behind a reflection that turns, as a share of
+// the cone it's blurred by anyway.
+const float kLagShare = 0.5;
+
+// What a pixel counts down from, one a frame, after a ray hit something that
+// moves, treating what it shows as moving until it's at 0: for the 15 frames
+// after the hit's own. How many rays a pixel takes and how long its
+// history is must never go by what this frame's rays hit, or hits and
+// misses count differently and the average is off: small things all but
+// vanish. So a hit only matters from the next frame on, and for longer
+// than rays may take to find the thing again.
+const uint kMovingHold = 16u;
+
+// How much of its nearness a pixel keeps from one frame to the next.
+const float kNearnessKept = 31.0 / 32.0;
+
+// What a pixel's history was seen from.
+struct HistoryInfo {
+  // Distance from the camera.
+  float dist;
+  // How many frames it averages (0 for none).
+  float frames;
+  // Counts down the frames since a ray hit something moving (see
+  // kMovingHold; 0 for none lately).
+  uint moving;
+  // 1 over the distance to the nearest thing rays hit, slowly fading (0
+  // for nothing).
+  float nearness;
+  vec3 normal;
+};
+
+uvec4 PackHistoryInfo(HistoryInfo info) {
+  uint a = packHalf2x16(vec2(info.dist, info.nearness));
+  uint n = packUnorm4x8(vec4(0.5 * OctEncode(info.normal) + 0.5, 0.0, 0.0));
+  // Up to 16 frames in 64ths.
+  uint frames = uint(64.0 * info.frames + 0.5);
+  return uvec4(a & 0xFFFFu, (frames << 5) | info.moving, a >> 16, n & 0xFFFFu);
+}
+
+HistoryInfo UnpackHistoryInfo(uvec4 v) {
+  vec2 a = unpackHalf2x16(v.x | (v.z << 16));
+  return HistoryInfo(a.x, float(v.y >> 5) / 64.0, v.y & 31u, a.y,
+                     OctDecode(2.0 * unpackUnorm4x8(v.w).xy - 1.0));
+}
+
+// Last frame's history for the surface point that was at `prev`, facing
+// `n`, then; false for none: the draw is new, there's no history, it was
+// off screen, or what was there wasn't this surface (see ReadHistory in
+// object.frag). The tests are written so NaNs fail them. `nearest` is the
+// most nearness any pixel around it had.
+bool ReadHistory(vec3 prev, vec3 n, float motion_slot, out vec4 result,
+                 out HistoryInfo info, out float nearest) {
+  if (pc.prev_cam_pos.w < 0.5 || motion_slot < 0.0) {
+    return false;
+  }
+  vec4 clip = pc.prev_view_proj * vec4(prev, 1.0);
+  if (!(clip.w > 0.0)) {
+    return false;
+  }
+  vec2 at = 0.5 * clip.xy / clip.w + 0.5;
+  if (!(all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, vec2(1.0))))) {
+    return false;
+  }
+  float expected = distance(prev, pc.prev_cam_pos.xyz);
+  ivec2 last = imageSize(add_img) - 1;
+  // Blended from the pixels around the point, as in object.frag: the
+  // nearest one alone would leave reflections stuck to the screen while
+  // the camera moves slowly.
+  vec2 pixel = pc.viewport.xy + at * pc.viewport.zw - 0.5;
+  ivec2 corner = ivec2(floor(pixel));
+  vec2 f = pixel - vec2(corner);
+  result = vec4(0.0);
+  info = HistoryInfo(expected, 0.0, 0u, 0.0, n);
+  float total = 0.0;
+  for (int i = 0; i < 4; i++) {
+    ivec2 d = ivec2(i & 1, i >> 1);
+    vec2 w2 = mix(1.0 - f, f, vec2(d));
+    float w = w2.x * w2.y;
+    ivec2 q = corner + d;
+    // (A still camera lands on one pixel, give or take rounding.)
+    if (w < 0.01 || any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) {
+      continue;
+    }
+    HistoryInfo tap = UnpackHistoryInfo(imageLoad(info_in, q));
+    // (About 25 degrees: around an edge, or a pixel over on something
+    // small and round.)
+    if (tap.frames == 0.0 || !(abs(tap.dist - expected) <= 0.01 * expected)
+        || !(dot(tap.normal, n) >= 0.9)) {
+      continue;
+    }
+    result += w * imageLoad(history_in, q);
+    info.frames += w * tap.frames;
+    info.nearness += w * tap.nearness;
+    info.moving = max(info.moving, tap.moving);
+    total += w;
+  }
+  if (total == 0.0) {
+    return false;
+  }
+  result /= total;
+  info.frames /= total;
+  info.nearness /= total;
+  ivec2 p = ivec2(pixel + 0.5);
+
+  // Something small may take this pixel's rays many frames to find, so it
+  // also goes by what those around it (nearer and farther in turn) hit
+  // in the last few: likely the same, or something on its way here. Not by
+  // what they only heard of, or that would spread.
+  info.moving = max(info.moving, 1u) - 1u;
+  nearest = info.nearness;
+  // With nothing moving to hear of, and nearness only mattering to draws
+  // that move, there's nothing to look for.
+  if (motion_slot == 0.0 && (int(pc.params.z) & kFlagAllStill) != 0) {
+    return true;
+  }
+  const float kReach[4] = float[4](3.0, 6.0, 10.0, 15.0);
+  // (3 is kMovingHeardFrames in ray_reflections_vk.cc.)
+  const uint kHeard = kMovingHold - 3u;
+  int turn = int(pc.cam_pos.w);
+  for (int i = 0; i < 8; i++) {
+    float phi = 0.7853982 * float(i);
+    ivec2 d = ivec2(round(kReach[(turn + i) & 3] * vec2(cos(phi), sin(phi))));
+    HistoryInfo other = UnpackHistoryInfo(
+        imageLoad(info_in, clamp(p + d, ivec2(0), last)));
+    if (other.moving > kHeard) {
+      info.moving = max(info.moving, kHeard);
+    }
+    nearest = max(nearest, other.nearness);
+  }
+  return true;
+}
+
+// `dir` tilted within a cone of the tangent `spread` around it, as far and
+// which way as s (each 0-1) says. Rays that would go into the surface
+// facing `n` come back out of it, mirrored.
+vec3 TiltedRay(vec3 dir, vec3 t, vec3 b, vec3 n, float spread, vec2 s) {
+  float r = spread * sqrt(s.x);
+  float phi = 6.2831853 * s.y;
+  vec3 tilted = normalize(dir + t * (r * cos(phi)) + b * (r * sin(phi)));
+  float up = dot(tilted, n);
+  return up < 0.0 ? tilted - 2.0 * up * n : tilted;
+}
+
+bool Finite(vec4 v) { return !any(isnan(v)) && !any(isinf(v)); }
+
+// What a pixel adds: nothing if that's not a number, and no more than the
+// image holds.
+void WriteAdd(ivec2 p, vec4 add) {
+  imageStore(add_img, p, Finite(add) ? min(add, vec4(65504.0)) : vec4(0.0));
+}
+
+// A pixel that adds `add` and leaves no history (ReadHistory goes by the
+// info alone).
+void WritePlain(ivec2 p, vec4 add) {
+  WriteAdd(p, add);
+  imageStore(info_out, p, uvec4(0u));
+}
+
+void main() {
+  // Only listed tiles get traced: a group each, in rows that the last tile
+  // may leave unfilled. Tiles may stick out of the target.
+  uint at = gl_WorkGroupID.y * kTraceRow + gl_WorkGroupID.x;
+  if (at >= instance_count) {
+    return;
+  }
+  uint tile = tiles[at];
+  ivec2 p = kTileSize * ivec2(tile & 0xFFFFu, tile >> 16)
+            + ivec2(gl_LocalInvocationID.xy);
+  if (any(greaterThanEqual(p, imageSize(add_img)))) {
+    return;
+  }
+  int flags = int(pc.params.z);
+  int s = 0;
+  vec4 weight = FETCH(weight_tex, p, 0);
+#ifdef MULTISAMPLE
+  int samples = textureSamples(weight_tex);
+  while (!Reflects(weight) && ++s < samples) {
+    weight = FETCH(weight_tex, p, s);
+  }
+#endif
+  if (!Reflects(weight)) {
+    WritePlain(p, vec4(0.0));
+    return;
+  }
+  vec4 surface = FETCH(surface_tex, p, s);
+
+  // Where the depth buffer says this pixel's surface is. Offscreen
+  // targets are drawn bottom-up, so pixels map to clip space directly.
+  float depth = FETCH(depth_tex, p, s).r;
+  vec2 ndc = 2.0 * (vec2(p) + 0.5 - pc.viewport.xy) / pc.viewport.zw - 1.0;
+  float z = 2.0 * (depth - pc.params.x) / pc.params.y - 1.0;
+  vec4 world = pc.inv_view_proj * vec4(ndc, z, 1.0);
+  vec3 to_pixel = world.xyz / world.w - pc.cam_pos.xyz;
+  float depth_dist = length(to_pixel);
+
+  // Opaque world draws that don't reflect write zeros to the targets;
+  // this catches anything else that covered the reflecting surface. The
+  // targets hold the fragment's center and the depth sample may sit half
+  // a pixel off it, which matters at grazing angles.
+#ifdef MULTISAMPLE
+  float tolerance = 0.04 * surface.w + 0.02;
+#else
+  float tolerance = 0.01 * surface.w + 0.02;
+#endif
+  // (Written so NaNs fail.)
+  if (!(abs(depth_dist - surface.w) <= tolerance) || !(depth_dist > 0.0)) {
+    WritePlain(p, vec4(0.0));
+    return;
+  }
+  if ((flags & kFlagDebugWeight) != 0) {
+    WritePlain(p, vec4(weight.rgb, 1.0));
+    return;
+  }
+
+  vec3 view_dir = to_pixel / depth_dist;
+  vec3 n = UnitOr(SurfaceNormal(surface), -view_dir);
+  vec3 dir = reflect(view_dir, n);
+  // Rays start on the surface and must not hit it again. The cull flag
+  // drops triangles facing away, as drawing does, so a ray starting a
+  // hair below its surface, or that a smooth normal sends into a coarse
+  // mesh, leaves the mesh from inside unhindered. The minimum distance
+  // takes care of the rest: starting a hair above. It grows with
+  // distance, as precision drops. Double-sided draws aren't culled, so
+  // on those only the minimum distance helps: where their smooth normal
+  // sends a ray into their own mesh, they reflect themselves.
+  vec3 origin = pc.cam_pos.xyz + view_dir * surface.w;
+  float t_min = 0.01 + 0.001 * surface.w;
+
+  // Where this point was last frame, and which way it reflected.
+  uint type = ReflectType(weight);
+  float motion_slot = SurfaceMotionSlot(surface);
+  mat4 to_prev = motion[int(max(motion_slot, 0.0))];
+  vec3 prev = (to_prev * vec4(origin, 1.0)).xyz;
+  // Neither has a direction if the draw was a mere point then, say: no
+  // history, and nothing turned.
+  vec3 prev_n = UnitOr(mat3(to_prev) * n, vec3(0.0));
+  vec3 prev_view = UnitOr(prev - pc.prev_cam_pos.xyz, vec3(0.0));
+  bool followed = prev_n != vec3(0.0) && prev_view != vec3(0.0);
+  vec3 prev_dir = followed ? reflect(prev_view, prev_n) : dir;
+  vec4 past;
+  HistoryInfo info;
+  float nearest;
+  if (!followed
+      || !ReadHistory(prev, prev_n, motion_slot, past, info, nearest)) {
+    past = vec4(0.0);
+    info = HistoryInfo(0.0, 0.0, 0u, 0.0, n);
+    nearest = 0.0;
+  }
+
+  // Rays that miss show what the cube map sample would have, straight from
+  // the mirror direction and at the same mip level: the cube maps are
+  // blurred already. Only the share of them comes from history, so
+  // highlights stay as sharp as they are and don't lag.
+  vec3 cube = textureLod(cubes[nonuniformEXT(ReflectCubeSlot(weight))], dir,
+                         SurfaceCubeLod(surface))
+                  .rgb;
+  vec3 miss = pc.look.x * weight.rgb * cube;
+  vec3 strength = HitStrength(weight, -dot(view_dir, n));
+  float strongest = max(strength.r, max(strength.g, strength.b));
+
+  // The rays, each frame's from the next places in the pixel's sequence.
+  // Without history, or while something moving is in view (which keeps it
+  // short), a few go out; fewer where hits and misses add so little that
+  // the noise won't show (characters, mostly). Otherwise one does, except
+  // on bright highlights that some rays miss into and some don't. None of
+  // this goes by what this frame's rays hit (see kMovingHold).
+  float highlight = max(miss.r, max(miss.g, miss.b));
+  float contrast = max(strongest, highlight);
+  int fresh_rays = clamp(int(ceil(40.0 * contrast)), 1, kFreshRays[type]);
+  float roughness = min(pc.look.z * kRoughness[type], kWidestRoughness);
+  float cone = tan(roughness);
+  vec3 t, b;
+  Basis(dir, t, b);
+  vec2 start = RandomSequenceStart(uvec2(p));
+  bool fresh = info.frames == 0.0;
+  int rays = fresh || info.moving > 0u ? fresh_rays : 1;
+  if (!fresh && past.a > 0.05 && past.a < 0.95) {
+    rays = max(rays, clamp(int(8.0 * highlight), 1, kFreshRays[type]));
+  }
+  // Without a cone (RenderLook::blur at 0) they'd all be the same.
+  if (cone <= 0.0) {
+    rays = 1;
+  }
+  // The pixel's cone, for the hit's mip level. A flat mirror doesn't
+  // change how it widens; on a curved one the ray turns by twice what
+  // the normal does. Each ray also stands for part of the blur.
+  float width = pc.params.w * surface.w;
+  float spread = pc.params.w + 2.0 * NormalStep(p, n) + 0.5 * roughness;
+  // What they hit: color, and 1 for each that did.
+  vec4 now = vec4(0.0);
+  float nearness = kNearnessKept * info.nearness;
+  uint moving = info.moving;
+  HitLight light = HitLight(pc.sun.xyz, pc.sun.w, int(pc.tint.w),
+                            (flags & kFlagShadowAll) != 0);
+  for (int i = 0; i < rays && (flags & kFlagMiss) == 0; i++) {
+    // (Five places a frame, whatever the count: that spreads both one ray
+    // a frame and four evenly over the following frames. Offsets of a
+    // quarter don't: the sequence's own step is close to three quarters.)
+    vec2 place = SequenceSample(start, 5.0 * pc.cam_pos.w + float(i));
+    vec3 ray = TiltedRay(dir, t, b, n, cone, place);
+    if (!TraceReflection(origin, t_min, ray, width, spread)) {
+      continue;
+    }
+    // Clamped, as the color target would have it.
+    now += vec4(clamp(LitHit(origin + ray * payload.dist,
+                             surface.w + payload.dist, light),
+                      0.0, 1.0),
+                1.0);
+    nearness = max(nearness, 1.0 / max(payload.dist, 1e-3));
+    if ((payload.flags & kReflectHitMoving) != 0u) {
+      moving = kMovingHold;
+    }
+  }
+  now /= float(rays);
+  // One bad value would stay in history, and spread from there.
+  if (!Finite(now)) {
+    now = vec4(0.0);
+  }
+
+  // Average with history: as many frames as the type allows, but only two
+  // while something moving is in view, and fewer the faster the reflection
+  // turns, as the camera or the surface moves (the surface point is
+  // followed, but what it shows changes). That goes by how far off from
+  // now's direction this point looked last frame, seen from where it was
+  // then, at the nearest thing it has shown: that shifts the most.
+  float cap = kHistoryFrames[type];
+  if (info.moving > 0u) {
+    cap = min(cap, 2.0);
+  }
+  vec3 seen = dir + (origin - prev) * nearest;
+  float turn = followed ? length(UnitOr(seen, prev_dir) - prev_dir) : 0.0;
+  cap = min(cap, 1.0 + kLagShare * roughness / max(turn, 1e-6));
+  // A first frame's extra rays count as frames.
+  float frames = fresh ? float(rays) : info.frames + 1.0;
+  float blend = fresh ? 1.0 : 1.0 / min(frames, cap);
+  vec4 result = mix(past, now, blend);
+  float kept = min(frames, cap);
+  if (Finite(result) && Finite(vec4(surface.w, kept, nearness, 0.0))) {
+    imageStore(history_out, p, result);
+    imageStore(
+        info_out, p,
+        PackHistoryInfo(HistoryInfo(surface.w, kept, moving, nearness, n)));
+  } else {
+    // None of the above should let this happen, but it would stay.
+    result = now;
+    imageStore(history_out, p, vec4(0.0));
+    imageStore(info_out, p, uvec4(0u));
+  }
+
+  float missed = 1.0 - result.a;
+  if ((flags & kFlagDebugResult) != 0) {
+    WriteAdd(p, vec4(result.rgb + missed * cube, 1.0));
+    return;
+  }
+  // Misses add to the surface's color as if the draw had added this
+  // itself, before that was clamped. Hits blend over it instead, by the
+  // strongest channel, so the result is never brighter than the brighter
+  // of the two; the part clamped off dims along with the rest. (There's
+  // one alpha for all channels, so a colored reflection dims the surface's
+  // weaker channels by more than it gives them back.) That goes by this
+  // frame's surface, so only what rays hit is ever old.
+  float cover = strongest * result.a;
+  vec3 add = max(strength * result.rgb + miss * missed
+                     - SurfaceDeficit(surface) * (1.0 - cover),
+                 vec3(0.0));
+  float share = 1.0;
+#ifdef MULTISAMPLE
+  // The combine gives every sample of the pixel the same, so on outlines
+  // it gets the share of the samples that show this surface (the same
+  // type and cube map, equally far away). In full, it would replace what's
+  // behind the outline too, and undo its antialiasing. Samples before `s`
+  // don't reflect.
+  int same = 1;
+  for (int i = s + 1; i < samples; i++) {
+    if (FETCH(weight_tex, p, i).a == weight.a
+        && abs(FETCH(surface_tex, p, i).w - surface.w) <= tolerance) {
+      same++;
+    }
+  }
+  share = float(same) / float(samples);
+#endif
+  WriteAdd(p, vec4(add, cover) * share);
+}

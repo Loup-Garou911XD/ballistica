@@ -206,8 +206,7 @@ void Renderer::RenderFrameDef(FrameDef* frame_def) {
   } else {
     // Otherwise just draw the world straight to the backing
     // (lower quality modes).
-    frame_def->beauty_pass()->Render(backing, false);
-    frame_def->beauty_pass_bg()->Render(backing, false);
+    DrawWorldOpaque_(frame_def, backing);
   }
   PopGroupMarker();
   PushGroupMarker("Backing Transparent Pass");
@@ -746,6 +745,10 @@ void Renderer::DrawWorldToTextureThroughCamera_(FrameDef* frame_def) {
 }
 
 void Renderer::RenderLightAndShadowPasses(FrameDef* frame_def) {
+  FrameDefView* view = frame_def->current_view();
+  SetViewLights(view->output() == RenderView::Output::kTexture
+                    ? nullptr
+                    : &view->lights());
   float light_pitch = 90;
   float light_heading = 0;
   float light_tz = -22;
@@ -936,6 +939,25 @@ void Renderer::LoadMedia(FrameDef* frame_def) {
 // }
 // #endif
 
+void Renderer::DrawWorldOpaque_(FrameDef* frame_def, RenderTarget* target) {
+  // Where shading costs a lot, lay down the world's depth first, so the
+  // shading runs about once per pixel. The background stays out of it:
+  // it is cheap to shade and behind nearly everything.
+  bool prepass = WantsDepthPrepass();
+  if (prepass) {
+    SetDepthPrepass(DepthPrepass::kDrawing);
+    frame_def->beauty_pass()->Render(target, false);
+    SetDepthPrepass(DepthPrepass::kDrawn);
+  }
+
+  // Draw opaque stuff front-to-back.
+  frame_def->beauty_pass()->Render(target, false);
+  if (prepass) {
+    SetDepthPrepass(DepthPrepass::kOff);
+  }
+  frame_def->beauty_pass_bg()->Render(target, false);
+}
+
 void Renderer::DrawWorldToCameraBuffer(FrameDef* frame_def) {
 #if BA_VARIANT_CARDBOARD
   // On cardboard theres a scissor setup enabled when we come in;
@@ -956,9 +978,8 @@ void Renderer::DrawWorldToCameraBuffer(FrameDef* frame_def) {
     cam_target->DrawBegin(frame_def->needs_clear());
   }
 
-  // Draw opaque stuff front-to-back.
-  frame_def->beauty_pass()->Render(cam_target, false);
-  frame_def->beauty_pass_bg()->Render(cam_target, false);
+  DrawWorldOpaque_(frame_def, cam_target);
+  CameraOpaqueDone(frame_def);
   PopGroupMarker();
   PushGroupMarker("Camera Transparent Pass");
 

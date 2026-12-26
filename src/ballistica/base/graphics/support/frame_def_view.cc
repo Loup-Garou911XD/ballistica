@@ -31,6 +31,7 @@ void FrameDefView::Reset(RenderView* view, GraphicsQuality app_quality) {
 
   view_id_ = view->id();
   output_ = view->output();
+  lights_.clear();
   if (output_ == RenderView::Output::kTexture) {
     width_ = view->width();
     height_ = view->height();

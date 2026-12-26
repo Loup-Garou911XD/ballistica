@@ -13,6 +13,20 @@
 
 namespace ballistica::base {
 
+/// A light a renderer can light the scene with itself (see
+/// RenderView::DrawLight). Size is its blob's full width; light reaches
+/// half of that. Color is in light/shadow texture units, as its blob
+/// adds at the center.
+struct LightDef {
+  Vector3f position;
+  float size{};
+  float color[3]{};
+  /// Its brightness on objects relative to terrain.
+  float object_scale{1.0f};
+  /// Shadow rays stop this far short of the center.
+  float core{};
+};
+
 /// Everything that defines how one world gets drawn: its camera, its
 /// look (tint, ambient color, vignette, shadow setup), and the light
 /// and shadow blotches cast in it today, with its buffers to follow.
@@ -230,6 +244,15 @@ class RenderView : public Object {
                   r, g, b, a);
   }
 
+  /// Draw a light: the same soft blobs as DrawBlotchSoft() and
+  /// DrawBlotchSoftObj() (the object one at object_scale times the
+  /// color), faded by blob_fade (with height, for most lights), and
+  /// also a LightDef for renderers that light the scene themselves
+  /// (faded the same; see FrameDefView::lights).
+  /// Shadow rays toward it stop core units short of its center.
+  void DrawLight(const Vector3f& pos, float size, float r, float g, float b,
+                 float object_scale, float core, float blob_fade);
+
   /// Draw the blotches that have built up into our passes of a frame.
   /// Call once everything in our world has drawn.
   void DrawBlotches(FrameDef* frame_def);
@@ -262,15 +285,26 @@ class RenderView : public Object {
   Vector3f vignette_outer_{0.0f, 0.0f, 0.0f};
   Vector3f vignette_inner_{1.0f, 1.0f, 1.0f};
   ShadowRange shadow_range_;
+  void DrawLightBlobs_(Object::Ref<SpriteMesh>* mesh,
+                       const std::vector<uint16_t>& indices,
+                       const std::vector<VertexSprite>& verts,
+                       RenderPass* pass);
   std::vector<uint16_t> blotch_indices_;
   std::vector<VertexSprite> blotch_verts_;
   std::vector<uint16_t> blotch_soft_indices_;
   std::vector<VertexSprite> blotch_soft_verts_;
   std::vector<uint16_t> blotch_soft_obj_indices_;
   std::vector<VertexSprite> blotch_soft_obj_verts_;
+  std::vector<uint16_t> light_blob_indices_;
+  std::vector<VertexSprite> light_blob_verts_;
+  std::vector<uint16_t> light_blob_obj_indices_;
+  std::vector<VertexSprite> light_blob_obj_verts_;
+  std::vector<LightDef> lights_;
   Object::Ref<SpriteMesh> shadow_blotch_mesh_;
   Object::Ref<SpriteMesh> shadow_blotch_soft_mesh_;
   Object::Ref<SpriteMesh> shadow_blotch_soft_obj_mesh_;
+  Object::Ref<SpriteMesh> light_blob_mesh_;
+  Object::Ref<SpriteMesh> light_blob_obj_mesh_;
 };
 
 }  // namespace ballistica::base
