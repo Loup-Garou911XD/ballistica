@@ -549,7 +549,10 @@ class InGameMenuWindow(bui.MainWindow):
 
     def _is_benchmark(self) -> bool:
         session = bs.get_foreground_host_session()
-        return getattr(session, 'benchmark_type', None) == 'cpu' or (
+        return getattr(session, 'benchmark_type', None) in (
+            'cpu',
+            'graphics',
+        ) or (
             bui.app.classic is not None
             and bui.app.classic.stress_test_update_timer is not None
         )

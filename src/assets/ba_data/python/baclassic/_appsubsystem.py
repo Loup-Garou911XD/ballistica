@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     import bacommon.clienteffect as clfx
     import bacommon.clouddialog.basic as bcdlg
     from bascenev1lib.actor import spazappearance
+    from bascenev1lib.graphicsbenchmark import BenchmarkKind
     from bauiv1lib.party import PartyWindow
 
     from baclassic._servermode import ServerController
@@ -448,6 +449,15 @@ class ClassicAppSubsystem(babase.AppSubsystem):
         # master-server and/or get rid of it.
 
         self.accounts.on_app_loading()
+
+    @override
+    def on_app_running(self) -> None:
+        from bascenev1lib import graphicsbenchmark
+
+        # If a benchmark was cut short by a crash or quit, put the
+        # player's settings back.
+        if graphicsbenchmark.SAVED_SETTINGS_KEY in babase.app.config:
+            graphicsbenchmark.restore_settings()
 
     @override
     def on_app_suspend(self) -> None:
@@ -878,6 +888,14 @@ class ClassicAppSubsystem(babase.AppSubsystem):
         from baclassic._benchmark import run_cpu_benchmark
 
         run_cpu_benchmark()
+
+    def run_graphics_benchmark(self, kind: BenchmarkKind) -> None:
+        """Kick off one of the graphics benchmarks."""
+        from bascenev1lib.graphicsbenchmark import run_benchmark
+
+        # Save where we are in the UI so we'll return there when done.
+        self.save_ui_state()
+        run_benchmark(kind)
 
     def run_media_reload_benchmark(self) -> None:
         """Kick off a benchmark to test media reloading speeds."""

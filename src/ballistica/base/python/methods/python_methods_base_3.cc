@@ -14,6 +14,7 @@
 #include "ballistica/base/app_platform/app_platform.h"
 #include "ballistica/base/assets/sound_asset.h"
 #include "ballistica/base/graphics/graphics.h"
+#include "ballistica/base/graphics/graphics_server.h"
 #include "ballistica/base/input/input.h"
 #include "ballistica/base/logic/logic.h"
 #include "ballistica/base/python/base_python.h"
@@ -2864,6 +2865,101 @@ static PyMethodDef PySetRenderProfileDef = {
     ":meta private:",
 };
 
+// --------------------------- set_frame_timing --------------------------------
+
+static auto PySetFrameTiming(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+
+  int value;
+  static const char* kwlist[] = {"value", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p",
+                                   const_cast<char**>(kwlist), &value)) {
+    return nullptr;
+  }
+  if (!g_buildconfig.headless_build()) {
+    bool on = value;
+    g_base->app_adapter->PushGraphicsContextCall(
+        [on] { g_base->graphics_server->SetFrameTiming(on); });
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetFrameTimingDef = {
+    "set_frame_timing",             // name
+    (PyCFunction)PySetFrameTiming,  // method
+    METH_VARARGS | METH_KEYWORDS,   // flags
+
+    "set_frame_timing(value: bool) -> None\n"
+    "\n"
+    "Start timing frames afresh, or stop and keep what was gathered; see\n"
+    "``get_frame_timing()``. Takes effect a moment later, on the graphics\n"
+    "thread.\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- get_frame_timing --------------------------------
+
+static auto PyGetFrameTiming(PyObject* self) -> PyObject* {
+  BA_PYTHON_TRY;
+  BA_PRECONDITION(g_base->InLogicThread());
+  if (g_buildconfig.headless_build()) {
+    Py_RETURN_NONE;
+  }
+  auto timing = g_base->graphics_server->GetFrameTiming();
+  if (timing.frames == 0) {
+    Py_RETURN_NONE;
+  }
+  const char* quality{""};
+  switch (timing.quality) {
+    case GraphicsQuality::kLow:
+      quality = "Low";
+      break;
+    case GraphicsQuality::kMedium:
+      quality = "Medium";
+      break;
+    case GraphicsQuality::kHigh:
+      quality = "High";
+      break;
+    case GraphicsQuality::kHigher:
+      quality = "Higher";
+      break;
+    default:
+      break;
+  }
+  PythonRef gpu_ms(timing.gpu_ms < 0.0 ? Py_NewRef(Py_None)
+                                       : PyFloat_FromDouble(timing.gpu_ms),
+                   PythonRef::kSteal);
+  return Py_BuildValue("{sisdsdsdsOsisiss}", "frames", timing.frames, "seconds",
+                       timing.seconds, "slowest_ms", timing.slowest_ms,
+                       "cpu_ms", timing.cpu_ms, "gpu_ms", gpu_ms.get(), "width",
+                       timing.width, "height", timing.height, "quality",
+                       quality);
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetFrameTimingDef = {
+    "get_frame_timing",             // name
+    (PyCFunction)PyGetFrameTiming,  // method
+    METH_NOARGS,                    // flags
+
+    "get_frame_timing() -> dict[str, Any] | None\n"
+    "\n"
+    "What frames took since ``set_frame_timing(True)``, or None if there\n"
+    "were none.\n"
+    "\n"
+    "Keys: 'frames', 'seconds' (wall time they covered), 'slowest_ms'\n"
+    "(mean wall time of the slowest 1%), 'cpu_ms' (the render thread's cpu\n"
+    "time per frame), 'gpu_ms' (GPU time per frame, or None if the\n"
+    "renderer can't measure it), 'width' and 'height' (in pixels) and\n"
+    "'quality' (the graphics quality in use).\n"
+    "\n"
+    ":meta private:",
+};
+
 // ---------------- get_force_max_virtual_bounds_margins -----------------------
 
 static auto PyGetForceMaxVirtualBoundsMargins(PyObject* self) -> PyObject* {
@@ -3374,6 +3470,8 @@ auto PythonMoethodsBase3::GetMethods() -> std::vector<PyMethodDef> {
       PySetRendererLookDef,
       PyGetRenderProfileDef,
       PySetRenderProfileDef,
+      PySetFrameTimingDef,
+      PyGetFrameTimingDef,
       PyGetForceMaxVirtualBoundsMarginsDef,
       PySetForceMaxVirtualBoundsMarginsDef,
       PyVirtualBoundsProjectProbeDef,

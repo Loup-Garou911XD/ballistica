@@ -373,7 +373,7 @@ def _writefuncs(
                 returnstr = "return ['blah', 'blah2']"
             elif returns == 'float | int':
                 returnstr = 'return 0.0'
-            elif returns == 'dict[str, Any]':
+            elif returns in {'dict[str, Any]', 'dict[str, Any] | None'}:
                 returnstr = "return {'foo': 'bar'}"
             elif returns in {'tuple[int, int] | None', 'tuple[int, int]'}:
                 returnstr = 'return (0, 0)'

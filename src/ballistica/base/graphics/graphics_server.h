@@ -68,6 +68,30 @@ class GraphicsServer {
   /// Graphics context only.
   void SetRenderProfile(bool on);
 
+  /// What frames took while frame timing was on (see SetFrameTiming()).
+  struct FrameTiming {
+    int frames{};
+    /// Wall time those frames covered.
+    seconds_t seconds{};
+    /// Mean wall time of the slowest 1% of frames.
+    double slowest_ms{};
+    /// This thread's cpu time per frame.
+    double cpu_ms{};
+    /// GPU time per frame; negative if the renderer can't measure it.
+    double gpu_ms{-1.0};
+    /// Size of what we drew to, and the quality in use.
+    int width{};
+    int height{};
+    GraphicsQuality quality{};
+  };
+
+  /// Start timing frames afresh, or stop and keep what was gathered.
+  /// Graphics context only.
+  void SetFrameTiming(bool on);
+
+  /// Get frame timing gathered so far. Can be called from any thread.
+  auto GetFrameTiming() -> FrameTiming;
+
   /// Set the look renderers use, now and when one is created later.
   /// Graphics context only.
   void SetRenderLook(const RenderLook& look);
@@ -338,6 +362,7 @@ class GraphicsServer {
   // disposed of using the RenderFrameDef* calls.
   auto WaitForRenderFrameDef_() -> FrameDef*;
   void UpdateRenderProfile_(double preprocess_ms, double render_ms);
+  void UpdateFrameTiming_(double cpu_ms);
 
   // Update virtual screen dimensions based on the current physical ones.
   // static void CalcVirtualRes_(float* x, float* y);
@@ -401,6 +426,21 @@ class GraphicsServer {
   double render_profile_preprocess_ms_{};
   double render_profile_render_ms_{};
   seconds_t render_profile_window_start_{};
+
+  // Frame timing, for benchmarks. The mutex covers what's gathered.
+  bool frame_timing_{};
+  microsecs_t frame_timing_last_{};
+  int64_t frame_timing_last_gpu_ns_{};
+  int64_t frame_timing_last_gpu_frames_{};
+  std::mutex frame_timing_mutex_;
+  std::vector<float> frame_timing_intervals_ms_;
+  double frame_timing_cpu_ms_{};
+  int64_t frame_timing_gpu_ns_{};
+  int64_t frame_timing_gpu_frames_{};
+  int frame_timing_width_{};
+  int frame_timing_height_{};
+  GraphicsQuality frame_timing_quality_{};
+
   int projection_matrix_state_{};
   int model_view_projection_matrix_state_{};
   int model_world_matrix_state_{};

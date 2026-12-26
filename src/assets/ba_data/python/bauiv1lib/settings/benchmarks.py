@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Annotated, override, assert_never
 
 from efro.dataclassio import ioprepped, IOAttrs
 import bacommon.docui.v2 as dui2
+from bacommon.langstr import LangStrSpecValue
 from bacommon.docui.presets import section_button, button_stack
 from bacommon.docui.routes import (
     DocUIRoute,
@@ -25,6 +26,8 @@ import bauiv1 as bui
 from bauiv1lib import _commonassets
 from bauiv1lib import _classicassets
 from bauiv1lib.docui import TypedDocUIController
+from bascenev1lib import graphicsbenchmark
+from bascenev1lib.graphicsbenchmark import BenchmarkKind
 
 if TYPE_CHECKING:
     from typing import Literal
@@ -56,7 +59,7 @@ class BenchmarksRoute(DocUIRoute):
     @override
     @classmethod
     def get_window_layout(cls) -> dui2.WindowLayout:
-        # Two benchmark buttons plus the stress-test options; too many
+        # The benchmark buttons plus the stress-test options; too many
         # rows for the shorter small layouts.
         return dui2.WindowLayout.SMALL_TALLER
 
@@ -108,12 +111,23 @@ class RunMediaReloadBenchmark(BenchmarksLocalAction, name='media_reload'):
 
 @ioprepped
 @dataclass
+class RunGraphicsBenchmark(BenchmarksLocalAction, name='graphics'):
+    """Run a graphics benchmark."""
+
+    kind: Annotated[BenchmarkKind, IOAttrs('k')]
+
+
+@ioprepped
+@dataclass
 class RunStressTest(BenchmarksLocalAction, name='stress_test'):
     """Run a stress test with the options in page state."""
 
 
 AnyBenchmarksLocalAction = (
-    RunCpuBenchmark | RunMediaReloadBenchmark | RunStressTest
+    RunCpuBenchmark
+    | RunMediaReloadBenchmark
+    | RunGraphicsBenchmark
+    | RunStressTest
 )
 
 
@@ -121,6 +135,10 @@ class BenchmarksController(
     TypedDocUIController[AnyBenchmarksRoute, AnyBenchmarksLocalAction]
 ):
     """Doc-ui controller for the benchmarks page."""
+
+    def __init__(self) -> None:
+        # Pages are built in a background thread, where we can't ask.
+        self._ray_tracing = bool(bui.get_renderer_info()['ray_tracing'])
 
     @override
     @classmethod
@@ -144,7 +162,7 @@ class BenchmarksController(
         match route:
             case Root():
                 _preload_modules()
-                return _page()
+                return _page(self._ray_tracing)
             case _:
                 assert_never(route)
 
@@ -161,6 +179,8 @@ class BenchmarksController(
                 classic.run_cpu_benchmark()
             case RunMediaReloadBenchmark():
                 classic.run_media_reload_benchmark()
+            case RunGraphicsBenchmark():
+                _run_graphics_benchmark(action.kind, context)
             case RunStressTest():
                 _run_stress_test(context)
             case _:
@@ -186,10 +206,50 @@ def _playlist_type_label(ptype: StressPlaylistType) -> LangStrSpec:
             assert_never(ptype)
 
 
-def _page() -> dui2.Response:
+def _graphics_button(kind: BenchmarkKind, ray_tracing: bool) -> dui2.Button:
+    button = section_button(
+        LangStrSpecValue.literal(f'Run {kind.value}'),
+        RunGraphicsBenchmark(kind).local(),
+    )
+    button.disabled = kind is BenchmarkKind.RAY_TRACING and not ray_tracing
+    return button
+
+
+def _results_section() -> dui2.Section | None:
+    """The last graphics benchmark's results, if one has finished."""
+    results = graphicsbenchmark.get_last_results()
+    if results is None:
+        return None
+    lit = LangStrSpecValue.literal
+    rows: list[dui2.Row] = [
+        dui2.SubtitleRow(
+            lit(line),
+            attach=False,
+            align=dui2.HAlign.CENTER,
+            color=(0.8, 1.0, 0.8, 1.0),
+        )
+        for line in results.lines
+    ]
+    rows.append(
+        dui2.FootnoteRow(
+            lit(results.description), attach=False, align=dui2.HAlign.CENTER
+        )
+    )
+    return dui2.Section(
+        title=lit(f'{results.kind.value} Results'),
+        title_align=dui2.HAlign.CENTER,
+        rows=rows,
+    )
+
+
+def _page(ray_tracing: bool) -> dui2.Response:
     """Build the page (called in a background thread)."""
     bstate = BenchmarksState
-    rows: list[dui2.Row] = button_stack(
+    rows: list[dui2.Row] = []
+    results = _results_section()
+    if results is not None:
+        rows.append(results)
+    rows += button_stack(
         [
             [
                 section_button(
@@ -199,7 +259,8 @@ def _page() -> dui2.Response:
                     _bmstrs.run_media_reload_benchmark.spec,
                     RunMediaReloadBenchmark().local(),
                 ),
-            ]
+            ],
+            [_graphics_button(kind, ray_tracing) for kind in BenchmarkKind],
         ],
         first_group_spacing=0.0,
     )
@@ -255,6 +316,24 @@ def _page() -> dui2.Response:
             state=BenchmarksState().encode(),
         )
     )
+
+
+def _run_graphics_benchmark(
+    kind: BenchmarkKind, context: DocUILocalAction
+) -> None:
+    import bascenev1 as bs
+    from bascenev1lib.mainmenu import MainMenuActivity
+
+    classic = bui.app.classic
+    assert classic is not None
+
+    # Only from the main menu; not on top of some other activity.
+    if not isinstance(bs.get_foreground_host_activity(), MainMenuActivity):
+        bui.screenmessage(_bmstrs.already_running_in_activity)
+        return
+
+    classic.run_graphics_benchmark(kind)
+    context.window.main_window_close(transition='out_right')
 
 
 def _run_stress_test(context: DocUILocalAction) -> None:

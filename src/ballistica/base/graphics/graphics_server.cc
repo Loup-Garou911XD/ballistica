@@ -2,7 +2,9 @@
 
 #include "ballistica/base/graphics/graphics_server.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <list>
 #include <vector>
 
@@ -192,13 +194,21 @@ auto GraphicsServer::TryRender() -> bool {
         render_profile_checked_ = true;
         render_profile_ = (getenv("BA_RENDER_PROFILE") != nullptr);
       }
-      double t0 = render_profile_ ? ThreadCPUTimeMillisecs() : 0.0;
+      bool timing = render_profile_ || frame_timing_;
+      double t0 = timing ? ThreadCPUTimeMillisecs() : 0.0;
       PreprocessRenderFrameDef(frame_def);
-      double t1 = render_profile_ ? ThreadCPUTimeMillisecs() : 0.0;
+      double t1 = timing ? ThreadCPUTimeMillisecs() : 0.0;
       DrawRenderFrameDef(frame_def);
       FinishRenderFrameDef(frame_def);
-      if (render_profile_) {
-        UpdateRenderProfile_(t1 - t0, ThreadCPUTimeMillisecs() - t1);
+      if (timing) {
+        double t2 = ThreadCPUTimeMillisecs();
+        // (Before the profile, which resets the counts this reads.)
+        if (frame_timing_) {
+          UpdateFrameTiming_(t2 - t0);
+        }
+        if (render_profile_) {
+          UpdateRenderProfile_(t1 - t0, t2 - t1);
+        }
       }
       success = true;
 
@@ -232,8 +242,96 @@ void GraphicsServer::SetRenderProfile(bool on) {
   if (renderer_) {
     // Renderers count whether or not anyone's looking.
     renderer_->stats()->ResetCounts();
-    renderer_->SetGPUProfile(on);
+    renderer_->SetGPUProfile(on || frame_timing_);
   }
+  frame_timing_last_gpu_ns_ = frame_timing_last_gpu_frames_ = 0;
+}
+
+void GraphicsServer::SetFrameTiming(bool on) {
+  assert(g_base->app_adapter->InGraphicsContext());
+  if (on) {
+    std::scoped_lock lock(frame_timing_mutex_);
+    frame_timing_intervals_ms_.clear();
+    frame_timing_cpu_ms_ = 0.0;
+    frame_timing_gpu_ns_ = frame_timing_gpu_frames_ = 0;
+    // The first frame only gives us a time to count from.
+    frame_timing_last_ = 0;
+  }
+  frame_timing_ = on;
+  if (renderer_) {
+    renderer_->SetGPUProfile(on || render_profile_);
+    frame_timing_last_gpu_ns_ = renderer_->stats()->gpu_ns;
+    frame_timing_last_gpu_frames_ = renderer_->stats()->gpu_frames;
+  }
+}
+
+void GraphicsServer::UpdateFrameTiming_(double cpu_ms) {
+  auto* stats = renderer()->stats();
+  // The render profile starts these over now and then.
+  if (stats->gpu_frames < frame_timing_last_gpu_frames_) {
+    frame_timing_last_gpu_ns_ = frame_timing_last_gpu_frames_ = 0;
+  }
+  int64_t gpu_ns = stats->gpu_ns - frame_timing_last_gpu_ns_;
+  int64_t gpu_frames = stats->gpu_frames - frame_timing_last_gpu_frames_;
+  frame_timing_last_gpu_ns_ = stats->gpu_ns;
+  frame_timing_last_gpu_frames_ = stats->gpu_frames;
+
+  microsecs_t now = g_core->AppTimeMicrosecs();
+  microsecs_t last = frame_timing_last_;
+  frame_timing_last_ = now;
+  // Stop gathering at a size nothing sensible reaches, in case we're
+  // left on.
+  constexpr size_t kMaxFrames{2000000};
+
+  std::scoped_lock lock(frame_timing_mutex_);
+  if (last == 0 || frame_timing_intervals_ms_.size() >= kMaxFrames) {
+    return;
+  }
+  frame_timing_intervals_ms_.push_back(static_cast<float>(now - last)
+                                       / 1000.0f);
+  frame_timing_cpu_ms_ += cpu_ms;
+  frame_timing_gpu_ns_ += gpu_ns;
+  frame_timing_gpu_frames_ += gpu_frames;
+  frame_timing_width_ = static_cast<int>(res_x_);
+  frame_timing_height_ = static_cast<int>(res_y_);
+  frame_timing_quality_ = quality();
+}
+
+auto GraphicsServer::GetFrameTiming() -> FrameTiming {
+  FrameTiming out;
+  std::vector<float> intervals;
+  {
+    std::scoped_lock lock(frame_timing_mutex_);
+    intervals = frame_timing_intervals_ms_;
+    if (intervals.empty()) {
+      return out;
+    }
+    out.cpu_ms = frame_timing_cpu_ms_ / static_cast<double>(intervals.size());
+    if (frame_timing_gpu_frames_ > 0) {
+      out.gpu_ms = 1.0e-6 * static_cast<double>(frame_timing_gpu_ns_)
+                   / static_cast<double>(frame_timing_gpu_frames_);
+    }
+    out.width = frame_timing_width_;
+    out.height = frame_timing_height_;
+    out.quality = frame_timing_quality_;
+  }
+  out.frames = static_cast<int>(intervals.size());
+  double total_ms{};
+  for (float val : intervals) {
+    total_ms += val;
+  }
+  out.seconds = total_ms / 1000.0;
+
+  size_t slowest = std::max(size_t{1}, intervals.size() / 100);
+  std::partial_sort(intervals.begin(),
+                    intervals.begin() + static_cast<ptrdiff_t>(slowest),
+                    intervals.end(), std::greater<>());
+  double slowest_ms{};
+  for (size_t i = 0; i < slowest; ++i) {
+    slowest_ms += intervals[i];
+  }
+  out.slowest_ms = slowest_ms / static_cast<double>(slowest);
+  return out;
 }
 
 void GraphicsServer::SetRenderLook(const RenderLook& look) {
