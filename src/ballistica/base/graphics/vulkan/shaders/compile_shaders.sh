@@ -100,10 +100,6 @@ trap 'rm -rf "$TMP"' EXIT
   emit bounce_combine.frag kVkShaderBounceCombineFrag --target-env=vulkan1.2
   emit bounce_combine.frag kVkShaderBounceMsCombineFrag \
     --target-env=vulkan1.2 -DMULTISAMPLE
-  emit reflect.rmiss kVkShaderReflectRmiss --target-env=vulkan1.2 \
-    -fshader-stage=rmiss
-  emit reflect.rchit kVkShaderReflectRchit --target-env=vulkan1.2 \
-    -fshader-stage=rchit
   echo ""
   echo "}  // namespace ballistica::base"
   echo ""

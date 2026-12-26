@@ -51,7 +51,7 @@ const float kMostFramesMoving = 8.0;
 const int kFreshRays = 4;
 // What a pixel counts down from after a ray hit something moving. How
 // many rays it takes and how long its history is must never go by what
-// this frame's rays hit (see kMovingHold in reflect.rgen).
+// this frame's rays hit (see kMovingHold in reflect.comp).
 const uint kMovingHold = 16u;
 // How much of the scene around a hit stands in for it, as the angle its
 // texture is blurred by: rays are few, and spread over a half sphere.
@@ -161,7 +161,7 @@ bool Trace(ivec2 p) {
 
   bool fresh = info.frames == 0.0;
   float range = pc.reach.x;
-  // As reflection rays start (see reflect.rgen).
+  // As reflection rays start (see reflect.comp).
   float t_min = 0.01 + 0.001 * surface.w;
   int rays = fresh ? kFreshRays : 1;
   // So far away that they'd start past their end.
@@ -176,7 +176,7 @@ bool Trace(ivec2 p) {
   uint moving = info.moving;
   for (int i = 0; i < rays && !too_far; i++) {
     // Cosine-weighted, so every ray counts the same. (Five places a frame,
-    // as in reflect.rgen.)
+    // as in reflect.comp.)
     vec2 place = SequenceSample(start, 5.0 * pc.cam_pos.w + float(i));
     float r = sqrt(place.x);
     float phi = 6.2831853 * place.y;

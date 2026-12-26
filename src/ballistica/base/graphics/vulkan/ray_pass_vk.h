@@ -46,8 +46,6 @@ inline void Barriers(VkCommandBuffer cmd,
   vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-inline constexpr VkPipelineStageFlags2 kRayStage =
-    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
 inline constexpr VkPipelineStageFlags2 kDepthStages =
     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
     | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;

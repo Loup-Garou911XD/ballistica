@@ -1513,8 +1513,6 @@ void RendererVK::CreateDevice_() {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceVulkan12Features f12{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtp{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
   ray_tracing_ = WantRayTracing_(&extensions);
   if (ray_tracing_) {
     rq.rayQuery = VK_TRUE;
@@ -1523,8 +1521,8 @@ void RendererVK::CreateDevice_() {
     f13.pNext = &f12;
     f12.pNext = &as;
     as.pNext = &rq;
-    // Reflections (WantRayTracing_ checked for all of these): ray tracing
-    // pipelines, and hit data's bindless texture arrays
+    // Reflections (WantRayTracing_ checked for all of these): hit data's
+    // bindless texture arrays
     // (ray_hit_data_vk.cc), indexed per ray, mostly empty, and written
     // while frames in flight read other slots.
     if (reflections_supported_) {
@@ -1533,8 +1531,6 @@ void RendererVK::CreateDevice_() {
       f12.descriptorBindingPartiallyBound = VK_TRUE;
       f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
       f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
-      rtp.rayTracingPipeline = VK_TRUE;
-      rq.pNext = &rtp;
     }
   }
   device_api_version_ = VK_MAKE_API_VERSION(
@@ -1838,9 +1834,9 @@ auto RendererVK::GPUPassName_(const RenderTargetVK* target) const -> const
 
 void RendererVK::AddGPUPassTime_(const char* name, uint64_t begin,
                                  uint64_t end) {
-  auto ns = static_cast<int64_t>(
-      static_cast<double>((end - begin) & timestamp_mask_)
-      * device_props_.limits.timestampPeriod);
+  auto ns =
+      static_cast<int64_t>(static_cast<double>((end - begin) & timestamp_mask_)
+                           * device_props_.limits.timestampPeriod);
   for (auto& entry : gpu_pass_ns_) {
     if (entry.first == name) {
       entry.second += ns;
@@ -2940,8 +2936,8 @@ void RendererVK::EndFrame_() {
     if (frame.upload_timed) {
       g_vk.cmd_write_timestamp2(
           upload_cmd_, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamp_pool_,
-          static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot
-              + kMaxGPUMarks + 1);
+          static_cast<uint32_t>(frame_slot_) * kGPUQueriesPerSlot + kMaxGPUMarks
+              + 1);
     }
     BA_VK_CHECK(vkEndCommandBuffer(upload_cmd_));
     cinfos[cmd_count++].commandBuffer = upload_cmd_;

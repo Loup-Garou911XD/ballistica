@@ -1,8 +1,7 @@
 // Released under the MIT License. See LICENSE for details.
 //
 // What a reflection ray brings back (see ray_reflections_vk.cc).
-// Included by reflect.comp, reflect.rmiss and reflect.rchit; not
-// compiled by itself.
+// Included by reflect.comp and bounce_trace.comp; not compiled by itself.
 
 // On the way in, it carries the pixel's cone instead, for picking mip
 // levels: color.x is its width where the ray starts (world units), dist

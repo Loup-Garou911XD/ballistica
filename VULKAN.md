@@ -72,7 +72,7 @@ below). Environment variables override the settings, for testing:
 | `BA_VULKAN_RT_SHADOWS=0/1` | Ray-traced shadows on or off, over the setting (needs ray query support; RTX and similar). |
 | `BA_VULKAN_RT_AO=0/1` | Ray-traced ambient occlusion on or off, over the setting. |
 | `BA_VULKAN_RT_LIGHTS=0/1` | Ray-traced lights (light nodes, shields and fuses as point lights with shadows) on or off, over the setting. |
-| `BA_VULKAN_RT_REFLECTIONS=0/1` | Ray-traced reflections on or off, over the setting (needs ray tracing pipelines and descriptor indexing on top of ray queries). |
+| `BA_VULKAN_RT_REFLECTIONS=0/1` | Ray-traced reflections on or off, over the setting (needs descriptor indexing on top of ray queries). |
 | `BA_VULKAN_RAY_TRACING=0` | Don't set up ray tracing at all, even on capable devices. |
 | `BA_VULKAN_RT_DEBUG=history/light/lights/reflections` | Show each ray-traced pixel's history length (white at the cap), the ray-traced light alone, the ray-traced lights alone (with their shadows), or what reflecting pixels reflect, at full strength, instead of shading. |
 | `BA_VULKAN_RT_REFLECT_MISS=1` | Treat every reflection ray as a miss; the picture should match reflections off. |
@@ -1084,7 +1084,7 @@ differs from it:
 `docs/superpowers/specs/2026-12-22-rt-reflections-design.md`; code in
 `ray_reflections_vk.cc` and `ray_hit_data_vk.cc`.
 
-- Needs: ray tracing as above, `VK_KHR_ray_tracing_pipeline`, descriptor
+- Needs: ray tracing as above, descriptor
   indexing (runtime arrays, non-uniform indexing, partially bound and
   update-after-bind sampled images, updates to unused slots while frames
   are in flight, and limits that fit the texture arrays below) and
@@ -1338,7 +1338,7 @@ Next steps:
 - Half-resolution reflection tracing with an edge-aware upscale in the
   combine. The replay doesn't need it, but views full of reflecting
   boxes would gain (see the costs above).
-- Idea 3 with any-hit shaders, which ray tracing pipelines allow.
+- Idea 3 with ray queries that check each hit they pass through.
 
 ## Known issues not specific to Vulkan
 

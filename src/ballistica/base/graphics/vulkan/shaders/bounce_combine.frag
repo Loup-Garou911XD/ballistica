@@ -106,7 +106,7 @@ bool BounceBySurface(ivec2 p, vec2 pixel, ivec2 last, ivec2 q[4],
   share = 1.0;
 #ifdef MULTISAMPLE
   // Every sample of the pixel gets the same, so on outlines it's the share
-  // of them that show this surface (see reflect.rgen).
+  // of them that show this surface (see reflect.comp).
   int same = 1;
   for (int i = s + 1; i < SAMPLES; i++) {
     vec4 other = FETCH(surface_tex, p, i);

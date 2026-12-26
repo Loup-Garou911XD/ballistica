@@ -1,6 +1,6 @@
 // Released under the MIT License. See LICENSE for details.
 //
-// Lighting what a ray hit, for ray generation shaders. Included, not
+// Lighting what a ray hit, for the shaders that trace. Included, not
 // compiled by itself, after ray_hit.glsl, object_material.glsl and
 // reflect_payload.glsl and the includer's own scene (acceleration
 // structure), lights (the frame's) and payload.

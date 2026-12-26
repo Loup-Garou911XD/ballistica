@@ -199,15 +199,6 @@ class RendererVK : public Renderer {
     VmaVirtualAllocation piece{};
   };
 
-  /// A ray tracing pipeline and its shader binding table. Groups: ray
-  /// generation 0, miss 1, hit group 2. See CreateRayPipeline_.
-  struct RayPipelineVK {
-    VkPipeline pipeline{};
-    BufferVK sbt;
-    VkStridedDeviceAddressRegionKHR regions[4]{};
-    bool failed{};
-  };
-
   /// A GPU image with its allocation and the layout we last left it in.
   struct ImageVK {
     VkImage image{};
@@ -797,13 +788,6 @@ class RendererVK : public Renderer {
                     VkFormat depth_format, VkSampleCountFlagBits samples,
                     bool history, bool reflect, bool bounce, uint32_t features,
                     bool depth_only) -> VkPipeline;
-  /// A ray tracing pipeline from this ray generation shader and the hit
-  /// and miss shaders all of them share; false if the driver can't, which
-  /// sets `failed` and logs a warning starting with `label`.
-  auto CreateRayPipeline_(const char* label, const uint32_t* rgen,
-                          size_t rgen_size, VkPipelineLayout layout,
-                          RayPipelineVK* out) -> bool;
-  void DestroyRayPipeline_(RayPipelineVK* pipeline);
   // Recorded surfaces (ray_surfaces_vk.cc).
   void BeginSurfaceFrame_();
   /// The surface image for a rendering scope on the camera target with
@@ -975,12 +959,11 @@ class RendererVK : public Renderer {
   /// more_stages adds to the stages that use it in the new layout.
   void Transition(VkCommandBuffer cmd, ImageVK* image, VkImageLayout layout,
                   VkPipelineStageFlags2 more_stages = 0);
-  /// Stages besides fragment shaders that read textures: ray tracing,
-  /// for the reflection trace's hits and misses.
+  /// Stages besides fragment shaders that read textures: compute, for
+  /// what reflection and color bleeding rays hit.
   auto TextureReadStages_() const -> VkPipelineStageFlags2 {
-    return reflections_supported_
-               ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
-               : VK_PIPELINE_STAGE_2_NONE;
+    return reflections_supported_ ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                  : VK_PIPELINE_STAGE_2_NONE;
   }
   /// Run some commands on the GPU right away and wait for them. This
   /// stalls the GPU; only screenshot readback needs it (setup goes
@@ -1192,7 +1175,7 @@ class RendererVK : public Renderer {
   /// effects in use are ray_features_.
   bool ray_tracing_{};
   /// Whether the device also has all that reflections need (and we
-  /// enabled it): ray tracing pipelines, descriptor indexing, room for
+  /// enabled it): descriptor indexing, room for
   /// our texture arrays, and independent blending.
   bool reflections_supported_{};
   /// Reflections supported, asked for and ray tracing on.

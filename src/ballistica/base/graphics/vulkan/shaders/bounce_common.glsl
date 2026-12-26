@@ -176,7 +176,7 @@ float SameSurface(BouncePlane plane, ivec2 q, uint v, ivec2 size) {
 
 // The first of a target pixel's samples that recorded a surface, and is
 // still what's there (nothing that doesn't record was drawn over it);
-// false for none. As in reflect.rgen, the
+// false for none. As in reflect.comp, the
 // surface holds the fragment's center and the depth sample may sit half a
 // pixel off it.
 bool FindSurface(ivec2 p, out int s, out vec4 surface) {

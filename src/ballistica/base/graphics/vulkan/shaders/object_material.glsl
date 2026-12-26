@@ -1,7 +1,7 @@
 // Released under the MIT License. See LICENSE for details.
 //
 // The object program's material and light math, for draws (object.frag)
-// and for what reflection rays hit (reflect.rchit and reflect.comp).
+// and for what reflection rays hit (hit_material.glsl and reflect.comp).
 // Included, not compiled by itself. Callers sample the textures and pass
 // in the values, as rays need theirs from other places.
 
