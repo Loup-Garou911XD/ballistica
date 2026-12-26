@@ -24,6 +24,10 @@ vec4 NearestBounce(vec2 pixel, float dist, vec3 n, ivec2 last) {
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
       ivec2 q = clamp(middle + ivec2(x, y), ivec2(0), last);
+      // (A tile that didn't get smoothed has old pixels, and no light.)
+      if (texelFetch(active_tex, q / kTile, 0).x == 0u) {
+        continue;
+      }
       uint tap = texelFetch(geometry_tex, q, 0).x;
       float off = abs(BounceDistance(tap) - dist);
       if (off < best && dot(BounceNormal(tap), n) >= 0.5) {
