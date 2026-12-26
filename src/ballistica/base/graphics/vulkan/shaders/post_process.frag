@@ -29,8 +29,12 @@ layout(location = 0) out vec4 out_color;
 
 vec3 Glow(vec3 c, vec3 more) { return 0.55 * more + (0.62 + more) * c; }
 
-// Alpha is always 1: nothing the color goes into keeps or reads it. The
-// targets have a single level, so explicit reads of it do.
+// Nothing reads the alpha this writes; it always lands on 1. It's
+// computed since writing a constant one to an offscreen target made the
+// whole draw nearly twice as slow on Intel (Iris Xe, Mesa 26.3).
+float OpaqueAlpha(float depth) { return 1.0 + depth; }
+
+// The targets have a single level, so explicit reads of it do.
 void main() {
   vec2 uv = v_screen.xy / v_screen.w;
   float depth = textureLod(depth_tex, uv, 0.0).r;
@@ -52,8 +56,8 @@ void main() {
       result = mix(result, eye_color,
                    smoothstep(-0.0004, -0.0001, depth - v_calced_depth));
     }
-    out_color = vec4(result, 1.0);
+    out_color = vec4(result, OpaqueAlpha(depth));
   } else {
-    out_color = vec4(mix(color, blurred_more, blur), 1.0);
+    out_color = vec4(mix(color, blurred_more, blur), OpaqueAlpha(depth));
   }
 }

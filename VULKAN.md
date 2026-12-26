@@ -396,7 +396,10 @@ figures are averages of alternating runs):
   its whole target.
 - The post-process shader works on colors without alpha and divides its
   screen coordinates once: its full-screen draw on Iris Xe went from
-  about 297 to 249us (1080p, per-draw times). No change on NVIDIA.
+  272 to 237us into the window and from 340 to 320us into a backing
+  buffer (1080p, per-draw times). No change on NVIDIA. Writing a
+  constant alpha of 1 made that 222us into the window but 620us into a
+  backing buffer, for reasons unknown, so alpha is computed.
 - Sharing blur reads in quads (see "High quality") took the chain from
   65 to 55us on NVIDIA at 1080p.
 
@@ -407,8 +410,8 @@ Looked at and left alone:
   GPUs here (NVIDIA through its BAR window), so staging would only add
   copies. Revisit on platforms where that memory is missing or small.
 - Skipping the sharp color read where depth of field blurs a pixel
-  fully (a branch): slower than always reading on Iris Xe (264 against
-  249us). Not tried on NVIDIA.
+  fully (a branch): about 6% slower than always reading on Iris Xe. Not
+  tried on NVIDIA.
 - A pipeline cache: about ten pipelines get created in all, about 1ms
   together, and the NVIDIA driver keeps its own disk cache.
 
