@@ -453,7 +453,8 @@ void RendererVK::TraceReflections_(ImageVK* depth,
   // Find the tiles with something to do.
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                     reflect_tile_pipelines_[multisampled ? 1 : 0]);
-  constexpr uint32_t group = 8 * kTileSize;
+  // (A group covers a tile under MSAA, else 8x8 of them.)
+  uint32_t group = multisampled ? kTileSize : 8 * kTileSize;
   vkCmdDispatch(cmd_, (reflect_add_.width + group - 1) / group,
                 (reflect_add_.height + group - 1) / group, 1);
   BufferBarrier_(reflect_tiles_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,

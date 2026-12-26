@@ -3,14 +3,15 @@
 // Lists the tiles the reflection trace has to cover (see
 // ray_reflections_vk.cc): those where something reflects, and those where
 // the history this frame writes over still holds something, which the
-// trace then clears. One invocation per tile.
+// trace then clears. One invocation per tile, or under MSAA, whose samples
+// have to be read one at a time, a group per tile and one per pixel.
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define TILES_ACCESS
 #include "reflect_tiles.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = kTileSize, local_size_y = kTileSize) in;
 
 // The end of the trace's push constants (look.w in reflect.comp).
 layout(push_constant) uniform Push {
@@ -29,22 +30,11 @@ layout(set = 0, binding = 0) uniform sampler2DMS weight_tex;
 layout(set = 0, binding = 0) uniform sampler2D weight_tex;
 #endif
 
+#ifdef MULTISAMPLE
+shared uint tile_reflects;
+#else
 // Whether any pixel of the tile starting at `corner` has a reflection type.
 bool TileReflects(ivec2 corner, ivec2 size) {
-#ifdef MULTISAMPLE
-  int samples = textureSamples(weight_tex);
-  for (int y = 0; y < kTileSize; y++) {
-    for (int x = 0; x < kTileSize; x++) {
-      ivec2 p = min(corner + ivec2(x, y), size - 1);
-      for (int s = 0; s < samples; s++) {
-        if (texelFetch(weight_tex, p, s).a != 0.0) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-#else
   // Four pixels at a time.
   vec4 any_type = vec4(0.0);
   for (int y = 0; y < kTileSize; y += 2) {
@@ -54,17 +44,38 @@ bool TileReflects(ivec2 corner, ivec2 size) {
     }
   }
   return any(notEqual(any_type, vec4(0.0)));
-#endif
 }
+#endif
 
 void main() {
 #ifdef MULTISAMPLE
   ivec2 size = textureSize(weight_tex);
+  ivec2 tile = ivec2(gl_WorkGroupID.xy);
+  if (gl_LocalInvocationIndex == 0u) {
+    tile_reflects = 0u;
+  }
+  barrier();
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (all(lessThan(p, size))) {
+    int samples = textureSamples(weight_tex);
+    for (int s = 0; s < samples; s++) {
+      if (texelFetch(weight_tex, p, s).a != 0.0) {
+        atomicOr(tile_reflects, 1u);
+        break;
+      }
+    }
+  }
+  barrier();
+  // One does the rest.
+  if (gl_LocalInvocationIndex != 0u) {
+    return;
+  }
+  bool reflects = tile_reflects != 0u;
 #else
   ivec2 size = textureSize(weight_tex, 0);
+  ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
 #endif
   ivec2 count = (size + kTileSize - 1) / kTileSize;
-  ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
   if (any(greaterThanEqual(tile, count))) {
     return;
   }
@@ -72,7 +83,9 @@ void main() {
   uint written = 1u << (flags & 1);
   uint at = uint(count.x * count.y + tile.y * count.x + tile.x);
   uint before = (flags & kTilesReset) != 0 ? 3u : tiles[at];
+#ifndef MULTISAMPLE
   bool reflects = TileReflects(tile * kTileSize, size);
+#endif
   uint after = reflects ? before | written : before & ~written;
   if (after != before || (flags & kTilesReset) != 0) {
     tiles[at] = after;

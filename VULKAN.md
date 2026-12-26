@@ -1177,6 +1177,8 @@ shadows, occlusion and smoothing on), GPU time per frame:
   tiles alone got it to 240us, and ray queries in a compute shader instead
   of the pipeline to 160us in the same conditions. Only four still boxes:
   289us plus 92us before, 36us, 32us and 3us now.
+- Under MSAA 4x, listing the tiles takes 170us, as every sample gets read
+  (550us with one shader invocation reading a whole tile's).
 - The replay has only a few reflecting things on screen; the menu's
   stage reflects as a whole. The boxes are the worst case we know of.
   The 2 ms we allow for tracing at full resolution goes by the replay,
