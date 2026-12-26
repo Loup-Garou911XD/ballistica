@@ -61,7 +61,11 @@ _LABEL_X = -460.0
 _VALUES_X = -230.0
 _VALUE_WIDTH = 88.0
 _VALUE_GAP = 6.0
+_MIN_ROW_HEIGHT = 24.0
 _MAX_ROW_HEIGHT = 36.0
+#: How far the console's tab buttons hang below it, before base scale (see
+#: DevConsole::RefreshTabButtons_()).
+_TAB_BAR_HEIGHT = 26.0
 
 
 class DevConsoleTabVulkan(DevConsoleTab):
@@ -120,7 +124,8 @@ class DevConsoleTabVulkan(DevConsoleTab):
             )
 
         # Rows fill what's left below the strip, shrinking if the
-        # console is short.
+        # console is short. Where they don't fit at all (it's only partly
+        # open), they all go below its tab buttons instead.
         self._y = sec_y - 10.0
         nrows = {
             'Ray Tracing': 10,
@@ -130,8 +135,10 @@ class DevConsoleTabVulkan(DevConsoleTab):
             'Debug': 2,
         }[self._section]
         self._row_height = max(
-            24.0, min(_MAX_ROW_HEIGHT, (self._y - 6.0) / nrows)
+            _MIN_ROW_HEIGHT, min(_MAX_ROW_HEIGHT, (self._y - 6.0) / nrows)
         )
+        if self._y < nrows * self._row_height:
+            self._y = -_TAB_BAR_HEIGHT * self.base_scale - 8.0
 
         if self._section == 'Ray Tracing':
             self._ray_tracing_rows(vulkan)
