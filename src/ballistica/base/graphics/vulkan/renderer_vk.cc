@@ -806,9 +806,8 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
       return;
     }
     vertex_count_ = static_cast<uint32_t>(verts.size());
-    vertices_ = renderer->CreateBuffer(
-        verts.size() * sizeof(verts[0]),
-        renderer->MeshUsage_(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT), verts.data());
+    vertices_ = renderer->CreateMeshBuffer_(verts.size() * sizeof(verts[0]),
+                                            sizeof(verts[0]), verts.data());
     switch (mesh.GetIndexSize()) {
       case 1:
         // Vulkan wants an extension for 8 bit indices; widen them.
@@ -862,10 +861,10 @@ class RendererVK::MeshAssetDataVK : public MeshAssetRendererData {
   void SetIndices_(const std::vector<T>& indices) {
     count_ = static_cast<uint32_t>(indices.size());
     index_type_ = sizeof(T) == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-    indices_ = renderer_->CreateBuffer(
-        indices.size() * sizeof(T),
-        renderer_->MeshUsage_(VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
-        indices.data());
+    // (Shaders read 16-bit ones a word at a time, so those start on a
+    // whole word too.)
+    indices_ = renderer_->CreateMeshBuffer_(indices.size() * sizeof(T), 4,
+                                            indices.data());
   }
 
   RendererVK* renderer_{};
@@ -1137,6 +1136,11 @@ RendererVK::~RendererVK() {
     vkDestroyCommandPool(device_, f.pool, nullptr);
   }
   vkDestroyCommandPool(device_, command_pool_, nullptr);
+  for (auto& b : mesh_blocks_) {
+    vmaClearVirtualBlock(b.block);
+    vmaDestroyVirtualBlock(b.block);
+    DestroyBufferNow(&b.buffer);
+  }
   vmaDestroyAllocator(allocator_);
   vkDestroyDevice(device_, nullptr);
   vkDestroySurfaceKHR(instance_, surface_, nullptr);
@@ -2120,6 +2124,9 @@ void RendererVK::Destroy_(const DeferredDelete& d) {
   if (d.buffer != VK_NULL_HANDLE) {
     vmaDestroyBuffer(allocator_, d.buffer, d.allocation);
   }
+  if (d.piece != nullptr) {
+    vmaVirtualFree(d.block, d.piece);
+  }
   if (d.set != VK_NULL_HANDLE) {
     vkFreeDescriptorSets(device_, d.pool, 1, &d.set);
   }
@@ -2152,6 +2159,53 @@ auto RendererVK::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
     memcpy(out.mapped, data, size);
     vmaFlushAllocation(allocator_, out.allocation, 0, size);
   }
+  return out;
+}
+
+auto RendererVK::CreateMeshBuffer_(VkDeviceSize size, VkDeviceSize stride,
+                                   const void* data) -> BufferVK {
+  constexpr VkDeviceSize kBlockSize = 4 * 1024 * 1024;
+  VkBufferUsageFlags usage = MeshUsage_(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+                                        | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+  if (size == 0 || size > kBlockSize / 4) {
+    return CreateBuffer(size, usage, data);
+  }
+  // Pieces start at a whole number of elements, for draws to count from
+  // the buffer's start, and take whole 4-byte words (see CreateBuffer).
+  VmaVirtualAllocationCreateInfo ainfo{};
+  ainfo.size = ((size + 3) & ~VkDeviceSize{3}) + stride;
+  ainfo.alignment = 4;
+  VmaVirtualAllocation piece{};
+  VkDeviceSize start{};
+  MeshBlockVK* block{};
+  for (auto& b : mesh_blocks_) {
+    if (vmaVirtualAllocate(b.block, &ainfo, &piece, &start) == VK_SUCCESS) {
+      block = &b;
+      break;
+    }
+  }
+  if (block == nullptr) {
+    MeshBlockVK b;
+    VmaVirtualBlockCreateInfo binfo{};
+    binfo.size = kBlockSize;
+    BA_VK_CHECK(vmaCreateVirtualBlock(&binfo, &b.block));
+    b.buffer = CreateBuffer(kBlockSize, usage, nullptr);
+    mesh_blocks_.push_back(b);
+    block = &mesh_blocks_.back();
+    BA_VK_CHECK(vmaVirtualAllocate(block->block, &ainfo, &piece, &start));
+  }
+  BufferVK out;
+  out.buffer = block->buffer.buffer;
+  out.offset = (start + stride - 1) / stride * stride;
+  out.mapped = static_cast<uint8_t*>(block->buffer.mapped) + out.offset;
+  out.size = size;
+  if (block->buffer.address != 0) {
+    out.address = block->buffer.address + out.offset;
+  }
+  out.block = block->block;
+  out.piece = piece;
+  memcpy(out.mapped, data, size);
+  vmaFlushAllocation(allocator_, block->buffer.allocation, out.offset, size);
   return out;
 }
 
@@ -2211,8 +2265,13 @@ void RendererVK::DestroyDynamicBuffer_(DynamicBufferVK* buffer) {
 void RendererVK::DestroyBufferDeferred(BufferVK* buffer) {
   if (buffer->buffer != VK_NULL_HANDLE) {
     DeferredDelete d{frame_number_};
-    d.buffer = buffer->buffer;
-    d.allocation = buffer->allocation;
+    if (buffer->piece != nullptr) {
+      d.block = buffer->block;
+      d.piece = buffer->piece;
+    } else {
+      d.buffer = buffer->buffer;
+      d.allocation = buffer->allocation;
+    }
     deferred_deletes_.push_back(d);
   }
   *buffer = BufferVK{};
@@ -3920,12 +3979,19 @@ void RendererVK::DrawMesh_(VertexLayout layout, const BufferVK* vb0,
       bound_vertex_buffers_[1] = vbs[1];
     }
   }
-  // A buffer's index type never changes, so the handle is enough.
-  if (ib->buffer != bound_index_buffer_) {
+  if (ib->buffer != bound_index_buffer_ || index_type != bound_index_type_) {
     vkCmdBindIndexBuffer(cmd_, ib->buffer, 0, index_type);
     bound_index_buffer_ = ib->buffer;
+    bound_index_type_ = index_type;
   }
-  vkCmdDrawIndexed(cmd_, element_count, 1, 0, 0, 0);
+  // Only model data shares buffers, and it's all in this one layout.
+  assert((vb0->offset == 0 || layout == VertexLayout::kObjectFull)
+         && (vb1 == nullptr || vb1->offset == 0));
+  auto first_index = static_cast<uint32_t>(
+      ib->offset / (index_type == VK_INDEX_TYPE_UINT32 ? 4 : 2));
+  auto first_vertex =
+      static_cast<int32_t>(vb0->offset / sizeof(VertexObjectFull));
+  vkCmdDrawIndexed(cmd_, element_count, 1, first_index, first_vertex, 0);
   stats()->draw_calls++;
 }
 

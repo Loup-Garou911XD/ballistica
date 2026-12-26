@@ -174,8 +174,10 @@ shows all of it.
   swapchain image. Resources freed mid-frame go on a deferred-delete
   queue: plain records of the handles to destroy, kept in frame order
   so finished ones pop off the front (no per-delete allocations).
-- Within a frame, the bound pipeline, descriptor set and vertex and
-  index buffers are tracked so repeated draws skip rebinding.
+- Within a frame, the bound pipeline, descriptor sets, vertex and index
+  buffers, dynamic state and push constants are tracked, so draws only
+  record what changed. Anything that records its own state in between
+  resets the tracking.
 - The swapchain is rebuilt when it is out of date or the window size
   differs from the size it was last built for. Comparing against the
   built-for size rather than the extent the OS handed back avoids
@@ -437,6 +439,24 @@ per-draw data into a buffer indexed by `firstInstance` would remove the
 pushes but adds a memory load to every shader on a GPU that is already
 the bottleneck there, so it's left for later. With the backing copy
 (automation builds), Vulkan on Intel is about level with GL.
+
+Later work on the render thread's CPU time (six characters, 212 draws,
+342 with ray tracing) recorded less per draw: only changed push
+constants, dynamic state and texture sets, cached buffer addresses,
+draws matched to last frame's by order, and one barrier call per change
+of target. Model vertices and indices also moved into shared 4 MB
+buffers, so most model draws bind neither. Instructions per frame on the
+render thread, which vary far less between runs than time does:
+
+| Setup | Before | After |
+|---|---|---|
+| NVIDIA, all ray tracing | 1,573k | 1,367k |
+| Intel, ray tracing off | 1,145k | 1,034k |
+
+On Intel all of that came from the shared buffers. With all ray tracing
+the time went from 364 to 329us (one run each). With it off, NVIDIA's
+figures didn't change beyond the spread between runs. Present, submit, acquire and the fence
+wait, all inside the driver, are over a third of what's left there.
 
 Profiling tools that worked:
 

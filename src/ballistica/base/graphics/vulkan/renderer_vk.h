@@ -24,6 +24,8 @@
 // Forward-declared so the header doesn't pull in the allocator.
 typedef struct VmaAllocator_T* VmaAllocator;
 typedef struct VmaAllocation_T* VmaAllocation;
+typedef struct VmaVirtualBlock_T* VmaVirtualBlock;
+typedef struct VmaVirtualAllocation_T* VmaVirtualAllocation;
 
 namespace ballistica::base {
 
@@ -189,6 +191,12 @@ class RendererVK : public Renderer {
     VkDeviceSize size{};
     /// For buffers made with SHADER_DEVICE_ADDRESS usage; 0 otherwise.
     VkDeviceAddress address{};
+    /// For a piece of a block (see CreateMeshBuffer_): where in `buffer`
+    /// it starts (`address` and `mapped` are the piece's own), and its
+    /// place in the block's bookkeeping. `allocation` stays null.
+    VkDeviceSize offset{};
+    VmaVirtualBlock block{};
+    VmaVirtualAllocation piece{};
   };
 
   /// A ray tracing pipeline and its shader binding table. Groups: ray
@@ -527,6 +535,9 @@ class RendererVK : public Renderer {
     /// ray_hit_data_vk.cc); 0 for none.
     uint32_t texture_slot{};
     bool cube_slot{};
+    /// Part of a mesh block to make free again.
+    VmaVirtualBlock block{};
+    VmaVirtualAllocation piece{};
   };
 
   // Setup and teardown.
@@ -765,6 +776,10 @@ class RendererVK : public Renderer {
   static constexpr VkBufferUsageFlags kRayInputUsage =
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
       | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+  /// Vertex or index data that never changes, in elements of `stride`
+  /// bytes. Meshes share big buffers, so that most draws needn't bind any.
+  auto CreateMeshBuffer_(VkDeviceSize size, VkDeviceSize stride,
+                         const void* data) -> BufferVK;
   auto CreateDeviceBuffer_(VkDeviceSize size, VkBufferUsageFlags usage)
       -> BufferVK;
   /// The device address for a new buffer with this usage, or 0.
@@ -1400,6 +1415,12 @@ class RendererVK : public Renderer {
   /// The pass whose commands are being processed.
   const RenderPass* pass_{};
   bool rendering_active_{};
+  /// See CreateMeshBuffer_.
+  struct MeshBlockVK {
+    BufferVK buffer;
+    VmaVirtualBlock block{};
+  };
+  std::vector<MeshBlockVK> mesh_blocks_;
   /// See GatherBarrier_.
   bool gather_barriers_{};
   VkImageMemoryBarrier2 gathered_barriers_[8]{};
@@ -1413,6 +1434,7 @@ class RendererVK : public Renderer {
   uint32_t bound_push_size_{};
   VkBuffer bound_vertex_buffers_[2]{};
   VkBuffer bound_index_buffer_{};
+  VkIndexType bound_index_type_{};
   bool dynamic_state_dirty_{true};
   bool depth_writing_{true};
   bool depth_testing_{};
