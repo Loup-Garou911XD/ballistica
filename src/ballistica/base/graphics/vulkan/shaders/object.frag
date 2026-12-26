@@ -306,7 +306,9 @@ vec4 ReadHistory() {
       continue;
     }
     vec4 h = texelFetch(history_tex, p, 0);
-    if (h.a == 0.0 || abs(h.b - expected) > 0.01 * expected) {
+    // (Written so NaNs fail: one taken in would stay, and spread.)
+    if (!(h.a > 0.0) || !(abs(h.b - expected) <= 0.01 * expected)
+        || any(isnan(h.rg))) {
       continue;
     }
     if (fract(h.a) > 0.25) {
@@ -530,6 +532,10 @@ layout(location = 5) flat in float v_facing;
 layout(location = 0) out vec4 out_color;
 
 void main() {
+#ifdef RAY_HISTORY
+  // None, where nothing below writes it (the lights debug view).
+  out_history = vec4(0.0);
+#endif
 #ifdef RAY_REFLECT
   out_reflect_weight = vec4(0.0);
 #endif
