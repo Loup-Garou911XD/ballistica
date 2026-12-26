@@ -1534,7 +1534,6 @@ void RendererVK::CreateDevice_() {
       f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
       f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
       rtp.rayTracingPipeline = VK_TRUE;
-      rtp.rayTracingPipelineTraceRaysIndirect = VK_TRUE;
       rq.pNext = &rtp;
     }
   }

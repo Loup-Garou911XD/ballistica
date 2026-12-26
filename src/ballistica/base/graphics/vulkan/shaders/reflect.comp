@@ -11,7 +11,6 @@
 // the pixel and how much it dims it, for the combine.
 
 #version 460
-#extension GL_EXT_ray_tracing : require
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
@@ -23,6 +22,9 @@
 #include "reflect_surface.glsl"
 #define TILES_ACCESS readonly
 #include "reflect_tiles.glsl"
+
+// A group per tile.
+layout(local_size_x = kTileSize, local_size_y = kTileSize) in;
 
 // Keep in step with ReflectTracePush in ray_reflections_vk.cc.
 layout(push_constant) uniform Push {
@@ -95,12 +97,40 @@ layout(set = 0, binding = 9, rgba16ui) uniform writeonly uimage2D info_out;
 
 layout(set = 1, binding = 0) uniform accelerationStructureEXT scene;
 
-// The bindless cube maps (see ray_hit_data_vk.cc).
+// The bindless textures and cube maps (see ray_hit_data_vk.cc).
+layout(set = 2, binding = 0) uniform sampler2D textures[];
 layout(set = 2, binding = 1) uniform samplerCube cubes[];
 
-layout(location = 0) rayPayloadEXT ReflectPayload payload;
+// What the last ray hit.
+ReflectPayload payload;
 
+#include "hit_material.glsl"
 #include "lit_hit.glsl"
+
+// Traces a ray and fills in the payload with what it hit. The pixel's cone
+// is `width` wide where it starts and widens by `spread` per unit. False for
+// a miss.
+bool TraceReflection(vec3 origin, float t_min, vec3 ray, float width,
+                     float spread) {
+  rayQueryEXT q;
+  rayQueryInitializeEXT(
+      q, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+      0xFF, origin, t_min, ray, 1000.0);
+  while (rayQueryProceedEXT(q)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(q, true)
+      != gl_RayQueryCommittedIntersectionTriangleEXT) {
+    return false;
+  }
+  payload.color = vec3(width, 0.0, 0.0);
+  payload.dist = spread;
+  HitMaterial(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+              uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)),
+              rayQueryGetIntersectionBarycentricsEXT(q, true),
+              mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true)), ray,
+              rayQueryGetIntersectionTEXT(q, true), payload);
+  return true;
+}
 
 bool Reflects(vec4 weight) {
   return ReflectType(weight) != 0u && any(notEqual(weight.rgb, vec3(0.0)));
@@ -335,11 +365,15 @@ void WritePlain(ivec2 p, vec4 add) {
 }
 
 void main() {
-  // Only listed tiles get traced, one below the other. They may stick out of
-  // the target.
-  uint tile = tiles[gl_LaunchIDEXT.y / uint(kTileSize)];
+  // Only listed tiles get traced: a group each, in rows that the last tile
+  // may leave unfilled. Tiles may stick out of the target.
+  uint at = gl_WorkGroupID.y * kTraceRow + gl_WorkGroupID.x;
+  if (at >= instance_count) {
+    return;
+  }
+  uint tile = tiles[at];
   ivec2 p = kTileSize * ivec2(tile & 0xFFFFu, tile >> 16)
-            + ivec2(gl_LaunchIDEXT.x, gl_LaunchIDEXT.y % uint(kTileSize));
+            + ivec2(gl_LocalInvocationID.xy);
   if (any(greaterThanEqual(p, imageSize(add_img)))) {
     return;
   }
@@ -472,15 +506,7 @@ void main() {
     // quarter don't: the sequence's own step is close to three quarters.)
     vec2 place = SequenceSample(start, 5.0 * pc.cam_pos.w + float(i));
     vec3 ray = TiltedRay(dir, t, b, n, cone, place);
-    payload.color = vec3(width, 0.0, 0.0);
-    payload.dist = spread;
-    payload.add = vec3(0.0);
-    payload.normal = vec3(0.0);
-    payload.flags = 0u;
-    traceRayEXT(scene,
-                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                0xFF, 0, 0, 0, origin, t_min, ray, 1000.0, 0);
-    if (payload.dist < 0.0) {
+    if (!TraceReflection(origin, t_min, ray, width, spread)) {
       continue;
     }
     // Clamped, as the color target would have it.

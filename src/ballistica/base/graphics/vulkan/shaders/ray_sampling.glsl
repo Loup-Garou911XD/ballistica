@@ -1,6 +1,6 @@
 // Released under the MIT License. See LICENSE for details.
 //
-// Picking ray directions, for object.frag and reflect.rgen. Included, not
+// Picking ray directions, for object.frag and reflect.comp. Included, not
 // compiled by itself.
 
 // A value in [0, 1) for a position in pixels (interleaved gradient

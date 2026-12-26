@@ -81,12 +81,11 @@ trap 'rm -rf "$TMP"' EXIT
     -DBOUNCE_TARGETS
   emit colorize.frag kVkShaderColorizeReflectBounceFrag --target-env=vulkan1.2 \
     -DBOUNCE_TARGETS -DREFLECT_TARGETS
-  # The reflection trace's ray tracing pipeline; ray generation reads
-  # multisampled targets in its MULTISAMPLE build.
-  emit reflect.rgen kVkShaderReflectRgen --target-env=vulkan1.2 \
-    -fshader-stage=rgen
-  emit reflect.rgen kVkShaderReflectMsRgen --target-env=vulkan1.2 \
-    -fshader-stage=rgen -DMULTISAMPLE
+  # The reflection trace, and what lists the tiles for it; the MULTISAMPLE
+  # builds read multisampled targets.
+  emit reflect.comp kVkShaderReflectComp --target-env=vulkan1.2
+  emit reflect.comp kVkShaderReflectMsComp --target-env=vulkan1.2 \
+    -DMULTISAMPLE
   emit reflect_tiles.comp kVkShaderReflectTilesComp --target-env=vulkan1.2
   emit reflect_tiles.comp kVkShaderReflectMsTilesComp \
     --target-env=vulkan1.2 -DMULTISAMPLE

@@ -12,7 +12,7 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// The end of ray generation's push constants (look.w in reflect.rgen).
+// The end of the trace's push constants (look.w in reflect.comp).
 layout(push_constant) uniform Push {
   // Which info image this frame writes (0 or 1), plus kTiles* below.
   layout(offset = 236) float tile_flags;
@@ -78,8 +78,8 @@ void main() {
     tiles[at] = after;
   }
   if (reflects || (before & written) != 0u || (flags & kTilesAll) != 0) {
-    atomicAdd(trace_height, uint(kTileSize));
-    tiles[atomicAdd(instance_count, 1u)] =
-        uint(tile.x) | (uint(tile.y) << 16);
+    uint listed = atomicAdd(instance_count, 1u);
+    atomicMax(trace_rows, listed / kTraceRow + 1u);
+    tiles[listed] = uint(tile.x) | (uint(tile.y) << 16);
   }
 }

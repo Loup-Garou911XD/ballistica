@@ -856,8 +856,8 @@ class RendererVK : public Renderer {
   auto CreateCombinePipeline_(VkFormat color_format, VkFormat depth_format,
                               VkSampleCountFlagBits samples, bool history,
                               bool overwrite, VkShaderModule vert,
-                              VkShaderModule frag,
-                              VkPipelineLayout layout) -> VkPipeline;
+                              VkShaderModule frag, VkPipelineLayout layout)
+      -> VkPipeline;
   // Ray traced reflections (ray_reflections_vk.cc).
   void DestroyReflectionResources_();
   /// Frame start: decide whether this frame traces reflections
@@ -887,7 +887,6 @@ class RendererVK : public Renderer {
   /// when first asked for; null if the driver can't (which gets logged
   /// once).
   auto ReflectionPipeline_(bool multisampled) -> VkPipeline;
-  auto CreateTilePipeline_(bool multisampled) -> bool;
   void BufferBarrier_(const BufferVK& buffer, VkPipelineStageFlags2 src_stages,
                       VkAccessFlags2 src_access,
                       VkPipelineStageFlags2 dst_stages,
@@ -1289,7 +1288,7 @@ class RendererVK : public Renderer {
   ImageVK reflect_weight_;
   /// What rays hit, averaged over frames (rgb, scaled by a: the share of
   /// them that hit anything), and what it was seen from (distance, frames
-  /// and so on; see HistoryInfo in reflect.rgen): the trace writes
+  /// and so on; see HistoryInfo in reflect.comp): the trace writes
   /// [reflect_history_write_] and reads the other, last frame's.
   ImageVK reflect_history_[2];
   ImageVK reflect_info_[2];
@@ -1315,7 +1314,8 @@ class RendererVK : public Renderer {
   VkDescriptorSet reflect_sets_[kFramesInFlight]{};
   VkPipelineLayout reflect_layout_{};
   /// The second reads multisampled targets. See ReflectionPipeline_.
-  RayPipelineVK reflect_pipelines_[2];
+  VkPipeline reflect_pipelines_[2]{};
+  bool reflect_failed_[2]{};
   /// Finds the tiles to trace; same.
   VkPipeline reflect_tile_pipelines_[2]{};
   /// The tiles to trace and combine, with the indirect commands for both,

@@ -1,7 +1,6 @@
 // Released under the MIT License. See LICENSE for details.
 //
-// Reflection rays that hit nothing: ray generation shades them with
-// the pixel's cube map (see reflect.rgen).
+// Rays that hit nothing: tells ray generation so.
 
 #version 460
 #extension GL_EXT_ray_tracing : require

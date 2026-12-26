@@ -1104,16 +1104,18 @@ differs from it:
   write zeros, and the trace also compares the distance with the depth
   buffer, so nothing reflects through what covers it.
 - Trace: `Renderer::CameraOpaqueDone`, a new hook between the camera's
-  opaque and transparent passes, runs the ray generation shader over the
-  target. The closest hit shader gives the hit's full material (texture,
-  colorize, add color, its own cube map), and ray generation lights it
-  with the sun's shadow (one ray query) and the ray traced lights, if
-  on. The combine then draws the result over the opaque scene, so smoke,
-  sprites and shields still cover reflections.
+  opaque and transparent passes, first runs `reflect_tiles.comp`, which
+  lists the 8x8 pixel tiles where something reflects. `reflect.comp` then
+  covers just those (an indirect dispatch) with ray queries. It gets the
+  hit's full material (`hit_material.glsl`: texture, colorize, add color,
+  its own cube map) and lights it with the sun's shadow (one more ray) and
+  the ray traced lights, if on. The combine draws the same tiles over the
+  opaque scene, so smoke, sprites and shields still cover reflections.
+  Frames that draw nothing reflecting skip all of it.
 - Strength: misses add just what the cube map sample would have. Hits
   replace part of the surface's color instead, by Schlick's Fresnel from
   a face-on strength per type (char and soft 0.1, sharp 0.2, sharper
-  0.25, sharpest 0.3, from `kFaceOnStrength` in `reflect.rgen`; powerup
+  0.25, sharpest 0.3, from `kFaceOnStrength` in `reflect.comp`; powerup
   0.2, from `RenderLook::powerup_shine`), times the draw's reflection
   color, which can only lower it. The cube maps are mostly black, and
   adding a whole lit scene by weights made for them turned surfaces
@@ -1143,9 +1145,8 @@ differs from it:
   as with reflections off (one edge strayed 0.109 pixels from a smooth
   curve, against 0.086).
 - The trace has one pipeline for MSAA and one without, each created by
-  the first frame that needs it: about half a second if the driver has
-  nothing cached, else around 10 ms. If the driver can't create one, that
-  mode keeps its cube maps.
+  the first frame that needs it. If the driver can't create one, that mode
+  keeps its cube maps.
 - Each frame either traces or samples cube maps everywhere. The first
   frame after switching it on, a resize or an MSAA change still samples
   cube maps, while the targets get made.
@@ -1168,6 +1169,14 @@ shadows, occlusion and smoothing on), GPU time per frame:
 | 28 powerup boxes filling the screen | 2.70 ms | 4.82 ms | 2.12 ms |
 | The same, all spinning | 6.00 ms | 12.16 ms | 6.2 ms |
 
+- That table is from before the tiles. The trace used to run a ray tracing
+  pipeline over every pixel, and most of the cost was where nothing
+  reflects. Benchmark scene at 1080p with every effect on, six characters:
+  trace 462us and full-screen combine about 110us before; now 37us to list
+  the tiles, 150us to trace and 7us to combine. Of the trace's drop, the
+  tiles alone got it to 240us, and ray queries in a compute shader instead
+  of the pipeline to 160us in the same conditions. Only four still boxes:
+  289us plus 92us before, 36us, 32us and 3us now.
 - The replay has only a few reflecting things on screen; the menu's
   stage reflects as a whole. The boxes are the worst case we know of.
   The 2 ms we allow for tracing at full resolution goes by the replay,

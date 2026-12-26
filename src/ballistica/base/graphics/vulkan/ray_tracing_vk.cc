@@ -164,8 +164,7 @@ auto RendererVK::WantRayTracing_(std::vector<const char*>* extensions) -> bool {
     return strcmp(e.extensionName, kReflectionExtension) == 0;
   });
   reflections_supported_ =
-      has_pipeline_ext && rtp.rayTracingPipeline
-      && rtp.rayTracingPipelineTraceRaysIndirect && f12.runtimeDescriptorArray
+      has_pipeline_ext && rtp.rayTracingPipeline && f12.runtimeDescriptorArray
       && f12.shaderSampledImageArrayNonUniformIndexing
       && f12.descriptorBindingPartiallyBound
       && f12.descriptorBindingSampledImageUpdateAfterBind
@@ -336,10 +335,9 @@ void RendererVK::CreateRayResources_() {
   bindings[0].descriptorCount = 1;
   bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
   if (reflections_supported_) {
-    bindings[0].stageFlags |= VK_SHADER_STAGE_RAYGEN_BIT_KHR
-                              | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
-                              | VK_SHADER_STAGE_MISS_BIT_KHR
-                              | VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[0].stageFlags |=
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+        | VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT;
   }
   bindings[1] = bindings[0];
   bindings[1].binding = 1;

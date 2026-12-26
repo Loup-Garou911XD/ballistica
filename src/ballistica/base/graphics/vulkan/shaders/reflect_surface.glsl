@@ -2,7 +2,7 @@
 //
 // How object draws describe a reflecting pixel to the reflection trace
 // (see ray_reflections_vk.cc). Included by object.frag (RAY_REFLECT)
-// and reflect.rgen; not compiled by itself.
+// and reflect.comp; not compiled by itself.
 //
 // Weight target (RGBA16F): rgb is what the cube map sample would have
 // been multiplied by (reflection color times the shader's add factor);
