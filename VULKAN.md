@@ -942,6 +942,25 @@ code in `ray_history_vk.cc`.
   pattern at full strength and the largest radius. In the replay at
   1080p this takes GPU time from about 3.4 to 2.2 ms (Medium quality).
 
+- Still surfaces: most of a map is still, and has been fully lit and
+  fully open for many frames. Only something that moved can change
+  that, so there three frames in four skip the shadow or occlusion rays,
+  unless something that moved (by more than rounding, not just enough
+  for the moving flag) is near enough to matter: then they trace, against just what
+  moved. Scene instances that moved have a second mask bit for it, and
+  up to eight boxes around them sit in the motion buffer's slots 1 to 4.
+  Every fourth frame, in turns by 8x8 pixels, traces as usual, or the
+  faint outer rim of a soft shadow, where few rays find any, would get
+  lost. "Fully" means above 0.9955, since averaging in half floats never
+  gets back to 1. Every eighth frame saved only about 25us more.
+- Helper pixels (shaded only for their neighbors' texture derivatives)
+  trace nothing.
+- Together with cheaper light selection, on the RTX 3050 Laptop at 1080p
+  with shadows, occlusion and lights on, six idle characters on Doom
+  Shroom: the world pass went from 1,732 to 1,529us with the helper
+  pixels, and to 1,352us with the rest (variants taking turns within one
+  run). With only boxes at rest on the map, 997 to 549us.
+
 Draw keys. Characters move every frame, so history needs per-draw
 motion, and the engine had no way to tell a draw from one frame to the
 next. `RenderComponent::SetMotionKey` adds one: a new render command
